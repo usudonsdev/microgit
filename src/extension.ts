@@ -42,6 +42,7 @@ import { recoverJournals } from './fastGit/journal';
 import { flushPendingGitWrites, registerPendingFlusher } from './fastGit/pendingWrites';
 import { GitRunner, isSafeGitRef, MicroCommitDelta, MicroCommitInput, MicroCommitOutcome, recordMicroCommitViaGitCli, resetShadowIndex } from './microCommit';
 import { DriftEntry, findWorkspaceDrift, readRecordedIndexViaGit, RecordedEntry, recordWorkspaceDrift, WorkspaceHashCache } from './workspaceDrift';
+import { IgnoreCache } from './ignorePolicy';
 import { findInPath, KernelSettings, planLaunch } from './kernel/launchers';
 import { LEGACY_MICROGIT_DIRS, MICROGIT_ROOT_NAME, aiPendingPath, logsDir, migrateLegacyMicrogitLayout } from './layout';
 import {
@@ -259,6 +260,17 @@ export function activate(context: vscode.ExtensionContext) {
     backendSelector = createBackendSelector(context);
     ExtensionLogger.log(`Overlay のバックエンド: ${backendSelector.setting}（カーネル版は必要になったときに起動する）`);
 
+    // 記録の対象外（無視の対象）の判定の覚えは、.gitignore が変わったら捨てる（ignorePolicy.ts）。
+    // .git/info/exclude と core.excludesFile の変更は見ていない（変えたら再読み込みで反映される）
+    const gitignoreWatcher = vscode.workspace.createFileSystemWatcher('**/.gitignore');
+    gitignoreWatcher.onDidChange(() => ignoreCache.clear());
+    gitignoreWatcher.onDidCreate(() => ignoreCache.clear());
+    gitignoreWatcher.onDidDelete(() => ignoreCache.clear());
+    context.subscriptions.push(gitignoreWatcher);
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration('vereve.recordIgnoredFiles')) { ignoreCache.clear(); }
+    }));
+
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 1000);
     statusBarItem.name = 'verEve';
     statusBarItem.text = '$(circle-slash) verEve: OFF';
@@ -360,7 +372,12 @@ export function activate(context: vscode.ExtensionContext) {
                         return;
                     }
 
+                    // 記録の対象外（親リポジトリの無視の対象。.env など）は、設定で許さない限り記録しない（5.12 の High）
                     const savedRel = toPosixRelative(rootPath, absPath);
+                    if (savedRel && ignoredForRecording(rootPath, [savedRel]).has(savedRel)) {
+                        ExtensionLogger.log(`記録の対象外（.gitignore などの無視の対象）のため記録しません: ${savedRel}（設定 vereve.recordIgnoredFiles で記録できます）`);
+                        return;
+                    }
                     // 保存を記録する前に、エディタを通らずに変わったファイル（ターミナルの AI・git pull・整形ツール）を先に記録する。
                     // この保存が「以前と同じ中身」で過去へ戻っても、その変更が履歴に残る（5.12 の Blocker。設計方針 §2.1.2）。
                     // 記録できなければ、ワークスペースを書き直しうるこの保存の記録をやめて知らせる
@@ -1447,6 +1464,8 @@ async function applyKernelCheckout(rootPath: string, targetHash: string): Promis
     const paths = ensureOverlayDirs(rootPath);
     // 消してよいのは verEve が記録したことのあるパスだけ（Node 版の syncMergeToWorkspace と同じ範囲）
     const managed = new Set([...readDag(paths).managedFiles, ...collectShadowTrackedFiles(shadowRepoPath, tryRunGit)]);
+    // 未保存の編集があるファイルと、記録の対象外（無視の対象）は書きも消しもしない
+    const kernelSkip = collectSyncSkipPaths(rootPath, managed);
     try {
         const result = await kernel.checkout({
             workspaceRoot: rootPath,
@@ -1454,7 +1473,7 @@ async function applyKernelCheckout(rootPath: string, targetHash: string): Promis
             target: targetHash,
             managedFiles: managed,
             cacheFile: path.join(paths.meta, 'kernel-sync-cache.json'),
-            skipPaths: collectDirtyPaths(rootPath),
+            skipPaths: kernelSkip.skip,
         });
         updateDagCurrent(paths, targetHash, currentMicroBranchTag);
         await revertTouchedDocuments(rootPath, new Set([...result.written, ...result.deleted]));
@@ -1464,7 +1483,7 @@ async function applyKernelCheckout(rootPath: string, targetHash: string): Promis
             `written=${result.written.length} deleted=${result.deleted.length} unchanged=${result.unchanged} rejected=${result.rejected.length} skippedDirty=${result.skippedDirty.length} ` +
             `ensure=${t.ensureMs}ms view=${t.viewMs}ms sync=${t.syncMs}ms total=${t.totalMs}ms`
         );
-        reportSkippedDirty(result.skippedDirty);
+        reportSkippedDirty(result.skippedDirty.filter((rel) => kernelSkip.dirty.has(rel)));
         if (result.rejected.length) {
             for (const r of result.rejected) {
                 ExtensionLogger.log(`[Overlay/kernel] 反映しなかった: ${r.path}（${r.reason}${r.detail ? `: ${r.detail}` : ''}）`, 'WARN');
@@ -1519,14 +1538,17 @@ async function applyOverlayCheckout(
         return;
     }
 
-    const { written, deleted, skipped, conflicts, skippedDirty } = syncMergeToWorkspace(
+    const tracked = collectShadowTrackedFiles(shadowRepoPath, tryRunGit);
+    const { skip: skipPaths, dirty: dirtyPaths } = collectSyncSkipPaths(rootPath, [...readDag(paths).managedFiles, ...tracked]);
+    const { written, deleted, skipped, conflicts, skippedDirty: skippedAll } = syncMergeToWorkspace(
         rootPath,
         paths,
         isSafeRepoRelativePath,
         isMicroGitArtifactPath,
-        collectShadowTrackedFiles(shadowRepoPath, tryRunGit),
-        collectDirtyPaths(rootPath),
+        tracked,
+        skipPaths,
     );
+    const skippedDirty = skippedAll.filter((rel) => dirtyPaths.has(rel));
     reportSkippedDirty(skippedDirty);
 
     await revertTouchedDocuments(rootPath, new Set([...written, ...deleted]));
@@ -1595,7 +1617,7 @@ async function sharedTimeTravel(target: string, rootPath: string): Promise<void>
                 affectedFiles.push(...allFilesStr.split('\n').filter(Boolean));
             }
 
-            const dirtyPaths = collectDirtyPaths(rootPath);
+            const { skip: skipPaths, dirty: dirtyPaths } = collectSyncSkipPaths(rootPath, affectedFiles);
             const skippedDirty: string[] = [];
             for (const relPath of affectedFiles) {
                 if (!isSafeRepoRelativePath(relPath, rootPath)) {
@@ -1603,6 +1625,7 @@ async function sharedTimeTravel(target: string, rootPath: string): Promise<void>
                     continue;
                 }
                 if (dirtyPaths.has(relPath)) { skippedDirty.push(relPath); continue; } // §2.1.1 の B
+                if (skipPaths.has(relPath)) { continue; } // 記録の対象外（無視の対象）
                 const targetWorkspacePath = path.join(rootPath, relPath);
                 try {
                     flushPendingGitWrites(shadowRepoPath); // ADR-0015
@@ -1707,6 +1730,30 @@ async function writeCommitLayer(
 
 /** ワークスペースのファイルの blob の覚え（workspaceDrift.ts）。保存のたびに、記録したことのある全パスを読み直さないため */
 const workspaceHashCache = new WorkspaceHashCache();
+/** 記録の対象外（親リポジトリの無視の対象）の判定の覚え（ignorePolicy.ts）。ワークスペースの .gitignore が変わったら捨てる */
+const ignoreCache = new IgnoreCache();
+/** 無視の判定に失敗したことをログに出したか（同じ警告を何度も出さない） */
+let ignoreCheckFailureLogged = false;
+
+/** 設定 vereve.recordIgnoredFiles（既定 false）。true なら無視の対象も記録する（5.0.0〜6.0.0 の前の動き） */
+function recordIgnoredFiles(): boolean {
+    return vscode.workspace.getConfiguration().get<boolean>('vereve.recordIgnoredFiles') === true;
+}
+
+/**
+ * rels のうち、記録の対象外（親リポジトリの無視の対象）のもの。設定で記録するときは空。
+ * 判定できなかった（Git が失敗した）パスは対象外にしない（記録が止まらないように。ログに 1 回だけ出す）
+ */
+function ignoredForRecording(rootPath: string, rels: readonly string[]): Set<string> {
+    if (recordIgnoredFiles() || rels.length === 0) { return new Set(); }
+    const r = ignoreCache.filter(rootPath, rels);
+    if (r.failed && !ignoreCheckFailureLogged) {
+        ignoreCheckFailureLogged = true;
+        ExtensionLogger.log('[記録] 無視の対象（.gitignore）かどうかを Git で判定できなかったため、記録の対象に含めました', 'WARN');
+    }
+    return r.ignored;
+}
+
 /** いまの記録（shadow の index）。速い記録のメモリから読み（Git を起動しない）、使えなければ git ls-files で読む */
 function readRecordedEntries(shadowRepoPath: string): Map<string, RecordedEntry> {
     if (vscode.workspace.getConfiguration().get<boolean>('vereve.fastMicroCommit') !== false) {
@@ -1728,8 +1775,8 @@ function readRecordedEntries(shadowRepoPath: string): Map<string, RecordedEntry>
  * 記録は保存のイベントでしか起きないので、ターミナルの AI・git pull・整形ツールが書いた変更は記録に無い。
  * そのまま「同じ中身に戻した保存」や「過去へ戻る」でワークスペースを書き直すと、その変更が履歴のどこにも無いまま消えていた。
  * 保存を記録する前（savedRel はそのファイル。比べない）と、過去へ戻る前に呼ぶ。
- * 比べるのは、記録（index）にあるパスと、Overlay が管理するパス（過去へ戻ると消される）。消えたファイル・未保存の編集があるファイルは
- * 比べない。差があれば記録して true
+ * 比べるのは、記録（index）にあるパスと、Overlay が管理するパス（過去へ戻ると消される）。消えたファイル・未保存の編集があるファイル・
+ * 記録の対象外（無視の対象）は比べない。差があれば記録して true
  */
 async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Promise<boolean> {
     const shadowRepoPath = shadowWorkTreePath(rootPath);
@@ -1751,6 +1798,9 @@ async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Pro
                 isMicroGitArtifactPath(path.join(rootPath, ...rel.split('/')), rootPath),
             cache: workspaceHashCache,
         });
+        if (!drift.length) { return false; }
+        const ignored = ignoredForRecording(rootPath, drift.map((d) => d.rel));
+        drift = drift.filter((d) => !ignored.has(d.rel));
         if (!drift.length) { return false; }
     } catch (err: unknown) {
         ExtensionLogger.log(`[記録] ワークスペースと記録の差を調べられませんでした: ${err instanceof Error ? err.message : String(err)}`, 'WARN');
@@ -1804,6 +1854,19 @@ async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Pro
 function resetShadowIndexTo(shadowRepoPath: string, commit: string): void {
     checkpointShadowSync(shadowRepoPath); // ADR-0014。貯めている分は runGit の関所が先に書き出す（ADR-0015）
     resetShadowIndex(gitRunner, shadowRepoPath, commit);
+}
+
+/**
+ * 過去へ戻るときに書きも消しもしないパス：エディタに未保存の編集があるもの（§2.1.1 の B）と、
+ * 記録の対象外（無視の対象。以前の版で記録されていても、いまは verEve が管理しない）
+ */
+function collectSyncSkipPaths(rootPath: string, managed: Iterable<string>): { skip: Set<string>; dirty: Set<string> } {
+    const dirty = collectDirtyPaths(rootPath);
+    const ignored = ignoredForRecording(rootPath, [...new Set(managed)]);
+    for (const rel of ignored) {
+        ExtensionLogger.log(`[反映] 記録の対象外（無視の対象）のため、書き換えず・消さずに残した: ${rel}`);
+    }
+    return { skip: new Set([...dirty, ...ignored]), dirty };
 }
 
 /**
