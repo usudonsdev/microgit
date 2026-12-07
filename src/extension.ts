@@ -43,6 +43,7 @@ import { GitRunner, isSafeGitRef, MicroCommitInput, MicroCommitOutcome, recordMi
 import { findInPath, KernelSettings, planLaunch } from './kernel/launchers';
 import { LEGACY_MICROGIT_DIRS, MICROGIT_ROOT_NAME, aiPendingPath, logsDir, migrateLegacyMicrogitLayout } from './layout';
 import {
+    ensureMicrogitExcluded,
     ensureShadowRepoForBranch,
     fetchMicrogitRefsFromOrigin,
     importFromParentRefs,
@@ -1618,6 +1619,8 @@ function ensureShadowRepo(mainRepoPath: string): void {
         throw new Error('記録可能なブランチ上でのみシャドウを初期化できます');
     }
     ensureShadowRepoForBranch(mainRepoPath, branch!, (m, l) => ExtensionLogger.log(m, l));
+    // .microgit/ を利用者の git add -A に混ぜない（5.12 の High。1 回の実行で 1 回だけ Git を起動する）
+    ensureMicrogitExcluded(mainRepoPath, (m, l) => ExtensionLogger.log(m, l));
 }
 
 /**
@@ -1842,6 +1845,7 @@ class ExtensionLogger {
         // 対象ブランチ以外では成果物を作らない（他ブランチへの混入防止）
         if (!isOnTargetBranch(workspaceRoot)) { return; }
         try {
+            ensureMicrogitExcluded(workspaceRoot, (m, l) => ExtensionLogger.log(m, l)); // .microgit/ を作る前に（5.12 の High）
             const logFolder = logsDir(workspaceRoot);
             fs.mkdirSync(logFolder, { recursive: true });
             fs.writeFileSync(path.join(logFolder, 'log_latest.json'), JSON.stringify(this.logRecords, null, 2), 'utf8');
