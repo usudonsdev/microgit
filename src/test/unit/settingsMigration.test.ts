@@ -52,9 +52,12 @@ describe('旧設定 microgit.* から vereve.* への引き継ぎ', () => {
         assert.deepStrictEqual(planSettingsMigration(['global'], { notASetting: { global: 1 } }, {}), []);
     });
 
-    test('引き継ぎ対象は package.json の設定 vereve.* と過不足なく一致する', () => {
+    test('引き継ぎ対象は package.json の設定 vereve.* と過不足なく一致する（verEve で新しく足した設定を除く）', () => {
+        // 旧 MicroGit に無かった設定（引き継ぐ旧キーが無い）。recordIgnoredFiles は 2026-12 の総合レビュー 5.12 で足した
+        const NEW_IN_VEREVE = ['recordIgnoredFiles'];
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', '..', 'package.json'), 'utf8'));
-        const declared = Object.keys(pkg.contributes.configuration.properties).map((k) => k.replace(/^vereve\./, '')).sort();
+        const declared = Object.keys(pkg.contributes.configuration.properties).map((k) => k.replace(/^vereve\./, ''))
+            .filter((k) => !NEW_IN_VEREVE.includes(k)).sort();
         assert.deepStrictEqual([...MIGRATED_SETTING_NAMES].sort(), declared);
     });
 

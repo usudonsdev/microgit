@@ -664,6 +664,22 @@ export class FastMicroCommitter {
         if (this.refState) { this.refState.symbolic = BRANCH; this.refState.head = this.refState.branch; }
     }
 
+    /**
+     * いまの記録（メモリの index。書き出しを遅らせている分も含む）の「パス → モードと blob」。
+     * 保存のたびに、ワークスペースと記録の差を探すのに使う（workspaceDrift.ts。Git を起動しないため）。
+     * index が外で書き換わっていれば読み直す。前提から外れたら FastPathUnsupported（呼ぶ側は git ls-files で読む）
+     */
+    recordedEntries(): Map<string, { mode: string; blob: string }> {
+        this.ensureLoaded();
+        this.reloadIndexIfChanged();
+        const map = new Map<string, { mode: string; blob: string }>();
+        for (const e of this.index.entries) {
+            const mode = (e.mode & 0o170000) === 0o120000 ? '120000' : (e.mode & 0o170000) === 0o160000 ? '160000' : (e.mode & 0o111) ? '100755' : '100644';
+            map.set(e.path, { mode, blob: e.hash });
+        }
+        return map;
+    }
+
     /** 1 回の保存を記録する。前提から外れたら FastPathUnsupported（何も書く前に判断できるものは書く前に投げる） */
     record(input: MicroCommitInput): MicroCommitOutcome {
         // fsync の回数と時間（#45）。段階ごとの時間には fsync も含まれるので、別に数えて見分ける

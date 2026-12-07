@@ -149,6 +149,47 @@ export function ensureShadowRepoForBranch(
     return workTree;
 }
 
+/** info/exclude に足す行（互換のため旧名のまま：保存場所のフォルダ名 .microgit/。先頭の / で、リポジトリの直下だけを指す） */
+export const MICROGIT_EXCLUDE_LINE = '/.microgit/';
+
+/** この実行の中で info/exclude を確かめ済みのリポジトリ（毎回 Git を起動しないため） */
+const excludeEnsured = new Set<string>();
+
+/**
+ * 親リポジトリの info/exclude に `/.microgit/` を書く（総合レビュー 2026-12 の 5.12 の High）。
+ * `.microgit/` はワークスペースの直下にできる verEve の作業場所（shadow の作業ツリー・層・ログ）で、無視に入っていないと
+ * 利用者の `git add -A` で通常のコミットに混ざる。.gitignore ではなく info/exclude に書くのは、利用者の追跡するファイルを
+ * 書き換えないため（info/exclude は共有されず、その PC のそのリポジトリだけに効く）。
+ * git worktree では info/exclude の場所が `.git/info/exclude` ではない（共通の Git ディレクトリの下）ので、
+ * `git rev-parse --git-path info/exclude` で求める。すでに同じ意味の行（`.microgit`・`.microgit/`・`/.microgit`・`/.microgit/`）があれば何もしない。
+ * 書いたら true。Git のリポジトリでない・書けないときは false（例外にしない）
+ */
+export function ensureMicrogitExcluded(
+    mainRepoPath: string,
+    log?: (message: string, level?: 'INFO' | 'WARN' | 'ERROR') => void,
+): boolean {
+    const key = path.resolve(mainRepoPath);
+    if (excludeEnsured.has(key)) { return false; }
+    const rel = tryRunParent(mainRepoPath, ['rev-parse', '--git-path', 'info/exclude'])?.trim();
+    if (!rel) { return false; }
+    excludeEnsured.add(key);
+    const excludePath = path.resolve(mainRepoPath, rel);
+    try {
+        const current = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf8') : '';
+        const already = current.split(/\r?\n/).map((l) => l.trim()).some((l) => /^\/?\.microgit\/?$/.test(l));
+        if (already) { return false; }
+        fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+        const eol = current.includes('\r\n') ? '\r\n' : '\n';
+        const sep = current.length > 0 && !current.endsWith('\n') ? eol : '';
+        fs.appendFileSync(excludePath, `${sep}# verEve の作業場所（自動で追加）${eol}${MICROGIT_EXCLUDE_LINE}${eol}`, 'utf8');
+        log?.(`info/exclude に ${MICROGIT_EXCLUDE_LINE} を追加しました: ${excludePath}`);
+        return true;
+    } catch (err: unknown) {
+        log?.(`info/exclude に書けませんでした（.microgit/ を git add -A で入れないよう注意）: ${err instanceof Error ? err.message : String(err)}`, 'WARN');
+        return false;
+    }
+}
+
 /** execGitAsync の結果。Git の失敗は例外でなく code（非 0）で表す。 */
 interface GitResult {
     /** 終了コード。Git を起動できなかったときは -1 */

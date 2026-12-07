@@ -769,10 +769,36 @@ function filesContentEqual(a: string, b: string): boolean {
 }
 
 /**
- * ワークスペースへ同期したファイルの記録（相対パス → merge 側のサイズと更新時刻）。
+ * ワークスペースへ同期したファイルの記録（相対パス → merge 側のサイズと更新時刻、ワークスペース側の stat と、覚えた時刻）。
  * syncMergeToWorkspace が、同じファイルをもう一度読んで比べるのを避けるために使う。
+ *
+ * 以前は merge 側の stat とワークスペース側の大きさだけを見ていたので、同じ時点へ 2 回戻ると、そのあいだに
+ * ワークスペースで同じバイト数に書き換えた変更が戻らなかった（総合レビュー 2026-12 の 5.12 の High）。
+ * いまはワークスペース側の大きさ・更新時刻・変更時刻（ctime）・inode も覚え、全部が同じで、かつ覚えた時刻（at）より
+ * SYNC_CACHE_RACY_MS 以上前に更新されたファイルだけ読まずに済ませる（更新時刻の粒度より短い間の書き換えを見逃さない。
+ * Git の racy-git と同じ考え）。古い形の記録（d が無い）は使わず、中身を比べ直す
  */
-type WorkspaceSyncCache = Record<string, { size: number; mtimeMs: number }>;
+type WorkspaceSyncCache = Record<string, {
+    size: number;
+    mtimeMs: number;
+    /** ワークスペース側の stat（書いた・同じと確かめた直後のもの） */
+    d?: { size: number; mtimeMs: number; ctimeMs: number; ino: number };
+    /** 覚えた時刻（Date.now()） */
+    at?: number;
+}>;
+
+/** 同期の記録を信じない、更新から覚えるまでの短さ（ms） */
+const SYNC_CACHE_RACY_MS = 2000;
+
+/** ワークスペース側の stat を、同期の記録に入れる形にする */
+function destStamp(to: string): { size: number; mtimeMs: number; ctimeMs: number; ino: number } | undefined {
+    try {
+        const st = fs.statSync(to);
+        return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino } : undefined;
+    } catch {
+        return undefined;
+    }
+}
 
 /** 同期の記録のファイル（`meta/workspace-sync.json`）のパス。 */
 function syncCachePath(paths: OverlayPaths): string {
@@ -1055,7 +1081,7 @@ function prepareWorkspaceTarget(workspaceRoot: string, rel: string): boolean {
 
 /**
  * merge/ の内容をワークスペースへ同期する。
- * size+mtime キャッシュと inode 一致でフルリード比較を避ける。
+ * merge 側とワークスペース側の stat を覚えたキャッシュ（WorkspaceSyncCache。racy の判定つき）と inode 一致でフルリード比較を避ける。
  *
  * 順番は「消す → 書く」（#14 の差分テストで見つけた N-7）。以前は「書く → 消す」で、
  * ファイル p がディレクトリ p/ に置き換わった時点へ戻ると、まだ残っている古い p のせいで
@@ -1124,20 +1150,21 @@ export function syncMergeToWorkspace(
             cached &&
             cached.size === srcStat.size &&
             cached.mtimeMs === srcStat.mtimeMs &&
-            fs.existsSync(to)
+            cached.d && cached.at !== undefined
         ) {
-            try {
-                const dstStat = fs.statSync(to);
-                if (dstStat.isFile() && dstStat.size === srcStat.size) {
-                    nextCache[rel] = cached;
-                    skipped++;
-                    continue;
-                }
-            } catch { /* fall through */ }
+            const d = destStamp(to);
+            if (
+                d && d.size === cached.d.size && d.mtimeMs === cached.d.mtimeMs && d.ctimeMs === cached.d.ctimeMs && d.ino === cached.d.ino &&
+                d.mtimeMs < cached.at - SYNC_CACHE_RACY_MS
+            ) {
+                nextCache[rel] = cached;
+                skipped++;
+                continue;
+            }
         }
 
         if (fs.existsSync(to) && filesContentEqual(from, to)) {
-            nextCache[rel] = { size: srcStat.size, mtimeMs: srcStat.mtimeMs };
+            nextCache[rel] = { size: srcStat.size, mtimeMs: srcStat.mtimeMs, d: destStamp(to), at: Date.now() };
             skipped++;
             continue;
         }
@@ -1148,7 +1175,7 @@ export function syncMergeToWorkspace(
         }
         fs.copyFileSync(from, to);
         written.push(rel);
-        nextCache[rel] = { size: srcStat.size, mtimeMs: srcStat.mtimeMs };
+        nextCache[rel] = { size: srcStat.size, mtimeMs: srcStat.mtimeMs, d: destStamp(to), at: Date.now() };
     }
 
     dag.managedFiles = Array.from(managed).sort();
