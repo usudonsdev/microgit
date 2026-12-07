@@ -22,6 +22,7 @@ import {
     ensureLayerExists,
     ensureOverlayDirs,
     exportCommitLayer,
+    getOverlayPaths,
     isOverlayCheckoutEnabled,
     readDag,
     removeFromWriteLayer,
@@ -39,7 +40,8 @@ import { SaveTimer, SaveTimingLog } from './saveTiming';
 import { firstTagAtHead, readRef, readSymbolicHead, resolveGitDir } from './fastGit/refs';
 import { recoverJournals } from './fastGit/journal';
 import { flushPendingGitWrites, registerPendingFlusher } from './fastGit/pendingWrites';
-import { GitRunner, isSafeGitRef, MicroCommitInput, MicroCommitOutcome, recordMicroCommitViaGitCli } from './microCommit';
+import { GitRunner, isSafeGitRef, MicroCommitDelta, MicroCommitInput, MicroCommitOutcome, recordMicroCommitViaGitCli, resetShadowIndex } from './microCommit';
+import { DriftEntry, findWorkspaceDrift, readRecordedIndexViaGit, RecordedEntry, recordWorkspaceDrift, WorkspaceHashCache } from './workspaceDrift';
 import { findInPath, KernelSettings, planLaunch } from './kernel/launchers';
 import { LEGACY_MICROGIT_DIRS, MICROGIT_ROOT_NAME, aiPendingPath, logsDir, migrateLegacyMicrogitLayout } from './layout';
 import {
@@ -54,6 +56,7 @@ import {
     shadowWorkTreePath,
 } from './shadowStore';
 import {
+    buildDriftCommitMessage,
     buildMainIntervalOptions,
     buildMicroCommitMessage,
     parseMainHeadFromMessage,
@@ -357,7 +360,19 @@ export function activate(context: vscode.ExtensionContext) {
                         return;
                     }
 
-                    timer.mark('policy');
+                    const savedRel = toPosixRelative(rootPath, absPath);
+                    // 保存を記録する前に、エディタを通らずに変わったファイル（ターミナルの AI・git pull・整形ツール）を先に記録する。
+                    // この保存が「以前と同じ中身」で過去へ戻っても、その変更が履歴に残る（5.12 の Blocker。設計方針 §2.1.2）。
+                    // 記録できなければ、ワークスペースを書き直しうるこの保存の記録をやめて知らせる
+                    try {
+                        await recordDriftBeforeChange(rootPath, savedRel);
+                    } catch (driftErr: unknown) {
+                        const msg = driftErr instanceof Error ? driftErr.message : String(driftErr);
+                        vscode.window.showErrorMessage(`[verEve] ${msg}。この保存は記録していません（ワークスペースは書き換えていません）`);
+                        saveResult = 'error';
+                        return;
+                    }
+                    timer.mark('policy'); // 差の確認（ふつうは stat だけ）も policy に数える
                     lastSaveOutcome = undefined;
                     const result = await runShadowCommit(rootPath, absPath, snapshot, timer);
                     saveResult = result;
@@ -372,6 +387,13 @@ export function activate(context: vscode.ExtensionContext) {
                             const head = outcome?.head ?? tryRunGit(shadowWorkTreePath(rootPath), ['rev-parse', 'HEAD'])?.trim();
                             if (head) {
                                 await applyOverlayCheckout(rootPath, head, { syncWorkspace: result === 'rewound' });
+                                // ワークスペースを戻った先の姿にしたので、index も合わせる。残すと、次の保存に戻る前の
+                                // 他のファイルの中身が混ざる（5.12 の High）。Overlay を使わないときはワークスペースを書き直さないので、index もそのまま
+                                try {
+                                    resetShadowIndexTo(shadowWorkTreePath(rootPath), head);
+                                } catch (idxErr: unknown) {
+                                    ExtensionLogger.log(`[記録] index を戻った先に合わせられませんでした: ${idxErr instanceof Error ? idxErr.message : String(idxErr)}`, 'WARN');
+                                }
                             }
                         }
                         timer.mark('overlay');
@@ -1544,9 +1566,14 @@ async function sharedTimeTravel(target: string, rootPath: string): Promise<void>
         if (!isSafeGitRef(targetHash)) {
             throw new Error('コミット参照を解決できませんでした');
         }
+        // 戻る前に、エディタを通らずに変わったファイルを先に記録する（5.12 の Blocker。設計方針 §2.1.2）。
+        // 記録できなければ戻らない（下の catch で知らせる。ワークスペースはまだ何も書き換えていない）
+        await recordDriftBeforeChange(rootPath);
         checkpointShadowSync(shadowRepoPath);
         runGit(shadowRepoPath, ['update-ref', 'refs/heads/micro-history', targetHash]);
         runGit(shadowRepoPath, ['symbolic-ref', 'HEAD', 'refs/heads/micro-history']);
+        // index も戻った先に合わせる。HEAD だけ動かすと、次の保存に戻る前の他のファイルの中身が混ざる（5.12 の High）
+        resetShadowIndexTo(shadowRepoPath, targetHash);
 
         if (target.startsWith('mb-')) {
             currentMicroBranchTag = target;
@@ -1604,6 +1631,179 @@ async function sharedTimeTravel(target: string, rootPath: string): Promise<void>
         const message = err instanceof Error ? err.message : String(err);
         vscode.window.showErrorMessage(`タイムトラベルに失敗しました: ${message}`);
     }
+}
+
+/** マイクロコミットの作者・記録者（commit-tree の環境） */
+function microCommitEnv(): NodeJS.ProcessEnv {
+    return {
+        ...process.env,
+        // 互換のため旧名のまま：履歴に残る作者。fastMicroCommit（reflog の識別）と同じ値でなければならず、
+        // 改名すると既存の履歴と作者が混在する（docs/design-policy.md の改名の節）
+        GIT_AUTHOR_NAME: 'MicroGit',
+        GIT_AUTHOR_EMAIL: 'microgit@local',
+        GIT_COMMITTER_NAME: 'MicroGit',
+        GIT_COMMITTER_EMAIL: 'microgit@local',
+    };
+}
+
+/**
+ * 新しいコミットの層を書き出す（Overlay を使うときだけ）。カーネル版が起動済みならカーネル版で、そうでなければ Node 版で。
+ * カーネル版で作れたら true。recordedPaths はこのコミットで記録したパス（Node 版の書き込み層から外す。ログにも出す）。runShadowCommit と recordDriftBeforeChange が呼ぶ
+ */
+async function writeCommitLayer(
+    mainRepoPath: string,
+    shadowRepoPath: string,
+    commitHash: string,
+    parentHash: string | undefined,
+    recordedPaths: readonly string[],
+    delta?: MicroCommitDelta,
+): Promise<boolean> {
+    const label = recordedPaths.length > 1 ? `${recordedPaths[0]} ほか ${recordedPaths.length - 1} 件` : (recordedPaths[0] ?? '');
+    // まだ起動していなければ裏で起動を始め、今回は Node 版の層を書き出す。
+    // カーネル版で層を作れたら、Node 版の層とビューは作らない（あとで Node 版に切り替わったら ensureLayerExists が作る）
+    let recordedByKernel = false;
+    if (useOverlayCheckout() && backendSelector?.wantsKernel) {
+        const kernel = backendSelector.readyKernel();
+        if (!kernel) {
+            void backendSelector.ensureKernel();
+        } else {
+            try {
+                // 速い記録が「親からの変化」を知っていれば、それで層を作る（Git を起動しない。#37）
+                const r = await kernel.recordCommit(shadowRepoPath, commitHash, delta);
+                recordedByKernel = true;
+                ExtensionLogger.log(
+                    `[Overlay/kernel] 層を記録: ${commitHash.substring(0, 7)} ${r.snapshot ? '写しの層' : '差分の層'}${r.fromDelta ? '（記録の変化から）' : ''} ` +
+                    `depth=${r.depth} bytes=${r.bytes} ${r.elapsedMs}ms (${label})`
+                );
+            } catch (kernelErr: unknown) {
+                backendSelector.reportError(kernelErr);
+            }
+        }
+    }
+    if (useOverlayCheckout() && !recordedByKernel) {
+        try {
+            const overlayPaths = ensureOverlayDirs(mainRepoPath);
+            exportCommitLayer(
+                shadowRepoPath,
+                overlayPaths,
+                commitHash,
+                parentHash,
+                currentMicroBranchTag,
+                runGit,
+                tryRunGit,
+            );
+            for (const rel of recordedPaths) { removeFromWriteLayer(overlayPaths, currentMicroBranchTag, rel); }
+            ExtensionLogger.log(
+                `[Overlay] レイヤ+ビュー展開: layers/${commitHash.substring(0, 7)} ` +
+                `view=${commitHash.substring(0, 7)} (${label})`
+            );
+        } catch (overlayErr: unknown) {
+            const msg = overlayErr instanceof Error ? overlayErr.message : String(overlayErr);
+            ExtensionLogger.log(`[Overlay] レイヤ書き出しに失敗: ${msg}`, 'WARN');
+        }
+    }
+    return recordedByKernel;
+}
+
+/** ワークスペースのファイルの blob の覚え（workspaceDrift.ts）。保存のたびに、記録したことのある全パスを読み直さないため */
+const workspaceHashCache = new WorkspaceHashCache();
+/** いまの記録（shadow の index）。速い記録のメモリから読み（Git を起動しない）、使えなければ git ls-files で読む */
+function readRecordedEntries(shadowRepoPath: string): Map<string, RecordedEntry> {
+    if (vscode.workspace.getConfiguration().get<boolean>('vereve.fastMicroCommit') !== false) {
+        try {
+            const gitDir = resolveGitDir(shadowRepoPath);
+            let fc = fastCommitters.get(gitDir);
+            if (!fc) {
+                fc = new FastMicroCommitter(shadowRepoPath, () => getDurability() === 'power');
+                fastCommitters.set(gitDir, fc);
+            }
+            return fc.recordedEntries();
+        } catch { /* 下の Git に任せる */ }
+    }
+    return readRecordedIndexViaGit(gitRunner, shadowRepoPath);
+}
+
+/**
+ * ワークスペースと記録の差を、先に 1 つのコミットとして記録する（総合レビュー 2026-12 の 5.12 の Blocker。設計方針 §2.1.2）。
+ * 記録は保存のイベントでしか起きないので、ターミナルの AI・git pull・整形ツールが書いた変更は記録に無い。
+ * そのまま「同じ中身に戻した保存」や「過去へ戻る」でワークスペースを書き直すと、その変更が履歴のどこにも無いまま消えていた。
+ * 保存を記録する前（savedRel はそのファイル。比べない）と、過去へ戻る前に呼ぶ。
+ * 比べるのは、記録（index）にあるパスと、Overlay が管理するパス（過去へ戻ると消される）。消えたファイル・未保存の編集があるファイルは
+ * 比べない。差があれば記録して true
+ */
+async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Promise<boolean> {
+    const shadowRepoPath = shadowWorkTreePath(rootPath);
+    if (!fs.existsSync(path.join(shadowRepoPath, '.git'))) { return false; }
+    let drift: DriftEntry[];
+    try {
+        const recorded = readRecordedEntries(shadowRepoPath);
+        const extra = useOverlayCheckout() ? readDag(getOverlayPaths(rootPath)).managedFiles : [];
+        if (recorded.size === 0 && extra.length === 0) { return false; }
+        const dirty = collectDirtyPaths(rootPath);
+        drift = findWorkspaceDrift({
+            workspaceRoot: rootPath,
+            recorded,
+            extraPaths: extra,
+            skip: (rel) =>
+                rel === savedRel ||
+                dirty.has(rel) ||
+                !isSafeRepoRelativePath(rel, rootPath) ||
+                isMicroGitArtifactPath(path.join(rootPath, ...rel.split('/')), rootPath),
+            cache: workspaceHashCache,
+        });
+        if (!drift.length) { return false; }
+    } catch (err: unknown) {
+        ExtensionLogger.log(`[記録] ワークスペースと記録の差を調べられませんでした: ${err instanceof Error ? err.message : String(err)}`, 'WARN');
+        return false;
+    }
+
+    // 速い記録を通らずに Git のコマンドで書くので、ジャーナルを確定させる（ADR-0014）。貯めている分は runGit の関所が書き出す（ADR-0015）
+    checkpointShadowSync(shadowRepoPath);
+    let outcome: MicroCommitOutcome;
+    try {
+        const rels = drift.map((d) => d.rel);
+        outcome = recordWorkspaceDrift(gitRunner, {
+            workspaceRoot: rootPath,
+            shadowRepoPath,
+            drift,
+            currentTag: currentMicroBranchTag,
+            message: () => {
+                const mainHeadAtSave = readMainHead(rootPath);
+                return buildDriftCommitMessage(rels, mainHeadAtSave && isSafeGitRef(mainHeadAtSave) ? mainHeadAtSave : undefined);
+            },
+            commitEnv: microCommitEnv(),
+        });
+    } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : String(err);
+        ExtensionLogger.log(`[記録] エディタを通らない変更の記録に失敗しました: ${message}`, 'ERROR');
+        throw new Error(`エディタを通らない変更（${drift.length} 件）を記録できませんでした: ${message}`);
+    }
+    if (outcome.kind !== 'created') { return false; }
+    currentMicroBranchTag = outcome.tag;
+    await writeCommitLayer(rootPath, shadowRepoPath, outcome.commit, outcome.parent, drift.map((d) => d.rel));
+    for (const d of drift) {
+        ExtensionLogger.log(`[記録] エディタを通らずに変わっていたファイルを先に記録: ${d.rel}（${d.kind === 'added' ? '記録に無かった' : '中身が違った'}）`, 'WARN');
+    }
+    ExtensionLogger.log(`[記録] ワークスペースとの差を記録: ${outcome.commit.substring(0, 7)} tag=${currentMicroBranchTag}（${drift.length} 件）`);
+    vscode.window.setStatusBarMessage(
+        `[verEve] エディタを通らずに変わった ${drift.length} 件のファイルを、先に記録しました（${outcome.commit.substring(0, 7)}）`,
+        5000,
+    );
+    const branch = getCurrentBranch(rootPath);
+    if (isRecordableBranch(branch)) {
+        schedulePublishToParent(rootPath, branch!);
+    }
+    return true;
+}
+
+/**
+ * shadow の index を commit の tree に合わせる（5.12 の High。microCommit.ts の resetShadowIndex）。
+ * ワークスペースを commit の姿に書き直したとき（過去へ戻る、同じ中身に戻した保存で Overlay が書き直したとき）に呼ぶ。
+ * 速い記録は、次の記録で index のファイルが変わったことに気づいて読み直す
+ */
+function resetShadowIndexTo(shadowRepoPath: string, commit: string): void {
+    checkpointShadowSync(shadowRepoPath); // ADR-0014。貯めている分は runGit の関所が先に書き出す（ADR-0015）
+    resetShadowIndex(gitRunner, shadowRepoPath, commit);
 }
 
 /**
@@ -1687,15 +1887,7 @@ async function runShadowCommit(
                     mainHeadAtSave && isSafeGitRef(mainHeadAtSave) ? mainHeadAtSave : undefined,
                 );
             },
-            commitEnv: {
-                ...process.env,
-                // 互換のため旧名のまま：履歴に残る作者。fastMicroCommit（reflog の識別）と同じ値でなければならず、
-                // 改名すると既存の履歴と作者が混在する（docs/design-policy.md の改名の節）
-                GIT_AUTHOR_NAME: 'MicroGit',
-                GIT_AUTHOR_EMAIL: 'microgit@local',
-                GIT_COMMITTER_NAME: 'MicroGit',
-                GIT_COMMITTER_EMAIL: 'microgit@local',
-            },
+            commitEnv: microCommitEnv(),
         });
         timer?.mark('commit');
         timer?.recorded();
@@ -1723,49 +1915,7 @@ async function runShadowCommit(
         const currentHead = outcome.parent ?? '';
         currentMicroBranchTag = outcome.tag;
 
-        // まだ起動していなければ裏で起動を始め、今回は Node 版の層を書き出す。
-        // カーネル版で層を作れたら、Node 版の層とビューは作らない（あとで Node 版に切り替わったら ensureLayerExists が作る）
-        let recordedByKernel = false;
-        if (useOverlayCheckout() && backendSelector?.wantsKernel) {
-            const kernel = backendSelector.readyKernel();
-            if (!kernel) {
-                void backendSelector.ensureKernel();
-            } else {
-                try {
-                    // 速い記録が「親からの変化」を知っていれば、それで層を作る（Git を起動しない。#37）
-                    const r = await kernel.recordCommit(shadowRepoPath, commitHash, outcome.kind === 'created' ? outcome.delta : undefined);
-                    recordedByKernel = true;
-                    ExtensionLogger.log(
-                        `[Overlay/kernel] 層を記録: ${commitHash.substring(0, 7)} ${r.snapshot ? '写しの層' : '差分の層'}${r.fromDelta ? '（記録の変化から）' : ''} ` +
-                        `depth=${r.depth} bytes=${r.bytes} ${r.elapsedMs}ms (${relativeFilePath})`
-                    );
-                } catch (kernelErr: unknown) {
-                    backendSelector.reportError(kernelErr);
-                }
-            }
-        }
-        if (useOverlayCheckout() && !recordedByKernel) {
-            try {
-                const overlayPaths = ensureOverlayDirs(mainRepoPath);
-                exportCommitLayer(
-                    shadowRepoPath,
-                    overlayPaths,
-                    commitHash,
-                    currentHead || undefined,
-                    currentMicroBranchTag,
-                    runGit,
-                    tryRunGit,
-                );
-                removeFromWriteLayer(overlayPaths, currentMicroBranchTag, relativeFilePath);
-                ExtensionLogger.log(
-                    `[Overlay] レイヤ+ビュー展開: layers/${commitHash.substring(0, 7)} ` +
-                    `view=${commitHash.substring(0, 7)} (${relativeFilePath})`
-                );
-            } catch (overlayErr: unknown) {
-                const msg = overlayErr instanceof Error ? overlayErr.message : String(overlayErr);
-                ExtensionLogger.log(`[Overlay] レイヤ書き出しに失敗: ${msg}`, 'WARN');
-            }
-        }
+        const recordedByKernel = await writeCommitLayer(mainRepoPath, shadowRepoPath, commitHash, currentHead || undefined, [relativeFilePath], outcome.delta);
 
         timer?.mark('layer');
         timer?.restorable();
