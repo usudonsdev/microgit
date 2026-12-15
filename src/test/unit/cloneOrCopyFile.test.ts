@@ -2,8 +2,9 @@
  * cloneOrCopyFile（overlay.ts）が、クローンでも通常の複写でも「ふつうの複写」と同じ結果になることを確かめる単体テスト。VS Code を使わない。
  * 観点：中身が同じ／複写の後に片方を書き換えても、もう片方は変わらない（クローンは書き込み時コピーで独立する）／
  * 既存のファイルを上書きできる／実行権が残る。
- * クローンが実際に使われるのは btrfs・XFS（reflink）・APFS など。ext4・NTFS では libuv が通常の複写に落ちる。
- * どちらの経路でも、このテストの観点は同じに成り立たなければならない（CI の macOS は APFS なので、クローンの経路を通る）。
+ * クローンが使われるのは Linux の btrfs・XFS（reflink）などだけ。ext4・tmpfs・macOS・Windows では通常の複写になる。
+ * どちらの経路でも、このテストの観点は同じに成り立たなければならない。CI（ubuntu、ext4）が通るのは通常の複写の経路だけで、
+ * クローンの経路は 2026-12-15 にループデバイスの btrfs で手で確かめた（docs/translayfs-evaluation.md §6.1 の 4）。
  * 実行は node scripts/run-unit-tests.mjs（先に npm run compile が要る）。
  */
 import * as assert from 'assert';

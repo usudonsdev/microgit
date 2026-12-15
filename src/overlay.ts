@@ -540,15 +540,17 @@ export function describeOverlayEngine(): string {
 }
 
 /**
- * ファイルを複写する。ファイルシステムが対応していれば、中身を写さずに「クローン」（reflink）で済ませる。
+ * ファイルを複写する。Linux で、ファイルシステムが対応していれば、中身を写さずに「クローン」（reflink）で済ませる。
  *
- * なぜ: Node.js 版は、過去のビューづくり・merge への載せ替え・作業ツリーへの書き戻しで、ファイルを丸ごと写している。
- * COPYFILE_FICLONE を渡すと、libuv が Linux では ioctl(FICLONE)（btrfs・XFS（reflink=1）・bcachefs など）、
- * macOS では copyfile の COPYFILE_CLONE（APFS）を試す。クローンは同じデータブロックを共有し、書いた側だけが
- * 新しいブロックを持つ（書き込み時コピー）ので、結果はふつうの複写と区別できない。
- * 対応しないファイルシステム（ext4・NTFS・tmpfs など）や、ボリュームをまたぐときは、libuv が黙って通常の複写に落ちる。
- * つまり、どの環境でも今より遅くならず、壊れもしない（FICLONE_FORCE は使わない。使うと対応しない環境で失敗する）。
- * 経緯は docs/translayfs-evaluation.md（TranslayFS の代わりに、上流の仕組みで丸ごとの複写を減らす）。
+ * COPYFILE_FICLONE を渡すと、libuv は Linux でだけ ioctl(FICLONE) を試す（btrfs・XFS（reflink=1）など）。
+ * 失敗すれば黙って通常の複写に落ちる（FICLONE_FORCE は使わない。使うと対応しない環境で失敗する）。
+ * クローンは書き込み時コピーで独立するので、結果はふつうの複写と区別できない。
+ * 効果の範囲（2026-12-15、libuv v1.51.0 の src/unix/fs.c で確かめた）:
+ * - Linux の btrfs では、フラグが無くても通常の複写（copy_file_range）がすでにクローンになっていた（実測）。
+ *   明示しておくことで、copy_file_range がクローンにしない場合（カーネルや FS の版による）にも試す。
+ * - macOS: libuv に copyfile(3) の経路は無く（v1.28.0 で削除）、FICLONE は Linux 専用の定数。効果なし。
+ * - Windows: CopyFileW を呼び、フラグは使わない。効果なし。
+ * 経緯は docs/translayfs-evaluation.md §6.1 の 4。
  */
 export function cloneOrCopyFile(src: string, dest: string): void {
     fs.copyFileSync(src, dest, fs.constants.COPYFILE_FICLONE);

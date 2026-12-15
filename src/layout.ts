@@ -63,7 +63,7 @@ function relocateTree(src: string, dest: string): void {
             fs.renameSync(src, dest);
             return;
         } catch {
-            fs.cpSync(src, dest, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
+            fs.cpSync(src, dest, { recursive: true });
             fs.rmSync(src, { recursive: true, force: true });
             return;
         }
@@ -75,7 +75,7 @@ function relocateTree(src: string, dest: string): void {
         try {
             fs.renameSync(from, to);
         } catch {
-            fs.cpSync(from, to, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
+            fs.cpSync(from, to, { recursive: true });
             fs.rmSync(from, { recursive: true, force: true });
         }
     }

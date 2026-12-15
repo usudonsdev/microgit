@@ -949,7 +949,7 @@ function moveDirectory(src: string, dest: string): void {
     try {
         fs.renameSync(src, dest);
     } catch {
-        fs.cpSync(src, dest, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
+        fs.cpSync(src, dest, { recursive: true });
         fs.rmSync(src, { recursive: true, force: true });
     }
 }

@@ -22,7 +22,7 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - **README・ストアの説明文・設定の説明の、プラットフォームごとの説明を書き直した**（Linux は `unshare -Urm` でホストのカーネルの OverlayFS を使い VM なし、Windows x64 は同梱の QEMU で Linux VM（WHPX が無ければ TCG）、Apple silicon Mac は Virtualization.framework で Linux VM、それ以外は Node.js 版。Node.js 版に切り替わる条件と理由、計測値の測り方、方式の確かめ方と選び方）。`package.json` の `description` を、何をする拡張かが一文で分かる文にした。動作は変えていない
 
 ### Performance
-- **Node.js 版でファイルを写すとき、ファイルシステムが対応していれば中身を写さずにクローン（reflink）で済ませる**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`）。対象は、過去のビューづくり（`copyTreeBytes`）、merge への層の重ね合わせ（`applyLayerOntoMerge`）、ハードリンクできないときの複写（`linkOrCopyFile`）、作業ツリーへの書き戻し（`syncMergeToWorkspace`）、ボリュームをまたぐ移動の `cpSync`。macOS（APFS）では、これまでの通常の複写がクローンになる（libuv が `copyfile` に `COPYFILE_CLONE` を付ける）。Linux の btrfs・XFS では、Node 22 の通常の複写（`copy_file_range`）がすでにクローンになっていた（btrfs で確かめた）ので、変わらない。ext4・NTFS・tmpfs などクローンできない環境では、これまでと同じ通常の複写になる。結果はどの環境でもふつうの複写と同じ（書き込み時コピーで独立する）。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)
+- **Node.js 版でファイルを写すとき、Linux でファイルシステムが対応していれば、中身を写さずにクローン（reflink）で済ませるよう明示した**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`。過去のビューづくり・merge への層の重ね合わせ・ハードリンクできないときの複写・作業ツリーへの書き戻し）。実際の効果は小さい：btrfs では通常の複写（`copy_file_range`）がもともとクローンになっていた（実測）。macOS と Windows では libuv がこのフラグを使わないので変わらない。結果はどの環境でもふつうの複写と同じ。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)
 
 ### Added
 - **旧設定の引き継ぎ**：初回の起動で、旧 `microgit.*` の設定（グローバル・ワークスペース）を、同じ範囲の未設定の `vereve.*` へコピーし、一度だけ知らせる。旧キーは消さず、新キーの既存の値は上書きしない
