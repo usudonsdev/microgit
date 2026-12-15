@@ -29,6 +29,15 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - Webview（サイドバーとグラフ）に Content-Security-Policy（nonce 方式）を付けた。
 - 「Publish Micro History」は、origin へ送る前に確認ダイアログ（origin の URL と、全ブランチの `refs/microgit/*` を送ること）を出すようにした。
 
+### Fixed（総合レビュー 2026-12 の 5.12。データが消える 3 件）
+- **エディタを通らない変更（ターミナルの AI エージェント・`git pull`・整形ツール）が消えないようにした**（Blocker）。以前は、そのあと別のファイルを以前と同じ中身に戻して保存すると、HEAD が過去へ戻り、ワークスペースの全ファイルが過去の中身で書き直されて、その変更が履歴のどこにも無いまま消えた。保存を記録する前と、過去へ戻る前に、記録と中身が違うファイルを先に 1 つの記録（`micro: recorded changes made outside the editor …`）として残す。記録できないときは、その保存の記録・ジャンプをやめて知らせる。設計方針 §2.1.2
+- **過去へ戻ったあとの保存が、戻る前の他のファイルの中身を記録していた**のを直した（High）。戻るときに隠しリポジトリの index も戻った先に合わせる（同じ中身に戻した保存で、Overlay がワークスペースを書き直したときも）
+- **同じ時点へ 2 回戻ると、そのあいだに同じバイト数で書き換えたファイルが戻らなかった**のを直した（High。Node.js 版の同期のキャッシュが、ワークスペース側の大きさしか見ていなかった）
+
+### Changed（総合レビュー 2026-12 の 5.12）
+- **親リポジトリの無視の対象（`.gitignore` など。`.env` など）を、既定で記録しない。** 以前は記録し、`Publish Micro History` で origin へ送っていた。過去へ戻るときも、そのファイルは書き換えない。新しい設定 `vereve.recordIgnoredFiles`（既定 false）を true にすると前と同じく記録する。README に、記録したものが Publish で origin に載ることを書いた。設計方針 §2.4.1
+- **`.microgit/` を親リポジトリの `info/exclude` に自動で足す**（`git add -A` で普段のコミットに混ざらないように。git worktree では共通の Git ディレクトリの下の `info/exclude`）。設計方針 §2.4
+
 ### 変えていないもの（互換のため旧名のまま）
 - 履歴の ref の名前空間 `refs/microgit/*`（とその一時 ref `refs/microgit-remote/*`）、保存場所 `.microgit/`・`.git/microgit/repos/`・`microgit-journal`、同梱の部品のファイル名（`microgit-agent`、`microgit-vm`、ゲストイメージ）、コミットの作者名。既存の履歴を読めなくしないため、また Mac で実機のビルドと検証ができないため
 
