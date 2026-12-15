@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "npm run typecheck && eslint src test scripts && node scripts/static-checks.mjs",
     "test": "node scripts/run-unit-tests.mjs",
-    "e2e": "npm run build:e2e && node test/e2e/run.mjs",
+    "e2e": "npm run build && npm run build:e2e && node test/e2e/run.mjs",
     "package": "npm run build && node scripts/package.mjs",
     "icons": "node scripts/render-icons.mjs"
   },

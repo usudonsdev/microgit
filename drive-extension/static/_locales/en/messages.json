@@ -1,0 +1,4 @@
+{
+  "extName": { "message": "verEve Folder History", "description": "Extension name" },
+  "extDescription": { "message": "Keeps every saved version of files in a folder you choose, on your PC. Share history with your team via Google Drive™ for desktop.", "description": "Extension description (max 132 chars)" }
+}

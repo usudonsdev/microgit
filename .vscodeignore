@@ -48,3 +48,5 @@ dist/**
 # CI で成果物を落とす場所（package.yml はリポジトリの外に落とすが、手元で同じ名前を使ったときのため）
 artifacts/**
 # 同梱の部品（resources/kernel）は scripts/package-vsix.mjs がターゲットごとに置く。ここでは外さない
+# 共有フォルダ版の Chrome 拡張（別の部品。版は drive-extension/package.json、配り方は Chrome ウェブストア）。VSIX には入れない
+drive-extension/**

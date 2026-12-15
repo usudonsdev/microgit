@@ -6,10 +6,12 @@
  *   --strict  浅い clone、またはタグが 1 つも見えないときに失敗にする（CI 用。actions/checkout は fetch-depth: 0 にする）。
  *             部品ごとのタグ（例 agent-v*）がまだ無いだけなら注意にとどめる（タグを push する前でも CI を通すため）
  *
- * 版を持つ部品は 2 つ（docs/versioning.md §1）:
+ * 版を持つ部品は 3 つ（docs/versioning.md §1）:
  *   extension  拡張機能（アプリ）。版は package.json の version、記録は CHANGELOG.md、タグは v<版>
  *   agent      ゲストの中で命令を受けるサーバー（microgit-agent）。版は guest/agent/main.go の agentVersion、
  *              記録は guest/agent/CHANGELOG.md、タグは agent-v<版>
+ *   drive      共有フォルダ版の Chrome 拡張（drive-extension/）。版は drive-extension/package.json の version
+ *              （static/manifest.json と package-lock.json も同じ値）、記録は drive-extension/CHANGELOG.md、タグは drive-v<版>
  *
  * 確かめること（部品ごと）:
  *   1. 版が x.y.z の形である
@@ -125,6 +127,18 @@ function agentShips(p) {
     return (p.endsWith('.go') && !p.endsWith('_test.go')) || p.endsWith('/go.mod') || p.endsWith('/go.sum');
 }
 
+/**
+ * パスが Chrome 拡張（drive-extension）の zip に入るもの（またはそれを作るもの）か。
+ * 試験・試験用の仕掛け（src/testhooks.ts は E2E の組み立てにだけ入る）・ストアの説明文・文書は含めない。
+ */
+function driveShips(p) {
+    if (p === 'LICENCE.md') { return true; } // zip に同梱する
+    if (!p.startsWith('drive-extension/')) { return false; }
+    const r = p.slice('drive-extension/'.length);
+    if (r === 'src/testhooks.ts') { return false; }
+    return r.startsWith('src/') || r.startsWith('static/') || r === 'package.json' || r === 'scripts/build.mjs';
+}
+
 const COMPONENTS = [
     {
         name: 'extension（拡張機能）',
@@ -146,6 +160,16 @@ const COMPONENTS = [
             return m ? m[1] : null;
         },
         ships: agentShips,
+    },
+    {
+        name: 'drive（共有フォルダ版の Chrome 拡張）',
+        tagPrefix: 'drive-v',
+        changelog: 'drive-extension/CHANGELOG.md',
+        versionAt: (rev) => {
+            const t = rev ? readAt(rev, 'drive-extension/package.json') : read('drive-extension/package.json');
+            try { return t === null ? null : JSON.parse(t).version; } catch { return null; }
+        },
+        ships: driveShips,
     },
 ];
 
@@ -213,6 +237,18 @@ const pkgVersion = JSON.parse(read('package.json')).version;
 const lock = JSON.parse(read('package-lock.json'));
 if (lock.version !== pkgVersion || lock.packages?.['']?.version !== pkgVersion) {
     errors.push(`package-lock.json の版（${lock.version} / ${lock.packages?.['']?.version}）が package.json（${pkgVersion}）と違う。npm install --package-lock-only で直す`);
+}
+// Chrome 拡張: manifest.json の版は package.json と同じ（ストアは manifest の版を見る。食い違うと、上げたつもりで上がらない）
+const drivePkg = JSON.parse(read('drive-extension/package.json'));
+const driveManifest = JSON.parse(read('drive-extension/static/manifest.json'));
+if (driveManifest.version !== drivePkg.version) {
+    errors.push(`drive-extension/static/manifest.json の版（${driveManifest.version}）が drive-extension/package.json（${drivePkg.version}）と違う`);
+}
+if (fs.existsSync(path.join(ROOT, 'drive-extension/package-lock.json'))) {
+    const dl = JSON.parse(read('drive-extension/package-lock.json'));
+    if (dl.version !== drivePkg.version || dl.packages?.['']?.version !== drivePkg.version) {
+        errors.push(`drive-extension/package-lock.json の版が drive-extension/package.json（${drivePkg.version}）と違う。drive-extension で npm install --package-lock-only`);
+    }
 }
 const mainGo = read('guest/agent/main.go');
 const agentVersion = mainGo.match(/agentVersion\s*=\s*"([^"]+)"/)?.[1];

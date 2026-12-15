@@ -1,0 +1,4 @@
+{
+  "extName": { "message": "verEve フォルダ履歴", "description": "拡張機能の名前" },
+  "extDescription": { "message": "選んだフォルダのファイルを保存のたびに PC 内へ記録し、いつでも前の版に戻せます。Google ドライブ™ パソコン版の共有フォルダでチームと履歴を共有できます。", "description": "拡張機能の説明（132 文字以内）" }
+}

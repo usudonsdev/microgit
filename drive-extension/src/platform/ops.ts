@@ -118,6 +118,8 @@ export async function refreshStatus(extra: Partial<Status> = {}, peek = false): 
 /** 操作を 1 つ走らせる。Service Worker からも、権限の都合でページからも呼ぶ */
 export async function runOp(op: OpName, args: Record<string, unknown> = {}): Promise<unknown> {
     const engine = await getEngine();
+    // 「数え直す」だけ（refresh）は作業中の印を付けない（ポップアップを開くたびに「作業中」と出さないため）
+    if (op === 'refresh') { return refreshStatus({}, true); }
     await patchStatus({ busy: op });
     try {
         switch (op) {
@@ -152,7 +154,6 @@ export async function runOp(op: OpName, args: Record<string, unknown> = {}): Pro
             case 'checkWritable': { await engine.checkWritable(); return true; }
             case 'setDeviceName': { const r = await engine.ensureDevice(String(args.name ?? '')); await refreshStatus(); return r; }
             case 'resetDevice': { const r = await engine.resetDeviceId(); await refreshStatus(); return r; }
-            case 'refresh': return refreshStatus({}, true);
         }
         throw new Error(`知らない操作: ${String(op)}`);
     } catch (e) {

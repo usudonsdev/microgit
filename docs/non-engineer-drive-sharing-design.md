@@ -2,6 +2,8 @@
 
 2026-10-18。調査の根拠は [non-engineer-history-storage-survey.md](./non-engineer-history-storage-survey.md)。非エンジニア版の全体計画は `origin/docs/release-5.1.0` の `docs/non-engineer-oss-plan.md`(このブランチには無い)。ここに書くのは**案**であり、未実装・未検証の前提を含む。実装の正本にはしない。
 
+> **2026-12-15 追記**: この設計を Chrome 拡張として実装した(`drive-extension/`、verEve フォルダ履歴 0.1.0、未公開。§9.4)。運び手・Publish/Fetch の手順・不変条件(§3〜§5)はこの文書のとおり。Chrome 拡張での実現と、この文書から変えた点(記録を差分にした、など)は [drive-extension-design.md](./drive-extension-design.md) §10、形式の正本は [drive-extension-format.md](./drive-extension-format.md)。§6 の実機の検証はまだで、[drive-extension-release.md](./drive-extension-release.md) §5 に引き継いだ。
+
 ## 1. 前提(利用者が確定させたもの)
 
 - 相手に Git を入れさせない。
@@ -138,7 +140,36 @@ F/
 - 管理者が入れる場合のため、情報システム担当に渡す依頼文のひな形を用意する。
 - 端末の種類に合わせて出し分ける(Windows と macOS)。
 
-### 9.4 アプリの形(確定): 独立したアプリ(.exe)
+### 9.4 アプリの形(確定 2026-12-15): Chrome 拡張
+
+**2026-12-15 に運営者が決め直した: 非エンジニア版は Chrome 拡張として出す**(「Google Drive 版を、Chrome 拡張としてリリースできそうなところまで仕上げて」)。実装は `drive-extension/`(verEve フォルダ履歴 0.1.0、未公開)。設計の詳細・採らなかった案・Chrome の制約は [drive-extension-design.md](./drive-extension-design.md)、形式は [drive-extension-format.md](./drive-extension-format.md)、公開の手順は [drive-extension-release.md](./drive-extension-release.md)。
+
+この形が決めること:
+
+- **運び手は変えない。** Drive for desktop(ファイルの同期)を使い、Drive API を使わない(§2)。拡張機能のページで、利用者に共有フォルダを選んでもらう(File System Access API)。§1 の「専用の拡張機能」は、この Chrome 拡張を指す。
+- **導入時の確認(§9.2)は、はじめの設定の画面で行う。** ただし、Chrome 拡張からは Drive for desktop の有無・起動・サインインを調べられない(ファイルの場所もプロセスも見えない)。できるのは、選んだフォルダに書けるか(確認 5)と、チームの目印(§3.1)の確認まで。確認 1〜2 は説明と公式ヘルプへの案内に置き換え、確認 4 は取り込みの「同期待ち」で間接に知らせる(drive-extension-design.md §4.8)。
+- **常駐の監視プロセスの代わりに、Chrome の中で定期的に確かめる。** Service Worker を `chrome.alarms` で約 1 分ごと(最短 30 秒)に起こし、フォルダを見て、変わったファイルを記録する。**Chrome が動いていない間の保存は記録されない**(次に Chrome を開いたときの中身として 1 つ記録される)。
+- **インストールは利用者単位で、管理者権限は要らない。** Chrome ウェブストアから入れる。企業の端末では、管理者が拡張機能を制限していることがある(Google Workspace・グループ ポリシーの設定)。
+- **署名と SmartScreen の問題は無くなる。** ストアの審査がその代わりになる。開発者の登録(登録料)と審査の待ちが要る(drive-extension-release.md)。
+- **macOS も同じ拡張機能で動く**(Chrome のパソコン版があれば)。Windows 専用ではなくなった。
+- エンジニア版(VS Code 拡張、`src/` 以下)とは別の実行体のまま。コードも共有しない(エンジニア版の `refs/microgit` とは混ぜない)。
+
+#### 9.4.1 Chrome 拡張にしたことによる制約(要約。詳細は drive-extension-design.md §4)
+
+| 制約 | 影響 | 対策 |
+|---|---|---|
+| Chrome が動いている間だけ記録する | 途中の版が残らないことがある | 画面と説明文で伝える。起動時に確かめる |
+| 確かめの間隔は最短 30 秒(`chrome.alarms`) | 30 秒より短い間の複数回の保存は、最後の中身だけ | 履歴の画面を開いている間は、FileSystemObserver(ページだけにある)で変化を受けて数秒で記録する |
+| フォルダへのアクセスの許可が切れうる | 許可し直すまで記録が止まる | バッジに「!」、ポップアップに「許可する」ボタン。ブラウザの再起動で許可が残るかは【未検証】 |
+| File System Access が要る | Chrome・Edge のパソコン版だけ。Firefox・Safari・スマートフォン・ChromeOS は対象外 | 説明文に書く |
+| 履歴は Chrome の拡張機能の保存場所(OPFS・IndexedDB) | 拡張機能を削除すると、この PC の履歴が消える | 書き出しの機能。共有に出した分は共有フォルダに残る |
+| 書き込みの一時ファイル(`.crswap`) | Chrome が書き込み中に作る | 記録しない。共有は一時名＋改名 |
+
+#### 9.4.2 置き換えた案(記録として残す): 独立したアプリ(.exe)
+
+> **2026-12-15 に置き換えた。** 理由: 運営者が Chrome 拡張として出すことに決めた。.exe は、コード署名の入手と運用(無いと SmartScreen で止まる)、インストーラー、Windows 専用(macOS は別に作る)、配布の経路を自分で持つこと、が要った。Chrome 拡張なら、ストアが配布と更新を受け持ち、同じものが Windows と macOS で動く。引き換えに、Chrome が閉じている間は記録できない、Drive for desktop の存在を調べられない、という制約を受け入れた(上の 9.4.1)。常駐の利点は、将来ネイティブ メッセージングの小さなプログラムを足して取り戻す余地がある(drive-extension-design.md §1 の D、§11)。
+>
+> 以下は置き換える前の本文(2026-10-18 時点)。
 
 利用者が確定させた。VS Code の拡張機能ではなく、独立した Windows アプリとして配布する。1 節の「専用の拡張機能」は、この専用アプリを指すものと読み替える。
 
@@ -153,12 +184,14 @@ F/
 
 ### 9.5 未決
 
+> 2026-12-15: Chrome 拡張にしたので、1 つ目の項目(Windows で Drive for desktop の存在を調べる方法)は、拡張機能からは調べられないため対象外になった(9.4)。残りの 2 項目は Chrome 拡張でも有効。
+
 - Windows で Drive for desktop の存在を調べる具体的な方法(登録情報、標準のインストール先、プロセス名、ドライブ文字の有無)。公式ヘルプで確認できておらず、実機で調べる。
 - 企業の管理下で、Drive for desktop の導入が制限されている場合の案内。
 - 公式ヘルプのどのページを正本として案内するか(選定と、変更への追従)。
 
 ## 10. 次の手順
 
-1. §6 の検証 1〜3 を、2 台以上の実機で行う。結果をこのファイルに追記する。
+1. §6 の検証 1〜3 を、2 台以上の実機で行う。結果をこのファイルに追記する。(2026-12-15: Chrome 拡張の実装ができたので、その拡張機能で行う。手順は [drive-extension-release.md](./drive-extension-release.md) §5)
 2. 成り立つ見込みが出たら、`non-engineer-oss-plan.md` の §6.4 と §7.5(共有)に、この案への参照を足す。段階 1〜3 の完了条件は変えない。
 3. エンジニア版の `refs/microgit` とは混ぜない(計画 §6.4 の方針を引き継ぐ)。

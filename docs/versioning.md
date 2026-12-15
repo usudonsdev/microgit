@@ -14,6 +14,7 @@
 |---|---|---|---|---|
 | 拡張機能（VS Code / Cursor の拡張。verEve 本体） | **アプリ** | `package.json` の `version`（`package-lock.json` も同じ値） | [CHANGELOG.md](../CHANGELOG.md) | `v<版>`（例 `v5.2.0`） |
 | `microgit-agent`（ゲストの中、または Linux の `unshare -Urm` の中で、ホストからの命令を受けて層を作る） | **サーバー** | `guest/agent/main.go` の `agentVersion` | [guest/agent/CHANGELOG.md](../guest/agent/CHANGELOG.md) | `agent-v<版>`（例 `agent-v1.1.0`） |
+| 共有フォルダ版の Chrome 拡張（verEve フォルダ履歴。`drive-extension/`。2026-12-15 に足した） | **drive** | `drive-extension/package.json` の `version`（`drive-extension/static/manifest.json` の `version` と `drive-extension/package-lock.json` も同じ値。`check-versions.mjs` が一致を確かめる） | [drive-extension/CHANGELOG.md](../drive-extension/CHANGELOG.md) | `drive-v<版>`（例 `drive-v0.1.0`） |
 
 agent の命令の形には、これとは別に **protocol の版**（`main.go` の `protocolVersion`、今は 1）がある。ホストは `ready` の `protocol` が知らない値なら agent を使わない（[agent-protocol.md](./agent-protocol.md)）。agent の版を上げても protocol は上げないことが多い（命令を足すだけなら protocol は同じ）。
 
@@ -25,7 +26,10 @@ agent の命令の形には、これとは別に **protocol の版**（`main.go`
 | Linux カーネル・Go・QEMU | 上流の版を `guest/kernel/version.env`・`windows/qemu/version.env` に固定する | 自分たちの版ではない。上げたら拡張機能の版を上げる |
 | 履歴の保存形式（`refs/microgit/*`、`.microgit/`、ジャーナル） | 今は版を持たない | 形を変えるときは移行の設計とあわせて決める（[rename-storage-migration-draft.md](./rename-storage-migration-draft.md)） |
 
+drive を別の部品にした理由（2026-12-15）: VS Code 拡張とは配り方（Chrome ウェブストア）も利用者も違い、コードも共有しない。拡張機能の版に含めると、片方だけ直したときに、もう片方のストアにも新しい版を出すことになる。Chrome ウェブストアは manifest の `version` を見るので、package.json と manifest の 2 か所を同じ値に保つ（片方だけ上げると、上げたつもりで上がらない）。
+
 却下した案：
+- **drive を拡張機能（VS Code）の版に含める** — 却下。上の理由
 - **部品ごとに版を持たせる（microgit-vm にも版）** — 却下。配る単位が VSIX 1 つなので、版が増えるほど上げ忘れと食い違いが増えるだけ
 - **agent の版を拡張機能の版にそろえる** — 却下。agent は protocol で拡張機能とつながり、ログや `Overlay Status` に `agent=1.1.0` として出る。拡張機能の UI の変更のたびに agent の版が動くと、ゲストのイメージが変わったかどうかが版から読めなくなる
 
@@ -37,6 +41,9 @@ agent の命令の形には、これとは別に **protocol の版**（`main.go`
 |---|---|---|---|
 | 拡張機能 | 利用者が手で直す必要がある変更（コマンド ID・設定キー・拡張 ID の変更、履歴の形の互換の無い変更） | 機能を足す、動きが目に見えて変わる | 不具合の修正、ストアの説明文の変更、目に見えない改善 |
 | agent | protocol の版を上げる変更（互換の無い命令の形） | protocol を変えずに命令・項目を足す | 動きの修正、内部の改善 |
+| drive | 共有フォルダの形式の版（`team.json` の `format`）を上げる変更、権限を増やす変更（Chrome が利用者に確かめ直す） | 機能を足す、動きが目に見えて変わる | 不具合の修正、目に見えない改善 |
+
+drive の 0.x のあいだは、MAJOR の代わりに MINOR を上げる（SemVer の 0.x の扱い）。ストアの説明文（`drive-extension/store/`）だけの変更は、zip が変わらないので版を上げない（ダッシュボードで直す）。
 
 ## 3. いつ上げるか（更新のたびに）
 
@@ -55,6 +62,7 @@ agent の命令の形には、これとは別に **protocol の版**（`main.go`
 |---|---|
 | 拡張機能 | `src/`（`src/test/` を除く）、`media/`、`package.json`、`README-marketplace.md`、`LICENCE.md`、`THIRD_PARTY_NOTICES.md`、`.vscodeignore`、同梱の部品（agent のソース、`guest/build.sh`、`guest/kernel/`、`mac/microgit-vm/`・`mac/build.sh`、`windows/qemu/build.sh`・`version.env`） |
 | agent | `guest/agent/` の `.go`（`_test.go` を除く）、`go.mod`・`go.sum` |
+| drive | `drive-extension/src/`（`src/testhooks.ts` を除く。E2E の組み立てにだけ入る）、`drive-extension/static/`、`drive-extension/package.json`、`drive-extension/scripts/build.mjs`、`LICENCE.md`（zip に同梱する） |
 
 コメントと空白だけの変更は数えない（2026-10-15 の #81 のような、全ソースにコメントを足す変更で版を上げないため）。
 
@@ -64,6 +72,7 @@ agent の命令の形には、これとは別に **protocol の版**（`main.go`
 2. `CHANGELOG.md` の見出しの「未公開」を公開日に直す
 3. master の公開するコミットに、注釈つきのタグ `v<版>` を打って push する（`package.yml` が走り、VSIX と GitHub Release の下書きができる。[release.md](./release.md) §3）
 4. agent の版が変わっていれば、同じコミットに `agent-v<版>` も打つ（`agent-v*` は `package.yml` を起こさない）
+5. drive（Chrome 拡張）を公開したときは、ストアに上げた zip を作ったコミットに `drive-v<版>` を打つ（`drive-v*` は `drive-extension.yml` を起こし、zip を成果物に残す。ストアへの登録は手で行う。[drive-extension-release.md](./drive-extension-release.md)）。`drive-extension/CHANGELOG.md` の「未公開」を公開日に直す
 
 タグを打ったあとで配るものを変えると、`check:versions` が「版を上げ忘れている」で失敗する。これが「更新のたびに版を上げる」を守らせる仕組み。
 
