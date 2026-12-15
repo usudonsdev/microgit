@@ -21,6 +21,9 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - **巻き戻し・ジャンプで、未保存の編集があるファイルを書き換えない**（診断 S-15 の続き。設計方針 §2.1.1 の B）。以前は、ディスクを書き換えたうえでエディタを読み直さないだけだったため、保存すると巻き戻しの結果が消えた。除外したファイルは通知と verEve Output で知らせる。保存すると、その内容が新しい記録になる
 - **README・ストアの説明文・設定の説明の、プラットフォームごとの説明を書き直した**（Linux は `unshare -Urm` でホストのカーネルの OverlayFS を使い VM なし、Windows x64 は同梱の QEMU で Linux VM（WHPX が無ければ TCG）、Apple silicon Mac は Virtualization.framework で Linux VM、それ以外は Node.js 版。Node.js 版に切り替わる条件と理由、計測値の測り方、方式の確かめ方と選び方）。`package.json` の `description` を、何をする拡張かが一文で分かる文にした。動作は変えていない
 
+### Performance
+- **Node.js 版でファイルを写すとき、ファイルシステムが対応していれば中身を写さずにクローン（reflink）で済ませる**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`）。対象は、過去のビューづくり（`copyTreeBytes`）、merge への層の重ね合わせ（`applyLayerOntoMerge`）、ハードリンクできないときの複写（`linkOrCopyFile`）、作業ツリーへの書き戻し（`syncMergeToWorkspace`）、ボリュームをまたぐ移動の `cpSync`。macOS（APFS）では、これまでの通常の複写がクローンになる（libuv が `copyfile` に `COPYFILE_CLONE` を付ける）。Linux の btrfs・XFS では、Node 22 の通常の複写（`copy_file_range`）がすでにクローンになっていた（btrfs で確かめた）ので、変わらない。ext4・NTFS・tmpfs などクローンできない環境では、これまでと同じ通常の複写になる。結果はどの環境でもふつうの複写と同じ（書き込み時コピーで独立する）。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)
+
 ### Added
 - **旧設定の引き継ぎ**：初回の起動で、旧 `microgit.*` の設定（グローバル・ワークスペース）を、同じ範囲の未設定の `vereve.*` へコピーし、一度だけ知らせる。旧キーは消さず、新キーの既存の値は上書きしない
 - **旧 MicroGit との共存対策**：旧 `usudonsdev.microgit` が有効だと、同じ shadow リポジトリへ二重に記録して競合するため、verEve は記録を始めず「旧 MicroGit が有効です。旧拡張を無効化またはアンインストールしてから再読み込みしてください」と警告する

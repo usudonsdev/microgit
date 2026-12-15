@@ -540,6 +540,21 @@ export function describeOverlayEngine(): string {
 }
 
 /**
+ * ファイルを複写する。ファイルシステムが対応していれば、中身を写さずに「クローン」（reflink）で済ませる。
+ *
+ * なぜ: Node.js 版は、過去のビューづくり・merge への載せ替え・作業ツリーへの書き戻しで、ファイルを丸ごと写している。
+ * COPYFILE_FICLONE を渡すと、libuv が Linux では ioctl(FICLONE)（btrfs・XFS（reflink=1）・bcachefs など）、
+ * macOS では copyfile の COPYFILE_CLONE（APFS）を試す。クローンは同じデータブロックを共有し、書いた側だけが
+ * 新しいブロックを持つ（書き込み時コピー）ので、結果はふつうの複写と区別できない。
+ * 対応しないファイルシステム（ext4・NTFS・tmpfs など）や、ボリュームをまたぐときは、libuv が黙って通常の複写に落ちる。
+ * つまり、どの環境でも今より遅くならず、壊れもしない（FICLONE_FORCE は使わない。使うと対応しない環境で失敗する）。
+ * 経緯は docs/translayfs-evaluation.md（TranslayFS の代わりに、上流の仕組みで丸ごとの複写を減らす）。
+ */
+export function cloneOrCopyFile(src: string, dest: string): void {
+    fs.copyFileSync(src, dest, fs.constants.COPYFILE_FICLONE);
+}
+
+/**
  * 同一ボリュームならハードリンク、ダメならコピー。
  * view→merge / 親view→子view の「載せ替え」を O(inode) に近づける。
  */
@@ -551,7 +566,7 @@ export function linkOrCopyFile(src: string, dest: string): void {
     try {
         fs.linkSync(src, dest);
     } catch {
-        fs.copyFileSync(src, dest);
+        cloneOrCopyFile(src, dest);
     }
 }
 
@@ -592,7 +607,7 @@ export function copyTreeBytes(srcDir: string, destDir: string): void {
             } else if (entry.isFile()) {
                 const to = path.join(destDir, ...rel.split('/'));
                 fs.mkdirSync(path.dirname(to), { recursive: true });
-                fs.copyFileSync(abs, to);
+                cloneOrCopyFile(abs, to);
             }
         }
     };
@@ -645,7 +660,7 @@ export function applyLayerOntoMerge(srcDir: string, mergeDir: string): void {
                 fs.unlinkSync(to);
             }
             // レイヤ実体は view と共有しない（後でレイヤを消しても merge/view が残るようコピー）
-            fs.copyFileSync(abs, to);
+            cloneOrCopyFile(abs, to);
         }
     };
 
@@ -1146,7 +1161,7 @@ export function syncMergeToWorkspace(
             conflicts.push(rel);
             continue;
         }
-        fs.copyFileSync(from, to);
+        cloneOrCopyFile(from, to);
         written.push(rel);
         nextCache[rel] = { size: srcStat.size, mtimeMs: srcStat.mtimeMs };
     }
