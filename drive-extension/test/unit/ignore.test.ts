@@ -31,3 +31,13 @@ test('グロブ: * は / をまたがず、** はまたぐ。記号はそのま�
     assert.ok(globToRegExp('(1)+[x].txt').test('(1)+[x].txt'));
     assert.ok(globToRegExp('?.txt').test('a.txt'));
 });
+
+test('上のフォルダが除外に当たれば、その下のファイルも除外（ignoredPath）', () => {
+    const r = makeIgnoreRules(['node_modules/', 'build']);
+    assert.equal(r.ignoredPath('node_modules/a/b.js'), true);
+    assert.equal(r.ignoredPath('src/build/x.js'), true);
+    assert.equal(r.ignoredPath('src/x.js'), false);
+    assert.equal(r.ignoredPath('.microgit-history/chunks/aa/x'), true);
+    // フォルダだけのパターンは、同じ名前のファイルには当たらない
+    assert.equal(r.ignoredPath('node_modules'), false);
+});

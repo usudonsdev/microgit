@@ -61,7 +61,7 @@ export class IdbMeta implements MetaStore {
         return req(db.transaction('kv').objectStore('kv').get(key)) as Promise<T | undefined>;
     }
 
-    async commit(records: StoredRecord[], kv: Record<string, unknown>, delKeys: string[] = []): Promise<void> {
+    async commit(records: StoredRecord[], kv: Record<string, unknown>, delKeys: string[] = [], delRecords: string[] = []): Promise<void> {
         const db = await openDb();
         const tx = db.transaction(['kv', 'records'], 'readwrite');
         const rs = tx.objectStore('records');
@@ -69,6 +69,7 @@ export class IdbMeta implements MetaStore {
         for (const r of records) { rs.put(r, r.hash); }
         for (const [k, v] of Object.entries(kv)) { ks.put(v, k); }
         for (const k of delKeys) { ks.delete(k); }
+        for (const h of delRecords) { rs.delete(h); }
         await done(tx);
     }
 

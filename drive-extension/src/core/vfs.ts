@@ -74,6 +74,41 @@ export function basename(path: string): string {
     return i < 0 ? path : path.slice(i + 1);
 }
 
+/** 改名の結果。fallback が true なら、改名（move）が使えず「中身を写して元を消す」で代えた */
+export interface RenameOutcome { fallback: boolean; error?: string }
+
+/**
+ * 一時名 → 本当の名前の改名。改名に失敗したら、行き先へ中身を直接書いて一時名を消す（写し）。
+ *
+ * なぜ: FileSystemHandle.move() が、OPFS ではなくローカルのフォルダ（Drive for desktop の配下）で使えるかは
+ * 実機で確かめられていない（docs/drive-extension-design.md §4.5）。使えないと共有に出すことが全部止まる。
+ * 写しで代えても安全な理由: 読み手はチャンク・記録・目印を、名前のハッシュや形の検査で必ず確かめ、
+ * 書きかけ（ハッシュが合わない）は捨てて次の取り込みでまた見る。改名は「書きかけが正しい名前で見える時間を
+ * 無くす」ための上乗せで、正しさの土台ではない。
+ * 元（一時名）が無い（NotFoundError）ときは写せないので、そのまま投げる。
+ */
+export async function renameOrCopy(vfs: Vfs, dir: string, from: string, to: string): Promise<RenameOutcome> {
+    try {
+        await vfs.rename(dir, from, to);
+        return { fallback: false };
+    } catch (e) {
+        if ((e as Error)?.name === 'NotFoundError') { throw e; }
+        const error = `${(e as Error)?.name ?? 'Error'}: ${(e as Error)?.message ?? String(e)}`;
+        let data: Uint8Array;
+        try {
+            data = await vfs.read(joinPath(dir, from));
+        } catch (e2) {
+            // 改名は済んだのに失敗が返った（元が無く、行き先がある）なら、改名できたとみなす
+            if ((e2 as Error)?.name === 'NotFoundError' && await vfs.stat(joinPath(dir, to))) { return { fallback: false, error }; }
+            throw e2;
+        }
+        await vfs.write(joinPath(dir, to), data);
+        // 一時名が残っても読み手は見ない（.tmp-*）。消せなくても失敗にしない
+        await vfs.remove(joinPath(dir, from)).catch(() => undefined);
+        return { fallback: true, error };
+    }
+}
+
 /** Blob を少しずつ読む（stream が無い古い環境では一度に読む）。 */
 export async function* readBlobChunks(blob: Blob): AsyncGenerator<Uint8Array> {
     if (typeof blob.stream === 'function') {

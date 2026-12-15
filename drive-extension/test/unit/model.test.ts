@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { canonicalJson, isSafeRelPath, recordFileName, RECORD_DUP_RE, RECORD_NAME_RE, validateManifest, validateRecord } from '../../src/core/model.js';
+import { canonicalJson, isPortablePath, isSafeRelPath, recordFileName, RECORD_DUP_RE, RECORD_NAME_RE, validateManifest, validateRecord } from '../../src/core/model.js';
 
 const H = 'a'.repeat(64);
 const D = 'b'.repeat(32);
@@ -36,4 +36,18 @@ test('記録のファイル名と、Drive の競合コピーの名前', () => {
     assert.ok(RECORD_DUP_RE.test(`00000012-${H} (1).json`));
     assert.ok(!RECORD_NAME_RE.test(`00000012-${H} (1).json`));
     assert.ok(!RECORD_NAME_RE.test('.tmp-abc.part'));
+});
+
+test('記録のパス: 履歴のフォルダ・既定の除外に当たる名前は拒む。Windows で作れない名前は別の検査（復元のときだけ）', () => {
+    for (const bad of ['.microgit-history/team.json', '.MICROGIT-HISTORY/log/x', 'a/.microgit-history/x', '~$報告書.docx', 'a/.~lock.x.odt#', 'a/x.crswap', 'Thumbs.db', 'a\u007fb']) {
+        assert.equal(isSafeRelPath(bad), false, bad);
+        const r = good(); r.changes[0].path = bad;
+        assert.notEqual(validateRecord(r), null, bad);
+    }
+    // Windows で作れない名前でも、Mac や Linux の人は正しく作れるので、記録は取り込む（鎖を切らない）
+    for (const ok of ['CON.txt', 'a?.txt', 'end.', 'x/aux']) {
+        assert.equal(isSafeRelPath(ok), true, ok);
+        assert.equal(isPortablePath(ok), false, ok);
+    }
+    for (const ok of ['console.txt', 'COM10.txt', '報告書 (1).docx', 'a/b.c/d']) { assert.equal(isPortablePath(ok), true, ok); }
 });

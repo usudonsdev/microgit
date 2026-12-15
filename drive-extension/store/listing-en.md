@@ -12,7 +12,7 @@ verEve Folder History
 
 ## Short description (from the manifest, max 132 chars)
 
-Keeps every saved version of files in a folder you choose, on your PC. Share history with your team via Google Drive™ for desktop.
+Keeps versions of files in a folder you pick, on your PC (checked about every minute). Share history via Google Drive™ for desktop.
 
 ## Category
 
@@ -24,14 +24,14 @@ Productivity > Tools (choose from the dashboard list).
 "I want the version from this morning back." "Who changed this, and when?" verEve Folder History answers these questions for an ordinary folder, without changing how you work.
 
 WHAT IT DOES
-- Every time a file in the folder you choose is saved, it keeps a copy of that version on your PC. Any file type works: Word, Excel, PowerPoint, PDF, images, text.
-- See every saved version of each file. For plain-text files (text, CSV, Markdown, ...) it shows what changed, line by line.
+- While Chrome is running, it checks the folder you choose about once a minute and keeps a copy of each file whose content changed, on your PC. Works with text, CSV, Office documents (Word, Excel, PowerPoint), PDF, images and more.
+- See every recorded version of each file. For plain-text files (text, CSV, Markdown, ...) it shows what changed, line by line.
 - Download any version, or put an older version back in one click. The current state is recorded first, so you can undo the restore.
 - Work with a team: history is written to the shared folder only when you click "Share" (共有に出す). Teammates click "Get from shared folder" (共有から取り込む) to see it. Each computer's history is shown as its own lane.
 
 HOW IT WORKS
 - Everything is recorded on your PC, in this extension's own storage in Chrome. Nothing is sent to the developer or anyone else. It does not connect to your Google account.
-- Team sharing uses Google Drive™ for desktop. The extension writes history into a ".microgit-history" folder inside the shared folder, and Drive for desktop syncs it like any other file.
+- Team sharing uses Google Drive™ for desktop (Google's desktop sync app). The extension writes history into a ".microgit-history" folder inside the shared folder, and Drive for desktop syncs it like any other file.
 - Identical content is stored only once (files are split into content-defined chunks).
 
 GETTING STARTED
@@ -46,6 +46,7 @@ GOOD TO KNOW
 - Chrome may ask you to allow access to the folder again, for example after a restart. If the toolbar icon shows "!", click it and choose "Allow".
 - Removing the extension deletes the history kept on this PC (history you shared stays in the shared folder). You can export the history from Settings.
 - When you share, all intermediate versions since your last share (including deleted text) become readable by everyone who can open the shared folder.
+- History recorded before you joined a team (for example, from a folder you chose earlier) stays on this PC and is never shared.
 - If two people edit the same file separately, the extension does not merge them; it shows both histories side by side.
 - The user interface is in Japanese.
 
@@ -65,7 +66,7 @@ Google Drive is a trademark of Google LLC. This extension is not made, provided 
 ## Single purpose
 
 ```
-Record every saved version of the files in a folder the user chooses, on the user's own computer, and let the user view, compare and restore those versions, and, only when the user asks, share that history with a team through a shared folder synced by Google Drive for desktop (or any folder the user chooses).
+Periodically (about once a minute) check a folder the user chooses and record versions of files whose content changed, on the user's own computer, and let the user view, compare and restore those versions, and, only when the user asks, share that history with a team through a shared folder synced by Google Drive for desktop (or any folder the user chooses).
 ```
 
 ## Permission justifications

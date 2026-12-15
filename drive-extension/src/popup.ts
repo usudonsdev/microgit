@@ -37,7 +37,7 @@ async function render(s: Status): Promise<void> {
     const busy = s.busy !== null;
     if (s.state === 'setup') {
         root.append(
-            h('p', {}, 'フォルダの保存ごとの履歴を、この PC に残します。はじめに、記録するフォルダを選んでください。'),
+            h('p', {}, '選んだフォルダを約 1 分ごとに確かめ、変わったファイルの版を、この PC に残します。はじめに、記録するフォルダを選んでください。'),
             h('button', { type: 'button', className: 'primary', onclick: () => openApp('setup') }, 'はじめの設定をする'),
         );
         return;

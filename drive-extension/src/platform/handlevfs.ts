@@ -6,7 +6,8 @@
  *   - createWritable() で書いている間、同じフォルダに「<名前>.crswap」が見える。閉じると置き換わる。
  *     共有フォルダでは Drive for desktop がこれを一瞬同期しうる。記録では ignore.ts が外し、共有では一時名＋改名を使う。
  *   - FileSystemFileHandle.move(新しい名前) は、行き先が既にあれば置き換える（OPFS で実測）。
- *     ローカルのフォルダ（Drive for desktop の配下）で同じかは【未検証】。publish は改名の前に行き先が無いことを確かめる。
+ *     ローカルのフォルダ（Drive for desktop の配下）で使えるか・同じかは【未検証】。publish は改名の前に行き先が無いことを確かめ、
+ *     改名が失敗したら写し（行き先へ直接書いて一時名を消す）で代える（core/vfs.ts の renameOrCopy。読み手はハッシュを確かめる）。
  */
 import { NotFoundError, splitPath, type VEntry, type VFileInfo, type Vfs } from '../core/vfs.js';
 
@@ -124,8 +125,13 @@ export class HandleVfs implements Vfs {
         const h = await this.fileHandle(dir ? `${dir}/${from}` : from, false);
         if (!h) { throw new NotFoundError(`${dir}/${from}`); }
         // move() は Chrome 110 以降の FileSystemHandle にある（型定義に無いことがあるので、形を確かめて呼ぶ）
+        // 使えない・失敗したときは投げるだけ。呼び出し側（core/vfs.ts の renameOrCopy）が「写して元を消す」で代える
         const mv = (h as unknown as { move?: (name: string) => Promise<void> }).move;
-        if (typeof mv !== 'function') { throw new Error('このブラウザは改名（move）に対応していません'); }
+        if (typeof mv !== 'function') {
+            const e = new Error('このブラウザは改名（move）に対応していません');
+            e.name = 'NotSupportedError';
+            throw e;
+        }
         await mv.call(h, to);
     }
 

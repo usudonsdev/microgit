@@ -5,9 +5,11 @@
  *
  * 流れ: はじめの設定 → 保存の記録（ボタンと、alarms による自動の確認）→ 共有に出す → 取り込む（同期待ち → 全部届く）
  *       → 本文を Drive が運んでも自分の保存にしない → 前の版に戻す・元に戻す → 相手の版を取り込み、系列が 2 つ並ぶ
- *       → チームの目印が違うと書き込みを断る。途中で、ストア用の画面写真（1280x800）を store/screenshots/ に撮る。
+ *       → チームの目印が違うと書き込みを断る。途中で画面写真（1280x800）を撮る（ふだんは .e2e-shots/。
+ *       --store-screenshots を付けたときだけ、ストア用の store/screenshots/ を撮り直す）。
  *
  * 使い方: npm run e2e（PLAYWRIGHT_BROWSERS_PATH が要ることがある）。--headed で画面を出す。--no-alarm で 30 秒待つ試験を飛ばす。
+ *         ストア用の写真を撮り直す: npm run e2e -- --store-screenshots
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -18,7 +20,10 @@ import { chromium } from 'playwright';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const EXT = path.join(ROOT, 'dist-e2e');
 const TMP = path.join(ROOT, '.e2e-tmp');
-const SHOTS = path.join(ROOT, 'store/screenshots');
+// 画面写真は、ふだんは .e2e-shots/（git に入れない）に撮る。ストアに出す写真（store/screenshots/）を撮り直すのは
+// --store-screenshots を付けたときだけ（試験を流すたびに、登録用の写真が差分として出ないように）
+const storeShots = process.argv.includes('--store-screenshots');
+const SHOTS = path.join(ROOT, storeShots ? 'store/screenshots' : '.e2e-shots');
 const headed = process.argv.includes('--headed');
 const skipAlarm = process.argv.includes('--no-alarm');
 
@@ -329,9 +334,12 @@ try {
     await pa.locator('#statusbar .alert', { hasText: '別のチーム' }).waitFor();
     await hook(pa, 'writeText', '.microgit-history/team.json', JSON.stringify(team));
 
-    log('A: 設定の画面（ストレージの使用量が出る）');
-    await pa.goto(a.url('app.html#settings'));
+    log('A: 設定の画面（オプションの入口 options.html から移る。ストレージの使用量と、改名の診断が出る）');
+    await pa.goto(a.url('options.html'));
+    await pa.waitForURL(/app\.html#settings$/);
     await pa.getByText(/この PC の履歴が使っている容量/).waitFor();
+    // OPFS では move() が使える（実測）。写しで代えたなら、ここに回数が出る
+    await pa.locator('#diag-rename', { hasText: '改名（move）が使えました' }).waitFor();
 
     log('暗い表示でも崩れない（画面写真は撮らない。読めることだけ確かめる）');
     await pa.emulateMedia({ colorScheme: 'dark' });

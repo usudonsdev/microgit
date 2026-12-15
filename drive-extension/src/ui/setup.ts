@@ -45,15 +45,15 @@ export function renderSetup(main: HTMLElement, go: (hash: string) => void): void
 
     function drawIntro(): void {
         body.append(
-            h('p', {}, 'この拡張機能は、選んだフォルダの中のファイルが保存されるたびに、その時点の中身をこの PC に残します。あとから好きな時点に戻せます。'),
-            h('p', {}, 'チームの人と履歴を共有するには、Google ドライブを「パソコンのフォルダ」として使えるようにするアプリ「Google ドライブ パソコン版（Drive for desktop）」が要ります。'),
+            h('p', {}, 'この拡張機能は、選んだフォルダの中を約 1 分ごとに確かめ（Chrome が動いている間）、中身が変わったファイルの版をこの PC に残します。あとから前の版に戻せます。確かめる間に何度保存しても、残るのは確かめた時点の中身です。'),
+            h('p', {}, 'チームの人と履歴を共有するには、Google ドライブを「パソコンのフォルダ」として使えるようにするアプリ「パソコン版 Google ドライブ」（英語名 Google Drive for desktop）が要ります。'),
             h('ul', {},
-                h('li', {}, '保存のたびの記録は、この PC の中だけで行います。共有フォルダには書きません。'),
+                h('li', {}, 'ふだんの記録は、この PC の中だけで行います。共有フォルダには書きません。'),
                 h('li', {}, '「共有に出す」を押したときだけ、履歴を共有フォルダに書きます。'),
                 h('li', {}, '「共有から取り込む」を押すと、チームの人が共有に出した履歴を、この PC に取り込みます。'),
-                h('li', {}, '個人で使うだけなら、Drive for desktop が無くても、ふつうのフォルダで記録できます。'),
+                h('li', {}, '個人で使うだけなら、パソコン版 Google ドライブが無くても、ふつうのフォルダで記録できます。'),
             ),
-            h('p', {}, 'Drive for desktop の入れ方は、Google の公式ヘルプを見てください（画面や名前が変わることがあるので、ここには手順を書いていません）。'),
+            h('p', {}, 'パソコン版 Google ドライブの入れ方は、Google の公式ヘルプを見てください（画面や名前が変わることがあるので、ここには手順を書いていません）。'),
             h('p', {}, h('a', { href: DRIVE_HELP_URL, target: '_blank', rel: 'noopener noreferrer' }, 'Google ドライブ ヘルプ: パソコン版 Google ドライブを使用する（新しいタブで開きます）')),
             h('div', { className: 'actions' }, h('button', { type: 'button', className: 'primary', onclick: () => show('name') }, '次へ')),
         );
@@ -114,7 +114,7 @@ export function renderSetup(main: HTMLElement, go: (hash: string) => void): void
             await draw();
         };
         body.append(
-            h('p', {}, '記録するフォルダを選んでください。チームで共有するなら、Drive for desktop がパソコンに出している共有フォルダ（例: Windows の「G:」ドライブの中の「共有ドライブ」や「マイドライブ」の下のフォルダ）を選びます。'),
+            h('p', {}, '記録するフォルダを選んでください。チームで共有するなら、パソコン版 Google ドライブがパソコンに出している共有フォルダ（例: Windows の「G:」ドライブの中の「共有ドライブ」や「マイドライブ」の下のフォルダ）を選びます。'),
             h('p', { className: 'note' }, 'フォルダは「オフラインで使用可能」（ミラーリング）にしておくと確実です。オンライン専用のファイルは、開くたびにダウンロードが要るため、記録が遅れることがあります。'),
             h('p', {}, current ? h('span', {}, '選んでいるフォルダ: ', h('strong', {}, current.name)) : 'まだ選んでいません。'),
             h('div', { className: 'actions' },
@@ -168,7 +168,7 @@ export function renderSetup(main: HTMLElement, go: (hash: string) => void): void
         } else if (ts.state === 'mismatch') {
             box.append(
                 h('p', { className: 'alert' }, `このフォルダは別のチーム「${ts.folderTeam!.name}」のものです。この PC は「${ts.myTeam!.name}」に参加しています。`),
-                h('p', {}, 'フォルダを選び間違えたなら「戻る」で選び直してください。このフォルダのチームに移るなら「このチームに参加し直す」を押します（この PC の記録は消えません。新しいチームでは、全部が「まだ共有していない」になります）。'),
+                h('p', {}, 'フォルダを選び間違えたなら「戻る」で選び直してください。このフォルダのチームに移るなら「このチームに参加し直す」を押します。この PC の記録は消えません。新しいチームに出すのは、このフォルダを選んでからの記録だけです（前のフォルダの記録は、この PC の中だけに残ります）。'),
                 h('div', { className: 'actions' }, back, h('button', { type: 'button', onclick: join }, 'このチームに参加し直す')),
             );
         } else if (ts.state === 'unsupported') {
@@ -186,7 +186,7 @@ export function renderSetup(main: HTMLElement, go: (hash: string) => void): void
 
     function drawDone(): void {
         body.append(
-            h('p', {}, '設定が終わりました。これから、フォルダの中のファイルが保存されるたびに、この PC に記録します（約 1 分ごとに確かめます）。'),
+            h('p', {}, '設定が終わりました。これから、フォルダの中を約 1 分ごとに確かめ、中身が変わったファイルをこの PC に記録します。'),
             h('ul', {},
                 h('li', {}, '記録するのは Chrome が動いている間だけです。Chrome を閉じている間の保存は、次に Chrome を開いたときの中身として 1 つ記録します。'),
                 h('li', {}, 'ツールバーの verEve のアイコンから、「共有に出す」「共有から取り込む」ができます。'),

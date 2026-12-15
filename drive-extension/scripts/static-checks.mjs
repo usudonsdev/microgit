@@ -4,6 +4,7 @@
  *   - 拡張機能の本体（src/。testhooks.ts を除く）が node: のモジュールや memvfs を読まない（ブラウザで動かない・試験用が混ざる）
  *   - static/manifest.json の版が package.json と同じ
  *   - core/ がブラウザ・chrome の API に触れない（Node の単体テストで動かすため。境界は platform/）
+ *   - src/ に .js が無い（esbuild が .ts の代わりに古い .js を束ねてしまうため）
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -13,6 +14,11 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const errors = [];
 function walk(dir) {
     return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]));
+}
+// src/ に .js を置かない: esbuild は「./x.js」の import で、x.ts より実在する x.js を先に使う。
+// 古い .js が残ると、.ts を直しても束に入らない（2026-12-15 に src/core/*.js が紛れ込んでいたのを見つけた）
+for (const f of walk(path.join(ROOT, 'src')).filter((x) => /\.(js|mjs|cjs)(\.map)?$/.test(x))) {
+    errors.push(`${path.relative(ROOT, f).split(path.sep).join('/')}: src/ に .js がある（.ts の代わりに束に入る。消す）`);
 }
 for (const f of walk(path.join(ROOT, 'src')).filter((x) => x.endsWith('.ts'))) {
     const rel = path.relative(ROOT, f).split(path.sep).join('/');

@@ -37,7 +37,7 @@ export async function renderFiles(main: HTMLElement, go: (hash: string) => void)
     filter.addEventListener('input', draw);
     main.append(
         h('h1', {}, 'ファイルと履歴'),
-        h('p', { className: 'lead' }, 'ファイルを選ぶと、保存ごとの版が並びます。チームの人の版は、その人の PC の名前で分けて表示します。'),
+        h('p', { className: 'lead' }, 'ファイルを選ぶと、記録した版が並びます。チームの人の版は、その人の PC の名前で分けて表示します。'),
         filter,
         h('table', { className: 'grid' },
             h('caption', { className: 'sr-only' }, '記録のあるファイル'),

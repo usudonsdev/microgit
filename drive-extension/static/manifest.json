@@ -20,7 +20,7 @@
       "32": "icons/icon32.png"
     }
   },
-  "options_page": "app.html#settings",
+  "options_page": "options.html",
   "background": {
     "service_worker": "background.js",
     "type": "module"

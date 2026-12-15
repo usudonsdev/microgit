@@ -16,6 +16,8 @@
 
 - [ ] §5 の実機の確認（少なくとも 5.1 の 1〜6）を済ませ、結果を §5 の表に書いた
 - [ ] `drive-extension` で `npm ci && npm run lint && npm test && npm run e2e && npm run package` が通る（CI の `Drive extension (Chrome)` も緑）
+- [ ] ダッシュボードの「テストの手順」に §3.4.1 の文を入れた。公開の範囲は「限定公開」（§3.5）
+- [ ] 連絡先のメールの確認が済んでいる（§1）
 - [ ] リポジトリの直下で `npm run check:versions` が通る
 - [ ] `drive-extension/CHANGELOG.md` の版の見出しが、出す版と同じ
 - [ ] このブランチが master にマージされ、プライバシーポリシーの URL が開ける
@@ -27,14 +29,15 @@
 
 1. Chrome ウェブストアのデベロッパー ダッシュボード（https://chrome.google.com/webstore/devconsole ）に、出す人の Google アカウントで入る。【確認】個人のアカウントと、組織用（グループの発行者）のどちらで出すかを先に決める（あとで移すのは手間）。
 2. 登録料を払う（一度だけ。2026-12 時点で 5 米ドルと理解している【確認】）。
-3. 発行者の表示名、連絡先のメール（確認が要る）を設定する。表示名は「usudonsdev」など、リポジトリと同じ名前が分かりやすい。
+3. 発行者の表示名、連絡先のメールを設定する。**連絡先のメールは確認（届いたメールのリンクを押す）を済ませないと、アイテムを公開できない**【確認】。審査の結果・ポリシーの連絡もこのメールに届くので、ふだん読むアドレスにする。表示名は「usudonsdev」など、リポジトリと同じ名前が分かりやすい。
 4. 2 段階認証が要る（ストアの決まり【確認】）。
 5. 【確認】「取引業者（トレーダー）」かどうかの申告（EU のデジタルサービス法）。無料で配る個人の OSS なら「取引業者ではない」の見込み。運営者が判断する。
 
 ## 2. 名前と商標の確認【運営者】【確認】
 
 - 名前は商標を含まない「verEve フォルダ履歴 / verEve Folder History」にした（理由と根拠は [drive-extension-design.md](./drive-extension-design.md) §6）。
-- 登録の前に、Chrome ウェブストアのブランドの決まり（https://developer.chrome.com/docs/webstore/branding ）と、プログラム ポリシー（https://developer.chrome.com/docs/webstore/program-policies ）の原文を読み、説明文の「Google ドライブ™ パソコン版」の書き方と、末尾の帰属の文（「Google ドライブ および Google Drive は Google LLC の商標です。…承認したものではありません。」）が決まりに合うことを確かめる。
+- 登録の前に、Chrome ウェブストアのブランドの決まり（https://developer.chrome.com/docs/webstore/branding ）と、プログラム ポリシー（https://developer.chrome.com/docs/webstore/program-policies ）の原文を読み、説明文の「パソコン版 Google ドライブ™」（Google の日本語の正式な製品名は「パソコン版 Google ドライブ」）の書き方と、末尾の帰属の文（「Google ドライブ および Google Drive は Google LLC の商標です。…承認したものではありません。」）が決まりに合うことを確かめる。
+- ™ の付け方（決めたこと）: 短い説明・詳しい説明のそれぞれで、Google の商標を**最初に書くところにだけ** ™ を付け、2 回目からは付けない（Google のブランドの決まりの一般的な書き方。原文で違えば直す）。プライバシーポリシーと画面の中の文には付けない。
 - verEve の名前そのもの（VS Code の拡張機能と同じ名前）を使うことは、運営者の決定（2026-10-26）の範囲内。
 
 ## 3. 登録
@@ -46,7 +49,8 @@ cd drive-extension
 npm ci
 npm run lint
 npm test
-npm run e2e        # 画面写真（store/screenshots/）も撮り直す
+npm run e2e        # 画面写真は .e2e-shots/（git に入れない）に撮る
+npm run e2e -- --store-screenshots   # ストア用の画面写真（store/screenshots/）を撮り直すときだけ
 npm run package    # → drive-extension/vereve-drive-<版>.zip
 ```
 
@@ -55,7 +59,7 @@ npm run package    # → drive-extension/vereve-drive-<版>.zip
 ### 3.2 新しいアイテムを作る
 
 1. ダッシュボードで「新しいアイテム」→ zip を上げる。
-2. 【確認】manifest の読み込みで警告が出ないこと（例: `options_page` に `#settings` を付けたことへの警告が出たら、`app.html` だけにしてよい）。
+2. 【確認】manifest の読み込みで警告が出ないこと。`options_page` は `options.html`（# の付かないふつうのファイル。開くと履歴の画面の設定 `app.html#settings` へ移る）。
 
 ### 3.3 ストアの掲載情報（Store listing）
 
@@ -81,9 +85,39 @@ npm run package    # → drive-extension/vereve-drive-<版>.zip
 - 3 つの宣誓にチェック
 - プライバシーポリシーの URL: `https://github.com/usudonsdev/microgit/blob/master/drive-extension/store/privacy-policy.md`（master にマージされてから有効）
 
+### 3.4.1 審査員向けのテスト手順（ダッシュボードの「テストの手順」欄。任意だが入れる）
+
+審査の担当者は Drive for desktop を持っていないことが多い。拡張機能は、ふつうのローカルのフォルダだけで全部の記録・戻すを試せるので、そう書く。ログインの情報は要らない。
+
+```
+Google のアカウントや、パソコン版 Google ドライブは不要です。
+1. 拡張機能を入れると「はじめの設定」のタブが開きます（開かなければツールバーのアイコン →「はじめの設定をする」）。
+2. PC の名前に任意の文字を入れ、「次へ」。
+3. 「フォルダを選ぶ」で、任意のローカルのフォルダ（例: デスクトップに作った空のフォルダ）を選び、Chrome の確認で編集（書き込み）を許可します。
+4. チームの段では「今は共有しない（あとで設定）」を押します（チームを作って試す場合は「チームを作る」。フォルダの中に .microgit-history が作られます）。
+5. そのフォルダにテキストファイルを保存し、1 分待つか、ツールバーのアイコンの「今すぐ確認」を押します。
+6. ツールバーのアイコンの「履歴を見る」で開く画面に、そのファイルが出ます。ファイルを編集して保存し、もう一度 5 をすると、版が 2 つ並び、違いが色分けで出ます。
+7. 古い版の「この版に戻す」で、ファイルの中身が戻ります。
+画面は日本語です。ネットワークの通信はしません。
+```
+
+Testing instructions (English, if the dashboard asks in English):
+
+```
+No Google account or Google Drive for desktop is needed.
+1. After install, the setup tab opens (or click the toolbar icon, then "はじめの設定をする" / start setup).
+2. Enter any PC name and click "次へ" (Next).
+3. Click "フォルダを選ぶ" (Choose folder), pick any local folder (e.g. an empty folder on the desktop) and allow Chrome to edit it.
+4. On the team step click "今は共有しない（あとで設定）" (Not now).
+5. Save a text file into that folder, then wait 1 minute or click "今すぐ確認" (Check now) in the toolbar popup.
+6. The file appears in the history page (toolbar icon, then "履歴を見る" / view history). Edit and save it again, repeat step 5: two versions are listed and the diff is shown.
+7. Click "この版に戻す" (Restore this version) on the older version; the file content is restored.
+The UI is Japanese. The extension makes no network requests.
+```
+
 ### 3.5 配布
 
-- 公開の範囲: 最初は「限定公開（リンクを知っている人）」で出して、チームで試してから「公開」にするのがおすすめ。【運営者】
+- 公開の範囲: **最初の登録は「限定公開」（Unlisted。リンクを知っている人だけが入れられ、ストアの検索には出ない）を勧める**。§5 の実機の確認の多くは本物の Drive for desktop が要り、まだ済んでいない。チームで試してから「公開」に変える（変えるのに審査はふつう要らない【確認】）。【運営者】
 - 地域: すべての地域（日本語の画面なので、日本だけにする選択もある）。【運営者】
 - 価格: 無料。
 
@@ -118,6 +152,10 @@ E2E は、本物のフォルダを選ぶ画面・本物のローカルのフォ�
 | 5 | 前の版に戻す | Word で開いていない状態で戻す。開いている状態でも試す | 閉じていれば戻る。開いているときの振る舞い（失敗の文が出るか）を記録する | 未 |
 | 6 | `.crswap` の扱い | 戻したあと、Drive の Web 画面で共有フォルダに `.crswap` が残っていないか | 残らない | 未 |
 | 7 | 大きいフォルダ | 数千ファイル・数 GB のフォルダで、最初の確認と 2 回目の確認の時間 | 2 回目は数秒（読むのは変わったファイルだけ） | 未 |
+| 8 | 改名（`move()`）がローカルのフォルダで使えるか | チームを作って共有に出したあと、設定の「困ったとき」の診断の行を見る | 「改名（move）が使えました」なら §4.5 の【未検証】を直す。「写しで書いた」と出ても共有と取り込みは動く（読み手はハッシュで確かめる）が、出た文（失敗の名前）を記録する | 未 |
+| 9 | 戻すときに今の中身を守る（H1） | 設定の大きさの上限を 1 MB にし、記録済みのファイルを 1 MB より大きくしてから前の版に戻す。Word で開いたまま保存を続けているファイルも試す | 「大きさの上限を超えているので記録できません」「保存の途中か…読めません」と出て、ファイルが変わらない | 未 |
+| 10 | フォルダを選び直しても前の履歴が漏れない（H2） | フォルダ A で記録・共有に出す → 設定の「フォルダを選び直す」で別のチームのフォルダ B を選んで参加 → 共有に出す | B の `.microgit-history/log/` の記録に、A のファイルの名前が出てこない | 未 |
+| 11 | Mac の濁点の名前（M2） | Mac で「が.txt」のような名前のファイルを記録し、Windows の人が取り込んで、Drive が本文を運んだあと Mac で前の版に戻す | 同じ名前のファイルが 2 つにならない。Drive が運んだ本文を自分の保存として記録しない | 未 |
 
 ### 5.2 2 台で（元の設計 §6 の 1〜3・5・6）
 
@@ -135,7 +173,7 @@ E2E は、本物のフォルダを選ぶ画面・本物のローカルのフォ�
 
 - Chrome が動いている間だけ記録する。確かめは約 1 分ごと（最短 30 秒、`chrome.alarms` の最小）。
 - パソコン版の Chrome（Chromium 系）だけ。Firefox・Safari・スマートフォン・Chromebook は対象外（File System Access が要り、Drive for desktop も無い）。
-- チームで共有するには Google ドライブ パソコン版が要る。
+- チームで共有するにはパソコン版 Google ドライブが要る。
 - フォルダの許可が切れると、許可し直すまで記録が止まる。
 - 拡張機能を削除すると、この PC の履歴が消える。
 - 画面は日本語だけ（英語の掲載文には、そう書いた）。

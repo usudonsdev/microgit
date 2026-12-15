@@ -7,10 +7,14 @@
 import { Chunker, CHUNKER_ID, DEFAULT_CHUNKER, type ChunkerParams } from './cdc.js';
 import { isHash, randomHex, sha256 } from './hash.js';
 import { CHUNK_DUP_RE, FORMAT_VERSION, chunkPath, encodeJson, validateManifest, type FileManifest } from './model.js';
-import { joinPath, readBlobChunks, type Vfs } from './vfs.js';
+import { joinPath, readBlobChunks, renameOrCopy, type RenameOutcome, type Vfs } from './vfs.js';
 
 export class BlobStore {
-    constructor(readonly vfs: Vfs, readonly base = '') { }
+    /**
+     * tmpTag: 一時名に入れる印（共有フォルダでは端末 ID の先頭）。なぜ: 途中で止まって残った一時名のうち、
+     * 自分のものだけを後で片付けるため（他の端末の一時名は消さない。不変条件 I2）。
+     */
+    constructor(readonly vfs: Vfs, readonly base = '', readonly tmpTag = '') { }
 
     pathOf(hash: string): string {
         return joinPath(this.base, chunkPath(hash));
@@ -29,14 +33,21 @@ export class BlobStore {
      * 書く。atomic を true にすると、同じフォルダに一時名で書いてから改名する（共有フォルダ用。
      * 書きかけのファイルが正しい名前で見えないように。設計 §4「書きかけのファイルが見える」）。
      */
-    async put(hash: string, data: Uint8Array, atomic = false): Promise<void> {
+    async put(hash: string, data: Uint8Array, atomic = false): Promise<RenameOutcome | null> {
         const p = this.pathOf(hash);
-        if (!atomic) { await this.vfs.write(p, data); return; }
+        if (!atomic) { await this.vfs.write(p, data); return null; }
         const dir = p.slice(0, p.lastIndexOf('/'));
-        const tmp = `.tmp-${randomHex(8)}`;
+        const tmp = `${this.tmpPrefix()}${randomHex(8)}`;
         await this.vfs.write(joinPath(dir, tmp), data);
-        await this.vfs.rename(dir, tmp, hash);
+        // 改名（move）が使えなければ写しで代える（vfs.ts の renameOrCopy。読み手はハッシュを確かめる）
+        return renameOrCopy(this.vfs, dir, tmp, hash);
     }
+
+    /** 一時名の頭（.tmp-<印>-）。印が無ければ .tmp- */
+    tmpPrefix(): string { return this.tmpTag ? `.tmp-${this.tmpTag}-` : '.tmp-'; }
+
+    /** そのハッシュが入るフォルダ（chunks/<hh>） */
+    dirOf(hash: string): string { const p = this.pathOf(hash); return p.slice(0, p.lastIndexOf('/')); }
 
     async get(hash: string): Promise<Uint8Array> {
         return this.vfs.read(this.pathOf(hash));
@@ -47,12 +58,18 @@ export class BlobStore {
      * どれも合わなければ null（呼び出し側は「保留」にする）。
      * corrupt には、ハッシュが合わなかったファイルのパスを足す（画面に「壊れたチャンク」として数える）。
      */
-    async getVerified(hash: string, corrupt?: string[]): Promise<Uint8Array | null> {
+    async getVerified(hash: string, corrupt?: string[], maxBytes?: number): Promise<Uint8Array | null> {
         const p = this.pathOf(hash);
         const dir = p.slice(0, p.lastIndexOf('/'));
         const tryRead = async (name: string): Promise<Uint8Array | null> => {
             let data: Uint8Array;
             try {
+                // 大きさの上限（目録など、小さいはずのもの）を超えるなら読まない（細工された巨大なファイルでメモリを使わせない）
+                if (maxBytes !== undefined) {
+                    const st = await this.vfs.stat(joinPath(dir, name));
+                    if (!st) { return null; }
+                    if (st.size > maxBytes) { corrupt?.push(joinPath(dir, name)); return null; }
+                }
                 data = await this.vfs.read(joinPath(dir, name));
             } catch {
                 return null;
@@ -108,8 +125,11 @@ export async function ingest(blob: Blob, store: BlobStore, params: ChunkerParams
     return { file, manifest, newChunks };
 }
 
+/** 目録の大きさの上限。目録は 1 チャンク 80 バイトほどなので、4 MB なら 5 万チャンク（約 6 GB のファイル）まで足りる */
+export const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+
 export async function readManifest(store: BlobStore, file: string, verify = true): Promise<FileManifest | null> {
-    const bytes = verify ? await store.getVerified(file) : await store.get(file).catch(() => null);
+    const bytes = verify ? await store.getVerified(file, undefined, MAX_MANIFEST_BYTES) : await store.get(file).catch(() => null);
     if (!bytes) { return null; }
     let m: unknown;
     try { m = JSON.parse(new TextDecoder().decode(bytes)); } catch { return null; }

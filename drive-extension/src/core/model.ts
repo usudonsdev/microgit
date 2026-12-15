@@ -3,6 +3,7 @@
  * ここを変えるときは、その文書と FORMAT_VERSION を同じ変更で直す。
  */
 import { isHash } from './hash.js';
+import { isBuiltinIgnoredPath } from './ignore.js';
 
 /** 形式の版。共有フォルダの team.json・記録・目録に書く。読み手は知らない版を書き換えない・取り込まない */
 export const FORMAT_VERSION = 1;
@@ -106,13 +107,41 @@ export function chunkPath(hash: string): string {
 const isStr = (v: unknown): v is string => typeof v === 'string';
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 
-/** 共有フォルダの中の相対パスとして安全か（「..」・絶対パス・制御文字を拒む。他人の記録で外へ書かせないため） */
+/**
+ * 共有フォルダの中の相対パスとして安全か。他人の記録で、フォルダの外や履歴のフォルダに書かせないため。
+ * 拒むもの: 「..」「.」・空の部品・絶対パス・「\」・制御文字、最初の部品が履歴のフォルダ（.microgit-history。
+ * 大文字小文字を問わない）、外せない既定の除外（ロック・一時ファイルなど。ignore.ts）に当たる部品。
+ * 後の 2 つは、正直な端末の記録には出てこない（記録のときに外す）ので、拒んでも正しい記録を捨てない。
+ */
 export function isSafeRelPath(p: unknown): p is string {
     if (!isStr(p) || p === '' || p.length > 1024) { return false; }
-    // 制御文字（U+0000〜U+001F）を拒む。正規表現に制御文字を書かないよう、文字コードで見る
-    for (let i = 0; i < p.length; i++) { if (p.charCodeAt(i) < 0x20) { return false; } }
-    return p.split('/').every((s) => s !== '' && s !== '.' && s !== '..' && !s.includes('\\'));
+    // 制御文字（U+0000〜U+001F と U+007F）を拒む。正規表現に制御文字を書かないよう、文字コードで見る
+    for (let i = 0; i < p.length; i++) { const c = p.charCodeAt(i); if (c < 0x20 || c === 0x7f) { return false; } }
+    const parts = p.split('/');
+    if (!parts.every((s) => s !== '' && s !== '.' && s !== '..' && !s.includes('\\'))) { return false; }
+    if (parts[0].toLowerCase() === HISTORY_DIR) { return false; }
+    return !isBuiltinIgnoredPath(p);
 }
+
+const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+const WIN_BAD_CHARS_RE = /[<>:"|?*]/;
+
+/**
+ * Windows でも作れる名前か（予約された装置の名前 CON・PRN・AUX・NUL・COM1〜9・LPT1〜9（拡張子つきも）、
+ * 末尾の「.」や空白、< > : " | ? * を含む部品を拒む）。
+ * なぜ validateRecord で使わないか: Mac や Linux の人は「Q&A?.txt」のような名前を正しく作れる。記録ごと捨てると、
+ * その人の以降の記録が全部「保留」のまま止まる（鎖が切れる）。そこで、記録は取り込み、
+ * 「フォルダに無い名前を新しく作る」復元のときだけ、この検査で断る（engine.restore）。
+ */
+export function isPortablePath(p: string): boolean {
+    return p.split('/').every((s) => !WIN_RESERVED_RE.test(s) && !/[. ]$/.test(s) && !WIN_BAD_CHARS_RE.test(s));
+}
+
+/**
+ * パスを比べるための形（Unicode の NFC）。macOS は濁点を分けた形（NFD）でファイル名を返すことがあり、
+ * Windows は合わせた形（NFC）で返す。同じ名前を別のファイルと見ないよう、索引のキーと比べるときは必ずこの形にする。
+ */
+export function nfc(p: string): string { return p.normalize('NFC'); }
 
 /** 他の端末から読んだ記録の形を確かめる。おかしければ理由を返す（取り込まない） */
 export function validateRecord(v: unknown): string | null {

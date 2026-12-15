@@ -35,6 +35,18 @@ const BUILTIN_NAME_PATTERNS: readonly string[] = [
 
 export const BUILTIN_IGNORES: readonly string[] = BUILTIN_NAME_PATTERNS;
 
+// globToRegExp は関数の宣言なので、下に書いてあってもここで使える
+const BUILTIN_RES: readonly RegExp[] = BUILTIN_NAME_PATTERNS.map((p) => globToRegExp(p));
+
+/**
+ * パスのどれかの部品が、外せない既定の除外（一時ファイル・履歴のフォルダなど）に当たるか。
+ * なぜ要るか: 他の端末の記録は信用しない（docs/drive-extension-design.md §5）。正直な端末の記録には、
+ * 既定の除外に当たる名前は出てこない（記録のときに外すため）。出てきたら、細工された記録として扱う。
+ */
+export function isBuiltinIgnoredPath(path: string): boolean {
+    return path.split('/').some((name) => BUILTIN_RES.some((re) => re.test(name)));
+}
+
 /** グロブ（* と ?）を正規表現にする。* は「/」をまたがない。** はまたぐ */
 export function globToRegExp(glob: string): RegExp {
     let re = '';
@@ -54,6 +66,12 @@ export function globToRegExp(glob: string): RegExp {
 export interface IgnoreRules {
     /** path はフォルダの中の相対パス。isDir はフォルダかどうか */
     ignored(path: string, isDir: boolean): boolean;
+    /**
+     * パスそのものか、その上のどれかのフォルダが外されているか（ファイルのパスに使う）。
+     * なぜ要るか: 利用者が「node_modules/」のようなフォルダを後から除外に足すと、その下のファイルは歩かなくなる。
+     * 名前（最後の部品）だけを見ると「消えた」と見えて削除を記録し、共有にも出してしまう。
+     */
+    ignoredPath(path: string): boolean;
 }
 
 /**
@@ -64,7 +82,7 @@ export interface IgnoreRules {
  * - 「#」で始まる行と空行は飛ばす
  */
 export function makeIgnoreRules(userPatterns: readonly string[]): IgnoreRules {
-    const nameRes = BUILTIN_NAME_PATTERNS.map(globToRegExp);
+    const nameRes = BUILTIN_RES;
     const userName: { re: RegExp; dirOnly: boolean }[] = [];
     const userPath: { re: RegExp; dirOnly: boolean }[] = [];
     for (const raw of userPatterns) {
@@ -83,6 +101,13 @@ export function makeIgnoreRules(userPatterns: readonly string[]): IgnoreRules {
             for (const u of userName) { if ((!u.dirOnly || isDir) && u.re.test(name)) { return true; } }
             for (const u of userPath) { if ((!u.dirOnly || isDir) && u.re.test(path)) { return true; } }
             return false;
+        },
+        ignoredPath(path: string): boolean {
+            const parts = path.split('/');
+            for (let i = 1; i < parts.length; i++) {
+                if (this.ignored(parts.slice(0, i).join('/'), true)) { return true; }
+            }
+            return this.ignored(path, false);
         },
     };
 }

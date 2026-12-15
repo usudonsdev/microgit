@@ -17,14 +17,16 @@ export async function makeDevice(name: string, folder = new MemVfs(), settings: 
     const local = new MemVfs();
     const meta = new MemoryMeta();
     const s: Settings = { ...DEFAULT_SETTINGS, ...settings };
+    // dev.folder を差し替えると、選ぶフォルダを変えたことになる（試験でフォルダを選び直すため）
+    const dev = { folder } as Device;
     const engine = new Engine({
-        meta, local, folder: async () => folder, settings: async () => s,
+        meta, local, folder: async () => dev.folder, settings: async () => s,
         // 記録の時刻が必ず進むように（時刻で並べる画面の試験のため）
         now: () => (clock += 1000),
         chunker: { min: 64, avg: 256, max: 1024 },
     });
     await engine.ensureDevice(name);
-    return { engine, folder, local, meta, settings: s };
+    return Object.assign(dev, { engine, local, meta, settings: s });
 }
 
 export const text = (s: string) => new TextEncoder().encode(s);

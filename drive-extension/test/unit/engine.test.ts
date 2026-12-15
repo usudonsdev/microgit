@@ -260,19 +260,7 @@ test('チームの目印が違う・形式が新しい・目印が無いとき�
     assert.equal(await codeOf(other.engine.createTeam('もう一つ')), 'team-exists');
 });
 
-test('別のチームに入り直すと、新しいチームでは全部が未共有になる（記録は消えない）', async () => {
-    const a = await makeDevice('Aさん');
-    await a.engine.createTeam('T1');
-    await a.folder.writeText('x.txt', '1');
-    await a.engine.scan();
-    await a.engine.publish();
-    assert.equal(await a.engine.unpublishedCount(), 0);
-    const c = await makeDevice('Cさん');
-    await c.engine.createTeam('T2');
-    await a.folder.write(`${HISTORY_DIR}/team.json`, await c.folder.read(`${HISTORY_DIR}/team.json`));
-    await a.engine.joinTeam();
-    assert.equal(await a.engine.unpublishedCount(), 1);
-});
+// 別のチームに入り直したときの「共有済みの位置」は safety.test.ts の H2 で確かめる（入る前の記録は出さない）
 
 test('2 台が同時に共有に出しても、互いの記録を壊さない（同じチャンクは同じ名前）', async () => {
     const { a, b } = await twoDevices();

@@ -10,8 +10,8 @@ import type { StoredRecord } from './model.js';
 
 export interface MetaStore {
     get<T>(key: string): Promise<T | undefined>;
-    /** 記録と、いくつかの kv を一度に書く（全部書けるか、何も書かないか） */
-    commit(records: StoredRecord[], kv: Record<string, unknown>, delKeys?: string[]): Promise<void>;
+    /** 記録と、いくつかの kv を一度に書く（全部書けるか、何も書かないか）。delRecords は消す記録のハッシュ */
+    commit(records: StoredRecord[], kv: Record<string, unknown>, delKeys?: string[], delRecords?: string[]): Promise<void>;
     getRecord(hash: string): Promise<StoredRecord | undefined>;
     hasRecord(hash: string): Promise<boolean>;
     allRecords(): Promise<StoredRecord[]>;
@@ -31,8 +31,9 @@ export class MemoryMeta implements MetaStore {
         return v === undefined ? undefined : structuredClone(v) as T;
     }
 
-    async commit(records: StoredRecord[], kv: Record<string, unknown>, delKeys: string[] = []): Promise<void> {
+    async commit(records: StoredRecord[], kv: Record<string, unknown>, delKeys: string[] = [], delRecords: string[] = []): Promise<void> {
         this.beforeCommit?.();
+        for (const h of delRecords) { this.records.delete(h); }
         for (const r of records) { this.records.set(r.hash, structuredClone(r)); }
         for (const [k, v] of Object.entries(kv)) { this.kv.set(k, structuredClone(v)); }
         for (const k of delKeys) { this.kv.delete(k); }

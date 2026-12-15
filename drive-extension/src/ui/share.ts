@@ -30,7 +30,7 @@ export async function renderShare(main: HTMLElement, refresh: () => void): Promi
 
     main.append(
         h('h1', {}, 'チームとの共有'),
-        h('p', { className: 'lead' }, '保存のたびの記録は、この PC の中だけにあります。チームの人に見せたいときに「共有に出す」を押すと、前に出したとき以降の記録を全部、共有フォルダの「.microgit-history」に書きます。Drive for desktop がそれをチームの人の PC へ運びます。'),
+        h('p', { className: 'lead' }, 'ふだんの記録は、この PC の中だけにあります。チームの人に見せたいときに「共有に出す」を押すと、前に出したとき以降の記録を全部、共有フォルダの「.microgit-history」に書きます。パソコン版 Google ドライブがそれをチームの人の PC へ運びます。チームに参加する前（前のフォルダ）の記録は出しません。'),
         h('p', { className: 'note' }, '注意: 共有に出すと、途中の版（消した文章や、下書きの途中）も、共有フォルダに入れる人全員が読めるようになります。'),
         h('div', {}, s.state !== 'ok' ? h('p', { className: 'alert', role: 'alert' }, s.message) : null),
         h('div', { className: 'cards' },

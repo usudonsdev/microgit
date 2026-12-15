@@ -28,7 +28,7 @@ if (manifest.version !== pkg.version) {
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 
-const entryPoints = { background: 'src/background.ts', popup: 'src/popup.ts', app: 'src/app.ts' };
+const entryPoints = { background: 'src/background.ts', popup: 'src/popup.ts', app: 'src/app.ts', options: 'src/options.ts' };
 if (testHooks) { entryPoints.testhooks = 'src/testhooks.ts'; }
 await build({
     absWorkingDir: ROOT,

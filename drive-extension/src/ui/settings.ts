@@ -4,6 +4,7 @@
 import { BUILTIN_IGNORES } from '../core/ignore.js';
 import { HandleVfs } from '../platform/handlevfs.js';
 import { loadFolderHandle } from '../platform/idbmeta.js';
+import { readStatus } from '../platform/ops.js';
 import { clearEverything, getEngine, getSettings, saveSettings } from '../platform/runtime.js';
 import { callOp, errorMessage } from './client.js';
 import { formatSize, h, toast } from './dom.js';
@@ -31,6 +32,15 @@ export async function renderSettings(main: HTMLElement, go: (hash: string) => vo
         toast('設定を保存しました。');
     };
 
+    // 診断: 共有フォルダで改名（move）が使えたか。実機で確かめる項目（docs/drive-extension-release.md）
+    const diag = h('p', { className: 'note', id: 'diag-rename' }, '');
+    void (async () => {
+        const lp = (await readStatus()).lastPublish;
+        if (!lp) { diag.textContent = '診断: まだ共有に出していません。'; return; }
+        diag.textContent = lp.renameFallbacks
+            ? `診断: 前回の共有で、改名（move）が使えず、写しで書いたファイルが ${lp.renameFallbacks} 個ありました（${lp.renameError ?? ''}）。履歴は正しく読めます。`
+            : '診断: 前回の共有では、改名（move）が使えました。';
+    })();
     const usage = h('p', {}, '使用量を調べています…');
     const persistBtn = h('button', { type: 'button' }, '消されにくくする');
     void (async () => {
@@ -93,7 +103,7 @@ export async function renderSettings(main: HTMLElement, go: (hash: string) => vo
         h('section', { className: 'panel' },
             h('h2', {}, 'フォルダ'),
             h('p', {}, folder ? h('span', {}, '記録しているフォルダ: ', h('strong', {}, folder.name)) : 'まだ選んでいません。'),
-            h('p', { className: 'note' }, '別のフォルダを選ぶと、そのフォルダのファイルを新しく記録し始めます。前のフォルダの履歴は残ります。'),
+            h('p', { className: 'note' }, '別のフォルダを選ぶと、そのフォルダのファイルを新しく記録し始めます。前のフォルダの履歴は、この PC の中だけに残ります（別のチームに入っても、前のフォルダの履歴はそのチームに出しません）。'),
             h('div', { className: 'actions' }, changeFolder, h('button', { type: 'button', onclick: () => go('setup') }, 'はじめの設定をやり直す')),
         ),
         h('section', { className: 'panel' },
@@ -104,7 +114,7 @@ export async function renderSettings(main: HTMLElement, go: (hash: string) => vo
         ),
         h('section', { className: 'panel' },
             h('h2', {}, '困ったとき'),
-            h('p', {}, '「この PC の ID が、ほかの PC と重なっています」と出たときだけ使います。この PC の今までの記録は、別の系列として残ります。'),
+            h('p', {}, '「この PC の ID が、ほかの PC と重なっています」と出たときだけ使います。共有に出した記録は、別の系列として残ります。まだ共有していない記録は、新しい ID の記録として、あとで共有に出せます。'),
             h('div', { className: 'actions' }, h('button', {
                 type: 'button', onclick: async () => {
                     if (!confirm('この PC の ID を作り直しますか？')) { return; }
@@ -112,6 +122,7 @@ export async function renderSettings(main: HTMLElement, go: (hash: string) => vo
                 },
             }, 'この PC の ID を作り直す')),
             h('p', { className: 'note' }, `この PC の ID: ${dev?.id ?? '—'}`),
+            diag,
         ),
     );
 }
