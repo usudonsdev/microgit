@@ -94,8 +94,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          # ブランチ名は PR を出した人が決められるので、シェルに直接埋め込まず環境変数で渡す（スクリプトの差し込みを防ぐ）
+          BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
-          branch="${{ github.head_ref || github.ref_name }}"
+          branch="$BRANCH"
           run_id=$(gh run list -R "${{ github.repository }}" -w guest.yml -b "$branch" -s success -L 1 --json databaseId -q '.[0].databaseId')
           if [ -z "$run_id" ]; then
             run_id=$(gh run list -R "${{ github.repository }}" -w guest.yml -b feature/kernel-portability -s success -L 1 --json databaseId -q '.[0].databaseId')
