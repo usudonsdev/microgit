@@ -178,6 +178,11 @@ export class Engine {
         return dev;
     }
 
+    /** この PC の ID と名前。まだ無ければ null（作らない） */
+    async deviceOrNull(): Promise<DeviceInfo | null> {
+        return (await this.d.meta.get<DeviceInfo>(K.device)) ?? null;
+    }
+
     async device(): Promise<DeviceInfo> {
         const dev = await this.d.meta.get<DeviceInfo>(K.device);
         if (!dev) { throw new EngineError('no-device', 'この PC の設定がまだありません。はじめの設定をしてください。'); }
@@ -794,6 +799,14 @@ export class Engine {
             }, null, 2)));
             return { records: recs.length, blobs: blobs.size };
         });
+    }
+
+    /**
+     * 記録済みのファイルの索引を忘れる（別のフォルダを選び直したとき）。履歴は消さない。
+     * なぜ: 前のフォルダの索引のままだと、新しいフォルダを見た最初の確認で、前のフォルダのファイルを全部「消した」と記録してしまう。
+     */
+    async forgetIndex(): Promise<void> {
+        return this.locked(async () => { await this.d.meta.commit([], { [K.index]: {} }); });
     }
 
     /** この PC の履歴を全部消す（共有フォルダには触らない） */
