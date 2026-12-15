@@ -54,7 +54,7 @@
 - **カーネル版**：Linux カーネルの **OverlayFS**（複数のディレクトリを重ねて 1 つに見せるファイルシステム）で層を mount して、ツリーを作ります。ファイルのコピーが起きないので速い
 - **Node.js 版**：同じ重ね合わせを、拡張機能の JavaScript がファイルをコピーして再現します（展開済みのツリーを `.microgit/overlay/` にキャッシュ）。どの OS でも動きますが遅い
 
-どちらでも結果のツリーは同じです（15 シナリオ・126 回の過去に戻る操作で、両方とも Git のツリーと一致することをテストで確かめています）。履歴の正本はいつも隠しリポジトリ（`.microgit/shadow`、Git の形式）で、層は捨てても作り直せるキャッシュです。保存の記録（コミットを作ること）は、どちらの版でも VS Code の拡張機能（ホスト側）が行います。カーネル版が受け持つのは、層を作ることと、過去のツリーを組み立てることだけです。
+どちらでも、組み立てた過去のツリーは Git のツリーと一致します（15 シナリオ・126 回の過去に戻る操作でテストしています）。ただし、空のディレクトリの扱いなど、両者のあいだに既知の細かい差が 8 件あります（`test/golden/overlayfs/node-known-diffs.txt`）。履歴の正本はいつも隠しリポジトリ（`.microgit/shadow`、Git の形式）で、層は捨てても作り直せるキャッシュです。保存の記録（コミットを作ること）は、どちらの版でも VS Code の拡張機能（ホスト側）が行います。カーネル版が受け持つのは、層を作ることと、過去のツリーを組み立てることだけです。
 
 ### OS ごとの動き方
 
@@ -63,7 +63,7 @@ OverlayFS は Linux カーネルの機能なので、Linux 以外では、同梱
 | ホスト | 方式 | OverlayFS を動かす場所 | 利用者が用意するもの | 過去に戻る操作 1 回（中央値、Node.js 版 → カーネル版） |
 |---|---|---|---|---|
 | Linux x64 / arm64 | カーネル版（VM なし） | ホスト自身のカーネル。同梱の agent を `unshare -Urm`（root 権限なしで、新しいユーザー名前空間と mount 名前空間を作るコマンド）の中で起動し、その中で OverlayFS を mount する | カーネル 5.11 以降、`unshare`（util-linux）、非特権のユーザー名前空間が使えること。root 権限は不要 | 127.4 ms → 21.6 ms（WSL2） |
-| Windows x64 | カーネル版（VM） | 同梱の QEMU（`qemu-system-x86_64.exe`）で起動する、同梱の x86_64 の Linux VM（カーネルと agent で約 3.3 MB）。CPU の仮想化支援は、Windows の機能「Windows ハイパーバイザー プラットフォーム」（WHPX）が有効ならそれを使い、無効なら QEMU のソフトウェア CPU エミュレーション（TCG。遅いが仮想化支援なしで動く）を使う。ホストとの通信は名前付きパイプ | なし（管理者権限、WSL2、Hyper-V の有効化は不要） | 1,425.8 ms → 169.7 ms（Windows 11、WHPX） |
+| Windows x64 | カーネル版（VM） | 同梱の QEMU（`qemu-system-x86_64.exe`）で起動する、同梱の x86_64 の Linux VM（カーネルと agent で約 3.5 MB）。CPU の仮想化支援は、Windows の機能「Windows ハイパーバイザー プラットフォーム」（WHPX）が有効ならそれを使い、無効なら QEMU のソフトウェア CPU エミュレーション（TCG。遅いが仮想化支援なしで動く）を使う。ホストとの通信は名前付きパイプ | なし（管理者権限、WSL2、Hyper-V の有効化は不要） | 1,425.8 ms → 169.7 ms（Windows 11、WHPX） |
 | macOS（Apple silicon） | カーネル版（VM） | macOS に標準で入っている Virtualization.framework（Apple の VM 用 API）で起動する、同梱の arm64 の Linux VM。起動役の小さなプログラム `microgit-vm`（Swift）を同梱 | なし | 685.4 ms → 22.3 ms（Apple M5） |
 | Intel Mac、Windows on Arm、そのほか（32 ビット ARM の Linux など） | Node.js 版のみ | 使わない（この環境向けの VSIX には agent・QEMU・VM のイメージが入っていない） | なし | — |
 
@@ -90,7 +90,7 @@ OverlayFS は Linux カーネルの機能なので、Linux 以外では、同梱
 - コマンド `verEve: Overlay Status` を実行すると、状態がテキストで開きます。先頭の行が `active=kernel` ならカーネル版、`active=nodejs` なら Node.js 版です。最初の保存の前は、カーネル版を使える環境でも `active=nodejs`（`kernel backend not started yet`）と出ます。Node.js 版に切り替わった理由は `kernel backend unavailable: <理由>` の行に、Windows で WHPX が使えず TCG になったことなど QEMU の出力は `launcher stderr:` の行に出ます。同じ内容は出力パネルの `verEve Output` にも残ります
 - 設定 `vereve.overlayBackend`：`auto`（既定。カーネル版を試し、だめなら黙って Node.js 版）、`kernel`（カーネル版を使う。だめなら Node.js 版にして、理由を通知する）、`nodejs`（Node.js 版だけ。agent も VM も起動しない）
 - 設定 `vereve.kernel.accel`（Windows のみ）：`auto`（既定。WHPX を試し、だめなら TCG）、`whpx`、`tcg`
-- 設定 `vereve.kernel.memoryMb`：VM のメモリ（既定 256 MB）。層は VM のメモリに置くので、大きなファイルを記録するなら増やす。足りなくなると層を捨てて作り直し、それでも足りなければ Node.js 版になります
+- 設定 `vereve.kernel.memoryMb`：VM のメモリ（既定 256 MB）。層は VM のメモリに置くので、大きなファイルを記録するなら増やす。足りなくなると層を捨てて作り直し、それでも足りなければ、その 1 回の操作だけ Node.js 版で行います（以後もカーネル版を使い続けます）
 - 設定 `vereve.kernel.qemuPath`（Windows のみ）：同梱ではない QEMU を使うときの `qemu-system-x86_64.exe` の場所
 - 設定 `vereve.showSaveStatus`（`false` が既定）。保存のたびに、ステータスバーへ「[verEve] 記録 …」（同じ中身に戻したときは「[verEve] 同一変更のため HEAD のみ復帰 …」）を 3 秒出したいときは `true` にしてください
 - 同梱している第三者のソフトウェア（QEMU、Linux カーネルなど）とライセンスは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を見てください

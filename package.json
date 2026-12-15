@@ -153,7 +153,7 @@
           "default": 256,
           "minimum": 128,
           "maximum": 4096,
-          "description": "カーネル版の Linux VM（Windows・Apple silicon Mac）のメモリ（MB）。層は VM のメモリに置くので、記録するファイルが大きい場合は増やす。足りなくなると層を作り直し、それでも足りなければ Node.js 版になる"
+          "description": "カーネル版の Linux VM（Windows・Apple silicon Mac）のメモリ（MB）。層は VM のメモリに置くので、記録するファイルが大きい場合は増やす。足りなくなると層を作り直し、それでも足りなければ、その 1 回の操作だけ Node.js 版で行う"
         }
       }
     }
