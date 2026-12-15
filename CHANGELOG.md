@@ -29,6 +29,10 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - Webview（サイドバーとグラフ）に Content-Security-Policy（nonce 方式）を付けた。
 - 「Publish Micro History」は、origin へ送る前に確認ダイアログ（origin の URL と、全ブランチの `refs/microgit/*` を送ること）を出すようにした。
 
+### Fixed
+- **git worktree の作業ツリーとサブモジュールで、保存のたびに記録が失敗していたのを直した。** 隠しリポジトリの実体の置き場を `<フォルダ>/.git/microgit/repos/` と決め打ちしていたため、`.git` がファイル（gitfile）だと置き場が作れなかった。置き場は `git rev-parse --git-common-dir` と同じ場所（ふつうのリポジトリでは今までどおり `.git/microgit/repos/`、worktree では本体の `.git/microgit/repos/`、サブモジュールでは `.git/modules/<名前>/microgit/repos/`）にし、親への共有・取り込みもそこへ送るようにした。同じブランチの履歴は worktree の間で 1 つを共有し、worktree を消しても残る。理由は [docs/design-policy.md](docs/design-policy.md) §2.6
+- 隠しリポジトリの作業ツリーの設定（`core.worktree`）が、もう無いフォルダ（消した worktree・移動したリポジトリの元の場所）を指していると、指し直せずに記録が止まっていたのを直した
+
 ### 変えていないもの（互換のため旧名のまま）
 - 履歴の ref の名前空間 `refs/microgit/*`（とその一時 ref `refs/microgit-remote/*`）、保存場所 `.microgit/`・`.git/microgit/repos/`・`microgit-journal`、同梱の部品のファイル名（`microgit-agent`、`microgit-vm`、ゲストイメージ）、コミットの作者名。既存の履歴を読めなくしないため、また Mac で実機のビルドと検証ができないため
 
