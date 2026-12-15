@@ -19,6 +19,7 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 
 ### Changed
 - **巻き戻し・ジャンプで、未保存の編集があるファイルを書き換えない**（診断 S-15 の続き。設計方針 §2.1.1 の B）。以前は、ディスクを書き換えたうえでエディタを読み直さないだけだったため、保存すると巻き戻しの結果が消えた。除外したファイルは通知と verEve Output で知らせる。保存すると、その内容が新しい記録になる
+- **README・ストアの説明文・設定の説明の、プラットフォームごとの説明を書き直した**（Linux は `unshare -Urm` でホストのカーネルの OverlayFS を使い VM なし、Windows x64 は同梱の QEMU で Linux VM（WHPX が無ければ TCG）、Apple silicon Mac は Virtualization.framework で Linux VM、それ以外は Node.js 版。Node.js 版に切り替わる条件と理由、計測値の測り方、方式の確かめ方と選び方）。`package.json` の `description` を、何をする拡張かが一文で分かる文にした。動作は変えていない
 
 ### Added
 - **旧設定の引き継ぎ**：初回の起動で、旧 `microgit.*` の設定（グローバル・ワークスペース）を、同じ範囲の未設定の `vereve.*` へコピーし、一度だけ知らせる。旧キーは消さず、新キーの既存の値は上書きしない

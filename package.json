@@ -3,7 +3,7 @@
   "displayName": "verEve",
   "version": "6.0.0",
   "publisher": "usudonsdev",
-  "description": "個人開発向け。ブランチ専属マイクロ履歴・メインコミット区間 UI・Overlay checkout・refs/microgit 共有",
+  "description": "ファイルを保存するたびに作業ツリーを自動でコミットし、どの保存時点にもワンクリックで戻せるローカル履歴。記録は通常の Git 履歴とは別の隠しリポジトリに Git ブランチごとに入り、git log を汚さない",
   "license": "SEE LICENSE IN LICENCE.md",
   "repository": {
     "type": "git",
@@ -88,7 +88,7 @@
         "vereve.useOverlayCheckout": {
           "type": "boolean",
           "default": true,
-          "description": "Node.js ユーザー空間 Overlay checkout を有効化（兄弟ブランチのファイル隔離）。オフで従来の git show 同期に戻す。"
+          "description": "過去に戻るとき、保存ごとの変更の層を重ねて（Overlay）その時点のファイルツリー全体を組み立て、作業フォルダをそろえる（その時点に無かったファイルのうち、verEve が記録したことのあるものは消す）。false にすると旧方式：戻り先の記録で変わったファイルだけを git show で取り出して上書きする（ほかのファイルはそろわない）。vereve.overlayBackend はこれが true のときだけ効く"
         },
         "vereve.showSaveStatus": {
           "type": "boolean",
@@ -121,12 +121,12 @@
             "nodejs"
           ],
           "enumDescriptions": [
-            "カーネルの OverlayFS（Linux は仮想マシンなし、Windows は QEMU、macOS は Virtualization.framework）を試し、使えなければ Node.js 版を使う",
-            "カーネルの OverlayFS を使う。使えなければ Node.js 版にして、理由を知らせる",
-            "Node.js 版だけを使う（仮想マシンも agent も起動しない）"
+            "カーネル版を試し、使えなければ黙って Node.js 版を使う。カーネル版は Linux カーネルの OverlayFS で層を重ねる：Linux x64/arm64 はホストのカーネル（unshare -Urm、VM なし、カーネル 5.11 以降）、Windows x64 は同梱の QEMU で動かす Linux VM、Apple silicon Mac は Virtualization.framework で動かす Linux VM。それ以外の環境は Node.js 版だけ",
+            "カーネル版を使う。使えなければ Node.js 版にして、理由を通知する",
+            "Node.js 版だけを使う（拡張機能の JavaScript がファイルをコピーして層を重ねる。VM も agent も起動しない）"
           ],
           "default": "auto",
-          "description": "Overlay checkout のバックエンド（docs/kernel-backend.md）。カーネル版は最初の保存か、過去に戻る操作のときに起動する"
+          "description": "過去のファイルツリーを組み立てる方式（README の「カーネル版の Overlay」）。カーネル版は最初の保存か過去に戻る操作のときに裏で起動する。どちらで動いているかは verEve: Overlay Status の先頭（active=kernel / active=nodejs）"
         },
         "vereve.kernel.qemuPath": {
           "type": "string",
@@ -141,19 +141,19 @@
             "tcg"
           ],
           "enumDescriptions": [
-            "Windows ハイパーバイザー プラットフォーム（WHPX）を試し、使えなければ CPU のエミュレーション（TCG）",
-            "WHPX だけ（速い。Windows の機能で「Windows ハイパーバイザー プラットフォーム」を有効にする必要がある）",
-            "TCG だけ（遅いが、仮想化機能も管理者権限も要らない）"
+            "WHPX（Windows ハイパーバイザー プラットフォーム。CPU の仮想化支援）を試し、使えなければ TCG（QEMU のソフトウェア CPU エミュレーション）",
+            "WHPX だけ（速い。Windows の機能「Windows ハイパーバイザー プラットフォーム」を有効にする必要がある）",
+            "TCG だけ（遅いが、仮想化支援も管理者権限も要らない）"
           ],
           "default": "auto",
-          "description": "Windows の QEMU で最小ゲストを動かす方法"
+          "description": "Windows でカーネル版の Linux VM を QEMU で動かすときの CPU の動かし方（Windows 以外では使わない）"
         },
         "vereve.kernel.memoryMb": {
           "type": "number",
           "default": 256,
           "minimum": 128,
           "maximum": 4096,
-          "description": "最小ゲスト（仮想マシン）のメモリ（MB）。層はゲストのメモリに置くので、記録するファイルが大きい場合は増やす"
+          "description": "カーネル版の Linux VM（Windows・Apple silicon Mac）のメモリ（MB）。層は VM のメモリに置くので、記録するファイルが大きい場合は増やす。足りなくなると層を作り直し、それでも足りなければ Node.js 版になる"
         }
       }
     }
