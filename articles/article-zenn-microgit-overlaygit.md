@@ -175,9 +175,9 @@ Main-Head: <フルSHA>
 
 マイクロ履歴は親リポジトリの `refs/microgit/<branch>/*` へ publish し、`Publish` / `Fetch` コマンドで他のデバイスと companion 同期できます。このとき、マージはしません。マイクロ履歴のコミットは常に単一親（`commit-tree -p`）で、合流点を作る経路自体を持ち込んでいないためです。
 
-Fetch のたびに incoming を一時 ref で受け、祖先判定で fast-forward できるときだけ tip を進め、発散していれば既存の tip には触れず、新しい `mb-N` として分岐を追加するだけにしています。これにより「Fetch しただけでローカルの未 publish の履歴が上書きで消える」事故を防いでいます。
+v4.0.0 の Fetch は単純な取り込みです。origin の `refs/microgit/*` を親リポジトリへ強制更新（`+refs/microgit/*:refs/microgit/*`）で取り込み、そこからシャドウの `micro-history` と `mb-N` タグを上書きして、作業用ツリーを受け取った tip に合わせます。つまり、Fetch すると相手側の tip でローカルの tip が置き換わり、ローカルに未 publish の履歴があれば、警告なしに上書きされうる状態でした。
 
-> 注記: ここで書いた Fetch の安全策（一時 ref で受け、fast-forward のときだけ tip を進め、発散したら `mb-N` を足す）は 5.0.0 で入ったものです。v4.0.0 の時点の動きではありません。
+> 注記: この上書きの欠陥は 5.0.0 で直しました。incoming を一時 ref で受け、祖先判定で fast-forward できるときだけ tip を進め、発散していれば既存の tip には触れず、新しい `mb-N` として分岐を足すだけにしています。v4.0.0 の時点の動きではありません。
 
 チーム向けのライブ同期や PR 自動レビュー連携は将来の枠で、いまは個人開発＋デバイス間共有がスコープです。
 
@@ -201,12 +201,10 @@ flowchart TB
         SYNC[workspace 同期<br/>同一内容はスキップ]
     end
 
-    subgraph Share["他デバイス共有（分岐のみ・合流なし）"]
+    subgraph Share["他デバイス共有（合流なし）"]
         PUB[Publish<br/>bare tip を親 refs/microgit/* へ]
-        STAGE[Fetch: 一時 ref で受信<br/>refs/microgit-remote/*<br/>まだ tip には触れない]
-        CHECK{祖先判定<br/>merge-base --is-ancestor}
-        ADV[fast-forward<br/>tip を前進]
-        FORK[発散<br/>新規 mb-N として分岐追加<br/>tip はそのまま]
+        STAGE[Fetch: 親 refs/microgit/* を<br/>強制更新で受信]
+        IMPORT[micro-history と mb-N を<br/>上書きで取り込み<br/>ローカルの tip は置き換わる]
     end
 
     SAVE -->|Main-Head 付与| SHADOW
@@ -218,11 +216,8 @@ flowchart TB
     SHADOW --> PUB
     PUB <-->|refs/microgit/*| REMOTE[(origin)]
     REMOTE --> STAGE
-    STAGE --> CHECK
-    CHECK -->|incoming が子孫| ADV
-    CHECK -->|祖先関係なし| FORK
-    ADV --> SHADOW
-    FORK --> SHADOW
+    STAGE --> IMPORT
+    IMPORT --> SHADOW
 ```
 
 ### 借りたもの・借りていないもの
