@@ -68,13 +68,13 @@ graph TD
 
 ほかの技術選定も、理由はほぼ全部「学生に現実的だから」でした。LINE は日本ではなじみがあってハードルが低く、部屋の写真も送れる。IoT Core を使えば自宅の Pi を MQTT で叩けるので、常時 HTTP ポーリングが要らない。build123d は FreeCAD 系より軽く、Python だけで完結する。
 
-この初期スナップショットは `diy-cad/versions/v1.0.0-production/` に残してあります。
+この初期スナップショットは `line-cad-bot/versions/v1.0.0-production/` に残してあります（フォルダは v2.4.0 で `diy-cad/` に改名）。
 
 ---
 
 ## v2.0.0：線に足していったもの
 
-細い線に、会話フロー・物体タイプ分類・完成通知・図面出力まで足したのが v2.0.0 です。
+細い線に、会話フロー・物体タイプ分類・ジョブテーブル・完成通知・図面出力まで足し、CAD エンジンとして build123d に加えて FreeCAD も選べるようにしたのが v2.0.0 です。
 
 ```mermaid
 sequenceDiagram
@@ -105,9 +105,9 @@ sequenceDiagram
     D-->>U: 「図面を開く」ボタン
 ```
 
-Lambda は 4 本で、役割の名前をそのまま付けています。受付係の `line-diy-cad-webhook` が LINE Webhook を受けて 3 ステップの会話を進めてジョブを登録し、職人係の `line-cad-worker` が物体を分類して CAD コードを作り IoT に publish、通知係の `line-cad-notify` が S3 に STL が来たら LINE で完成を伝え、図面係の `line-cad-drawing` が OK 後に JIS 風 SVG を作る。エッジの Raspberry Pi は MQTT を受けて build123d を回し、S3 に STL を置くだけです。
+Lambda は 4 本で、役割の名前をそのまま付けています。受付係の `line-diy-cad-webhook` が LINE Webhook を受けて 3 ステップの会話を進めてジョブを登録し、職人係の `line-cad-worker` が物体を分類して CAD コードを作り IoT に publish、通知係の `line-cad-notify` が S3 に STL が来たら LINE で完成を伝え、図面係の `line-cad-drawing` が OK 後に JIS 風 SVG を作る。エッジの Raspberry Pi は MQTT を受けて build123d（FreeCAD を選んだときは別プロセスの FreeCAD エージェント）を回し、S3 に STL を置くだけです。
 
-ユーザーから見た入力は 3 ステップで、**最大許容寸法**（例: 幅30×奥行20×高さ40 cm）、**作りたいもの**（例: 3段式の棚、かご）、**部屋のイメージ**（写真かテキスト）です。送信後は「作成中」だけ返し、Pi が STL を上げ終わったタイミングで完成通知が届きます。プレビューを見て OK を押すと図面生成が走ります。
+ユーザーから見た入力は、最初に CAD エンジン（⚡ build123d／📐 FreeCAD）をボタンで選んだあとの 3 ステップで、**最大許容寸法**（例: 幅30×奥行20×高さ40 cm）、**作りたいもの**（例: 3段式の棚、かご）、**部屋のイメージ**（写真かテキスト）です。送信後は「作成中」だけ返し、Pi が STL を上げ終わったタイミングで完成通知が届きます。プレビューを見て OK を押すと図面生成が走ります。
 
 DynamoDB のテーブル名やモデル ID などは、末尾の「補足」にまとめました。
 
@@ -196,7 +196,7 @@ v2.0.0 の時点で宿題として書いていたのは、図面の穴・板厚�
 
 Pi 4 に FreeCAD を載せた結果、複雑な形状で **OOM kill** が頻発しました。CAD 実行を **ECS Fargate Spot（2 vCPU / 4 GiB）の RunTask** に移し、入口も LINE から Amplify 上の Web チャットに移しています。
 
-このとき **Pi 時代の `raspberry-pi/freecad/` のマクロは、そのまま Docker イメージにコピー**しました。ジョブテーブルの非同期パターン（後述の「学んだこと」の 2 つ目）が v1.0 からほぼ無改造で残っていたおかげで、差し替えたのは「誰が STL / PDF をレンダリングするか」だけで済んでいます。オーケストレーションを先に固めておくと、実行基盤は差し替えられる — これが一番の見返りでした。
+このとき **Pi 時代の `raspberry-pi/freecad/` のマクロは、そのまま Docker イメージにコピー**しました。ジョブテーブルの非同期パターン（後述の「学んだこと」の 2 つ目）が v1.2.0 で入れてからほぼ無改造で残っていたおかげで、差し替えたのは「誰が STL / PDF をレンダリングするか」だけで済んでいます。オーケストレーションを先に固めておくと、実行基盤は差し替えられる — これが一番の見返りでした。
 
 Pi 経路は消さず、SAM パラメータ `CadBackend=iot` で切り替えられるレガシーとして残しています。
 
@@ -207,8 +207,8 @@ Pi 経路は消さず、SAM パラメータ `CadBackend=iot` で切り替えら�
 | ユーザー入口 | LINE のみ | Web のみ（`line-diy-cad-webhook` は 410 のスタブ、旧実装は `archive/line-bot/`） |
 | 認証 | LINE のユーザー ID | Cognito User Pool `diy-cad-web-users`（Google + メール） |
 | Lambda 数 | 4 | 6（+ `line-cad-web-api` / `line-cad-analyze`） |
-| CAD 実行 | Raspberry Pi 4 + build123d | Fargate Spot（FreeCAD 1.1.3 + CalculiX）※現行は FreeCAD に一本化、build123d 経路は休止 |
-| 成果物 | STL + JIS 風 SVG | + PDF / DXF / 強度チェック（応力分布 SVG・レポート PDF） |
+| CAD 実行 | Raspberry Pi 4 + build123d（FreeCAD も選択可） | Fargate Spot（FreeCAD 1.1.3 + CalculiX）※現行は FreeCAD に一本化、build123d 経路は休止 |
+| 成果物 | STL + JIS 風 SVG（FreeCAD 経路は PDF / DXF） | + 強度チェック（応力分布 SVG・レポート PDF） |
 | CAD 品質保証 | なし | 単一連結ソリッド検証 → 不合格なら LLM 再生成リトライ |
 | Web 画面 | （なし） | チャット / 図面ビューア / 履歴 / メトリクス / 同意 UI |
 
@@ -226,7 +226,7 @@ Web 中心になったあとの構成は、別記事「[ラズパイで CAD が 
 
 **LLM に CAD を任せきりにしない。** 分類できた形状はテンプレート、自由形状だけ Bedrock、というハイブリッドが一番安定しました。
 
-**ジョブテーブルで非同期を明示する。** 受付時に `line-cad-jobs` へ登録し、STL 完成は S3 イベントで通知する形にしたことで、「作成中で止まる」問題の切り分けが楽になりました。先に通した細い線の骨格がこれで、v2.1.0 の節のとおり Fargate への移行でもそのまま生きました。
+**ジョブテーブルで非同期を明示する。** 受付時に `line-cad-jobs` へ登録し、STL 完成は S3 イベントで通知する形にしたことで、「作成中で止まる」問題の切り分けが楽になりました。細い線を通した直後（v1.2.0）に足した骨格がこれで、v2.1.0 の節のとおり Fargate への移行でもそのまま生きました。
 
 **構想と実装のバージョンを分けて残す。** `docs/awsArchitecture/v0.0.0.md`（最初の構想）と `versions/v1.0.0-production/`（初期本番）を別々に置いておいたおかげで、自分がどこまで来たか迷子になりにくかったです。
 
@@ -246,7 +246,7 @@ Web 中心になったあとの構成は、別記事「[ラズパイで CAD が 
 
 ### v2.0.0 のリソース
 
-セッションは DynamoDB `line-cad-sessions`、ジョブは `line-cad-jobs`、物体タイプ定義は `line-cad-object-types`。インフラは `diy-cad/` 配下に SAM（`template.yaml`）で置き、リージョンは `ap-northeast-1`、Bedrock モデルは `jp.anthropic.claude-haiku-4-5-20251001-v1:0`（東京 CRIS）です。
+セッションは DynamoDB `line-cad-sessions`、ジョブは `line-cad-jobs`、物体タイプ定義は `line-cad-object-types`。インフラは `line-cad-bot/` 配下（v2.4.0 で `diy-cad/` に改名）に SAM（`template.yaml`）で置き、リージョンは `ap-northeast-1`、Bedrock モデルは `jp.anthropic.claude-haiku-4-5-20251001-v1:0`（東京 CRIS）です。
 
 ### v2.2.0 の強度チェックで一番危なかったこと
 
