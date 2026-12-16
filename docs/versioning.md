@@ -65,6 +65,14 @@ agent の命令の形には、これとは別に **protocol の版**（`main.go`
 3. master の公開するコミットに、注釈つきのタグ `v<版>` を打って push する（`package.yml` が走り、VSIX と GitHub Release の下書きができる。[release.md](./release.md) §3）
 4. agent の版が変わっていれば、同じコミットに `agent-v<版>` も打つ（`agent-v*` は `package.yml` を起こさない）
 
+**Claude から打つ（2026-12-16）**: Claude のクラウドのセッションは git でタグを push できない（作業ブランチ以外は 403）。代わりに GitHub Actions の `version-tags.yml`（手動実行だけ）を走らせる。`publish` を true にすると master の先頭に今の `v<版>` と `agent-v<版>` を打つ（無いものだけ）。**公開を決めるのは運営者**なので、Claude が `publish=true` で走らせるのは運営者に言われたときだけ:
+
+```bash
+gh api -X POST repos/usudonsdev/microgit/actions/workflows/version-tags.yml/dispatches -f ref=master -f 'inputs[past]=false' -f 'inputs[publish]=true'
+```
+
+Actions が push したタグは `package.yml` を起こさない。VSIX と GitHub Release の下書きは、運営者が Actions の package.yml を「Run workflow」で**タグ `v<版>` を選んで**走らせて作る（運営者の決定 2026-12-16。release ジョブはタグの ref のときだけ動く）。
+
 タグを打ったあとで配るものを変えると、`check:versions` が「版を上げ忘れている」で失敗する。これが「更新のたびに版を上げる」を守らせる仕組み。
 
 ### 罠
@@ -79,7 +87,7 @@ agent の命令の形には、これとは別に **protocol の版**（`main.go`
 
 **タグを打つのは [scripts/tag-past-versions.sh](../scripts/tag-past-versions.sh)**（すでにあるタグは飛ばす。`--push` で origin へ送る。`v5.1.3` だけは送ると package.yml が走るので `--push-5.1.3` を足したときだけ送る）。
 
-> 2026-11-27 時点：Claude Code のクラウドのセッションからはタグを push できなかった（作業ブランチ以外への push は HTTP 403）。そのため、下の表のタグは**まだ origin に無い**。運営者が手元で `bash scripts/tag-past-versions.sh --push` を流すと揃う。それまで `check:versions` は「タグ agent-v* が見えない」の注意を出し、agent の版の上げ忘れは確かめられない（CI は落とさない）。
+> 2026-11-27 時点：Claude Code のクラウドのセッションからはタグを push できなかった（作業ブランチ以外への push は HTTP 403）。そのため、下の表のタグは**まだ origin に無い**。運営者が手元で `bash scripts/tag-past-versions.sh --push` を流すと揃う。2026-12-16 から、Actions の `version-tags.yml`（`past=true`）でも試せる（v5.1.3 は付けない）。ただし GITHUB_TOKEN には workflows の権限が無く、ワークフローのファイルが今の master と違う古いコミットへのタグは GitHub に断られるので、ほとんどは運営者の手元で付けることになる見込み（断られたものは実行の Summary に出る）。それまで `check:versions` は「タグ agent-v* が見えない」の注意を出し、agent の版の上げ忘れは確かめられない（CI は落とさない）。
 
 ### 拡張機能
 
