@@ -87,7 +87,12 @@ Actions が push したタグは `package.yml` を起こさない。VSIX と Git
 
 **タグを打つのは [scripts/tag-past-versions.sh](../scripts/tag-past-versions.sh)**（すでにあるタグは飛ばす。`--push` で origin へ送る。`v5.1.3` だけは送ると package.yml が走るので `--push-5.1.3` を足したときだけ送る）。
 
-> 2026-11-27 時点：Claude Code のクラウドのセッションからはタグを push できなかった（作業ブランチ以外への push は HTTP 403）。そのため、下の表のタグは**まだ origin に無い**。運営者が手元で `bash scripts/tag-past-versions.sh --push` を流すと揃う。2026-12-16 から、Actions の `version-tags.yml`（`past=true`）でも試せる（v5.1.3 は付けない）。ただし GITHUB_TOKEN には workflows の権限が無く、ワークフローのファイルが今の master と違う古いコミットへのタグは GitHub に断られるので、ほとんどは運営者の手元で付けることになる見込み（断られたものは実行の Summary に出る）。それまで `check:versions` は「タグ agent-v* が見えない」の注意を出し、agent の版の上げ忘れは確かめられない（CI は落とさない）。
+> **タグの状況（2026-12-18 時点）**：下の表のタグは `v5.1.3` を除いてすべて origin にある。
+> - `v0.0.1`〜`v4.0.0`：Actions の `version-tags.yml`（`past=true`）で付けた（2026-12-18）
+> - `agent-v0.1.0`〜`agent-v1.1.0`：Actions では GitHub に断られた（GITHUB_TOKEN に workflows の権限が無く、ワークフローのファイルが今の master と違う古いコミットへのタグは作れない）。運営者が手元の `bash scripts/tag-past-versions.sh --push` で付けた（2026-12-18）。`agent-v*` は `package.yml` を起こさないので、Actions の実行は出ていない
+> - `v5.1.3`：まだ origin に無い（運営者の判断待ち。上の段落）
+>
+> これで `check:versions` は agent の版の上げ忘れも確かめる（それまでは「タグ agent-v* が見えない」の注意だけだった）。経緯：2026-11-27 に Claude Code のクラウドのセッションからタグを push しようとして、作業ブランチ以外への push として HTTP 403 で断られた。
 
 ### 拡張機能
 
