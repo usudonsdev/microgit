@@ -1,6 +1,7 @@
 /**
  * 隠しリポジトリ（shadow）の置き場と、親リポジトリの refs/microgit/<branch>/ との行き来を受け持つ。
- * shadow は、作業ツリー側の .microgit/shadow/.git（gitfile）と、実体の bare（.git/microgit/repos/<branch>.git）の組。
+ * shadow は、作業ツリー側の .microgit/shadow/.git（gitfile）と、実体の bare（<親の Git の共通のディレクトリ>/microgit/repos/<branch>.git。
+ * ふつうのリポジトリでは .git/microgit/repos/<branch>.git）の組。
  * 親の通常コミットにネスト .git が載らないようにするための形である。
  * 呼び出し側：保存・復元・同期の各処理。呼ぶ先：git コマンド、fastGit（ref の直読み）。
  * 前提：Git を起動する前に flushPendingGitWrites で、速い記録が貯めている分を書き出させる（ADR-0015）。
@@ -12,7 +13,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { durabilityGitArgs } from './durability';
 import { flushPendingGitWrites } from './fastGit/pendingWrites';
-import { listTags, readRef } from './fastGit/refs';
+import { listTags, readRef, resolveCommonDir, resolveGitDir } from './fastGit/refs';
 import { shadowDir } from './layout';
 import { maskRemoteUrl } from './publishConfirm';
 
@@ -26,10 +27,36 @@ export function shadowWorkTreePath(mainRepoPath: string): string {
     return shadowDir(mainRepoPath);
 }
 
-/** 親ブランチごとの shadow の実体（bare リポジトリ）のパスを返す。親の .git の下にあり、作業ツリーには現れない。 */
+/**
+ * 親リポジトリの Git の共通のディレクトリ（`git rev-parse --git-common-dir` と同じ。refs・objects の置き場）を返す。
+ * ふつうのリポジトリでは `<root>/.git`。`.git` がファイル（gitfile）のとき、つまり git worktree の作業ツリー・
+ * サブモジュール・`--separate-git-dir` では、gitfile が指す先（worktree ならさらに `commondir` が指す先）になる。
+ * 以前は `<root>/.git` と決め打ちしていたため、.git がファイルだと bare の置き場が作れず、保存のたびに失敗していた
+ * （docs/design-policy.md §2.6）。
+ * Git を起動せずにファイルだけで求める（保存のたびに呼ばれるため。#32）。読めなかったときだけ git rev-parse に聞く。
+ */
+export function parentGitCommonDir(mainRepoPath: string): string {
+    const marker = path.join(mainRepoPath, '.git');
+    try {
+        // いちばん多い形（.git がディレクトリ）は stat 1 回で済ませる。これまでと同じ場所になる
+        if (fs.statSync(marker).isDirectory()) { return marker; }
+        return resolveCommonDir(resolveGitDir(mainRepoPath));
+    } catch {
+        const out = tryRunParent(mainRepoPath, ['rev-parse', '--git-common-dir'])?.trim();
+        // 読めなければ前と同じ場所を返す（呼ぶ側がそこで失敗し、ログに出る）
+        return out ? path.resolve(mainRepoPath, out) : marker;
+    }
+}
+
+/**
+ * 親ブランチごとの shadow の実体（bare リポジトリ）のパスを返す。親の Git の共通のディレクトリの下にあり、作業ツリーには現れない。
+ * 作業ツリーごとの gitdir（`<共通>/worktrees/<名前>`）ではなく共通のディレクトリに置く。
+ * worktree を消す（git worktree remove / prune）と作業ツリーごとの gitdir は消えるので、そこに置くと履歴を失う。
+ * また refs/microgit/<ブランチ> はブランチごとに 1 つなので、履歴の実体もブランチごとに 1 つにそろえる（docs/design-policy.md §2.6）。
+ */
 export function bareGitDirPath(mainRepoPath: string, mainBranch: string): string {
-    // 互換のため旧名のまま：bare の置き場（.git/microgit/repos）
-    return path.join(mainRepoPath, '.git', 'microgit', 'repos', `${sanitizeBranchKey(mainBranch)}.git`);
+    // 互換のため旧名のまま：bare の置き場（<共通のディレクトリ>/microgit/repos。ふつうのリポジトリでは .git/microgit/repos）
+    return path.join(parentGitCommonDir(mainRepoPath), 'microgit', 'repos', `${sanitizeBranchKey(mainBranch)}.git`);
 }
 
 /** 親リポジトリに共有するときの ref の接頭辞（refs/microgit/<ブランチ>）を返す。 */
@@ -72,11 +99,18 @@ function tryGitDir(gitDir: string, args: string[], workTree?: string): string | 
 export const SHADOW_ATTRIBUTES = '* -text -eol -filter -ident -working-tree-encoding\n';
 
 /** この実行の中で準備を済ませた shadow（保存のたびに Git を起動しないため。#32） */
-const ensured = new Set<string>();
+// 値は、準備したときの作業ツリーと bare の config の更新時刻。履歴の実体は git worktree の間で共有するので（bareGitDirPath）、
+// 別のウィンドウ（別の作業ツリー）が core.worktree を指し直すことがある。そのときは config が書き換わるので、準備をやり直して指し直す
+const ensured = new Map<string, { workTree: string; configMtimeMs: number | undefined }>();
+
+/** bare の config の更新時刻（無ければ undefined） */
+function configMtime(bare: string): number | undefined {
+    try { return fs.statSync(path.join(bare, 'config')).mtimeMs; } catch { return undefined; }
+}
 
 /**
  * 作業ツリー内にネスト .git ディレクトリを置かず、
- * `.git/microgit/repos/<branch>.git`（bare）+ `.microgit/shadow/.git`（gitfile）で運用する。
+ * `<親の Git の共通のディレクトリ>/microgit/repos/<branch>.git`（bare）+ `.microgit/shadow/.git`（gitfile）で運用する。
  * Overlay の軽量 checkout はそのまま利用可能。
  */
 export function ensureShadowRepoForBranch(
@@ -90,7 +124,8 @@ export function ensureShadowRepoForBranch(
     const rel0 = path.relative(workTree, bare).split(path.sep).join('/');
     // 2 回目からは、ファイルを見て確かめるだけ（Git を起動しない）
     if (
-        ensured.has(bare) &&
+        ensured.get(bare)?.workTree === workTree &&
+        ensured.get(bare)?.configMtimeMs === configMtime(bare) &&
         fs.existsSync(bare) &&
         fs.existsSync(gitMarkerPath) &&
         fs.statSync(gitMarkerPath).isFile() &&
@@ -129,12 +164,15 @@ export function ensureShadowRepoForBranch(
     const rel = path.relative(workTree, bare).split(path.sep).join('/');
     fs.writeFileSync(gitMarker, `gitdir: ${rel}\n`, 'utf8');
 
-    // 作業ツリー設定を明示（Windows の絶対パスでも git が解決できるように）
-    runGitDir(bare, ['config', 'core.bare', 'false']);
-    runGitDir(bare, ['config', 'core.worktree', workTree]);
+    // 作業ツリー設定を明示（Windows の絶対パスでも git が解決できるように）。
+    // --work-tree を付けて呼ぶ：bare の core.worktree が、もう無いフォルダ（消した git worktree の作業ツリー・
+    // 移動したリポジトリの元の場所）を指していると、Git は設定の読み書きの前に「Invalid path」で止まり、指し直せなくなる。
+    // 同じブランチの履歴の実体は worktree の間で共有するので（bareGitDirPath）、別の作業ツリーで開いたときもここで指し直す
+    runGitDir(bare, ['config', 'core.bare', 'false'], workTree);
+    runGitDir(bare, ['config', 'core.worktree', workTree], workTree);
 
     // 保存した中身をそのまま記録する（ADR-0012）。利用者の Git の設定より shadow の設定が優先される
-    runGitDir(bare, ['config', 'core.autocrlf', 'false']);
+    runGitDir(bare, ['config', 'core.autocrlf', 'false'], workTree);
     const infoAttributes = path.join(bare, 'info', 'attributes');
     if (!fs.existsSync(infoAttributes) || fs.readFileSync(infoAttributes, 'utf8') !== SHADOW_ATTRIBUTES) {
         fs.mkdirSync(path.dirname(infoAttributes), { recursive: true });
@@ -145,7 +183,7 @@ export function ensureShadowRepoForBranch(
         runGitDir(bare, ['symbolic-ref', 'HEAD', 'refs/heads/micro-history']);
     }
 
-    ensured.add(bare);
+    ensured.set(bare, { workTree, configMtimeMs: configMtime(bare) });
     return workTree;
 }
 
@@ -293,7 +331,8 @@ export async function publishToParentRefs(
     const bare = bareGitDirPath(mainRepoPath, mainBranch);
     if (!fs.existsSync(bare)) { return; }
 
-    const parentGit = path.join(mainRepoPath, '.git');
+    // 親の Git の共通のディレクトリへ送る・から受ける。worktree の作業ツリーでは <root>/.git がファイルで、そこへは push できない
+    const parentGit = parentGitCommonDir(mainRepoPath);
     const prefix = parentMicroRefPrefix(mainBranch);
 
     // ref のファイルを読む前に、速い記録が貯めている分を書き出させる（ADR-0015）。
@@ -424,7 +463,8 @@ export function importFromParentRefs(
     const workTree = shadowWorkTreePath(mainRepoPath);
     ensureShadowRepoForBranch(mainRepoPath, mainBranch, log);
 
-    const parentGit = path.join(mainRepoPath, '.git');
+    // 親の Git の共通のディレクトリへ送る・から受ける。worktree の作業ツリーでは <root>/.git がファイルで、そこへは push できない
+    const parentGit = parentGitCommonDir(mainRepoPath);
     const prefix = parentMicroRefPrefix(mainBranch);
 
     const incomingTip = tryRunParent(mainRepoPath, ['rev-parse', '--verify', `${prefix}/micro-history`]);
