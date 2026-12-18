@@ -23,6 +23,8 @@ assets/**
 articles/**
 # Zenn の記事の図（リポジトリの直下の images/ は Zenn の決まり）。配らない（#57 で足したのが VSIX に入った）
 images/**
+# Zenn の記事を Qiita に反映する対応表（docs/qiita-sync.md）。配らない
+qiita/**
 markdowns/**
 docs/**
 books/**

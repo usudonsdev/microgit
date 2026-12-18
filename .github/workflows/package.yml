@@ -37,7 +37,9 @@ jobs:
     uses: ./.github/workflows/qemu-windows.yml
 
   mac-helper:
-    runs-on: macos-14
+    # macos-14 は 2026-11-02 に GitHub が廃止した（11-28 以降、このジョブは「macos-14-arm64-us-default は非対応」で
+    # 毎回取り消され、package に進めなかった）。Apple silicon の macos-15 にする
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Build and ad-hoc sign microgit-vm
@@ -115,7 +117,7 @@ jobs:
           # GitHub-hosted の Mac runner は Apple silicon でも Virtualization.framework を利用できない。
           # darwin-arm64 VSIX の同梱物・インストール・安全なフォールバックは CI で確認し、
           # kernel 経路そのものは Apple silicon 実機で release.md の手順どおり確認する。
-          - os: macos-14
+          - os: macos-15
             vsix: darwin-arm64
             expect: nodejs
     name: verify (${{ matrix.vsix }} on ${{ matrix.os }}, expect ${{ matrix.expect }})
