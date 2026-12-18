@@ -117,7 +117,7 @@ jobs:
           # GitHub-hosted の Mac runner は Apple silicon でも Virtualization.framework を利用できない。
           # darwin-arm64 VSIX の同梱物・インストール・安全なフォールバックは CI で確認し、
           # kernel 経路そのものは Apple silicon 実機で release.md の手順どおり確認する。
-          - os: macos-14
+          - os: macos-15
             vsix: darwin-arm64
             expect: nodejs
     name: verify (${{ matrix.vsix }} on ${{ matrix.os }}, expect ${{ matrix.expect }})
