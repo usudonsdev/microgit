@@ -95,13 +95,6 @@ OverlayFS は Linux カーネルの機能なので、Linux 以外では、同梱
 - 設定 `vereve.showSaveStatus`（`false` が既定）。保存のたびに、ステータスバーへ「[verEve] 記録 …」（同じ中身に戻したときは「[verEve] 同一変更のため HEAD のみ復帰 …」）を 3 秒出したいときは `true` にしてください
 - 同梱している第三者のソフトウェア（QEMU、Linux カーネルなど）とライセンスは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を見てください
 
-## 共有フォルダ版（Chrome 拡張、準備中）
-
-プログラムを書かない人が、Google ドライブ パソコン版で同期しているフォルダ（Word・Excel など）の保存ごとの履歴を残し、チームで共有するための Chrome 拡張機能「verEve フォルダ履歴」を [drive-extension/](drive-extension/) で作っています（0.1.0、Chrome ウェブストアには未公開）。この VS Code 拡張機能とは別の部品で、VSIX には入りません。
-
-- 開発者向け（ビルド・試験・読み込み方）: [drive-extension/README.md](drive-extension/README.md)
-- 設計: [docs/drive-extension-design.md](docs/drive-extension-design.md)、ストアに出す手順: [docs/drive-extension-release.md](docs/drive-extension-release.md)
-
 ## 免責事項
 
 本拡張機能は研究・開発段階のプロトタイプです。重要なプロジェクトで利用する際は、事前に通常の Git でコミットを行ってからご使用ください。

@@ -33,9 +33,6 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - Webview（サイドバーとグラフ）に Content-Security-Policy（nonce 方式）を付けた。
 - 「Publish Micro History」は、origin へ送る前に確認ダイアログ（origin の URL と、全ブランチの `refs/microgit/*` を送ること）を出すようにした。
 
-### その他
-- VSIX に `drive-extension/`（共有フォルダ版の Chrome 拡張。別の部品で、版と変更履歴は [drive-extension/CHANGELOG.md](drive-extension/CHANGELOG.md)）を入れないよう `.vscodeignore` に足した。拡張機能の動作は変えていない
-
 ### 変えていないもの（互換のため旧名のまま）
 - 履歴の ref の名前空間 `refs/microgit/*`（とその一時 ref `refs/microgit-remote/*`）、保存場所 `.microgit/`・`.git/microgit/repos/`・`microgit-journal`、同梱の部品のファイル名（`microgit-agent`、`microgit-vm`、ゲストイメージ）、コミットの作者名。既存の履歴を読めなくしないため、また Mac で実機のビルドと検証ができないため
 

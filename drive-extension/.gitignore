@@ -1,9 +1,0 @@
-node_modules/
-dist/
-dist-e2e/
-.test-out/
-.e2e-tmp/
-*.zip
-src/**/*.js
-src/**/*.js.map
-.e2e-shots/

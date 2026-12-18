@@ -20,6 +20,6 @@
 		// "noFallthroughCasesInSwitch": true, /* Report errors for fallthrough cases in switch statement. */
 		// "noUnusedParameters": true,  /* Report errors on unused parameters. */
 	},
-	// src だけを対象にする。drive-extension/（Chrome 拡張。別の package.json と tsconfig を持つ）を拾うと rootDir の外で TS6059 になるため
+	// src だけを対象にする。リポジトリの直下に別の package.json と tsconfig を持つ部品を置いても拾わないため（拾うと rootDir の外で TS6059 になる）
 	"include": ["src/**/*"]
 }
