@@ -14,10 +14,10 @@ Google ドライブの画面の「アプリで開く」から開き、ファイ�
 |---|---|
 | `npm ci` | 依存を入れる（esbuild・TypeScript・Playwright。動くときに使うものは無い） |
 | `npm run build` | `dist/` を作る |
-| `npm run serve` | 作って `http://localhost:8787/` で出す。`?demo=1` で見本 |
+| `npm run serve` | 作って `http://localhost:8787/` で出す。`?demo=1` で見本（Excel）、`?demo=docx`・`?demo=pptx` で Word・PowerPoint の見本 |
 | `npm run lint` | 型の確認と構成の確認（`innerHTML` などを使っていないか） |
 | `npm test` | 単体試験（Node が `.ts` の型を取り除いてそのまま動かす。`test/unit/`） |
-| `npm run e2e` | 見本を Chromium で通す（取り込み・部品とセルの差分・行の挿入・ブランチ・比較・採用・戻す・取り出し）。画面写真は `.e2e-shots/` |
+| `npm run e2e` | 見本を Chromium で通す（取り込み・部品とセルの差分・行の挿入・ブランチ・比較・採用・戻す・取り出し・Word の本文と PowerPoint のスライドの差分）。画面写真は `.e2e-shots/` |
 
 ## 配置
 
@@ -30,12 +30,17 @@ src/
     repo.ts      図の情報（コミット・ブランチ・層の置き場所）、同時に書いたときの混ぜ方
     layout.ts    Git Graph のような図の配置
     xlsx.ts      Excel のセルの差分（文字の表・共有の式・行の対応付け）
+    docx.ts      Word の本文 → かたまり（段落・見出し・箇条書き・表の行・画像）
+    pptx.ts      PowerPoint のスライド → かたまり、スライドの対応付け（変えた・足した・消した・動かした）
+    textdiff.ts  かたまりの並びの差分と、かたまりの中の文字の差分
+    seqdiff.ts   Myers の差分（行・かたまり・文字の対応付けで共有）
+    xmlscan.ts   XML を正規表現で読むための小道具（DOMParser に頼らない。Node で試験するため）
     parts.ts     ZIP の部品の名前 → 利用者の名前（シート「経費」・スライド 3）
     engine.ts    1 つのファイルの履歴の操作（取り込む・記録・ブランチ・上げる・戻す・採用・取り出す・比べる）
     drive.ts     Drive の口。fakeDrive.ts はメモリの上の Drive（見本と試験）
   platform/    本物の Drive（gdrive.ts）、サインインと Picker（google.ts）、手元のキャッシュ（idbcache.ts）
   ui/          画面（dom.ts・icons.ts・graph.ts・view.ts）。GitLab のリポジトリの画面に寄せた構成（設計 §3.1）
-  demo/        見本のファイル（Excel の予算表を 4 回直した履歴）
+  demo/        見本のファイル（Excel の予算表・Word の企画書・PowerPoint の提案資料を、それぞれ 4 回直した履歴）
   app.ts       入口（見本・「アプリで開く」・Picker）
 ```
 

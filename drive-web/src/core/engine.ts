@@ -23,7 +23,10 @@ import {
     type LayerHeader, type Manifest, type ObjectIndex, type ObjectReader, type SegmentDiff, type SegmentRef,
 } from './layers.ts';
 import { commitId, emptyRepo, isAncestor, MAIN, mergeRepo, own, parseRepo, validBranchName, type Commit, type CommitKind, type MergeResult, type Repo } from './repo.ts';
-import { labelParts, readXml } from './parts.ts';
+import { labelParts, readXml, relations, relsOf, slideOrder } from './parts.ts';
+import { parseDocument } from './docx.ts';
+import { diffSlides, parseSlide, slideTitle, type Slide, type SlideChange } from './pptx.ts';
+import { blockDiff, type BlockChange } from './textdiff.ts';
 import { diffSheet, parseSheet, parseSharedStrings, type CellChange } from './xlsx.ts';
 
 export interface ByteCache {
@@ -101,6 +104,11 @@ export interface SheetDiff {
     insertedRows: number[];
     deletedRows: number[];
 }
+
+/** Word・PowerPoint の中身の差分（設計 §5.2・§5.3） */
+export type DocumentDiff =
+    | { kind: 'docx'; changes: BlockChange[]; beforeBlocks: number; afterBlocks: number }
+    | { kind: 'pptx'; slides: SlideChange[]; beforeSlides: number; afterSlides: number };
 
 const SHEET_PART = /^xl\/worksheets\/[^/]+\.xml$/;
 const SST_PART = 'xl/sharedStrings.xml';
@@ -621,6 +629,54 @@ export class Session {
             out.push({ part, label: labels.get(part) ?? part, ...d });
         }
         return out;
+    }
+
+    /**
+     * Word の本文・PowerPoint のスライドの差分。どちらでもなければ null。
+     * 画像を同じ名前で差し替えたときも分かるように、本文の XML が同じでも、ほかの部品が変わっていれば読み直す。
+     */
+    async documentDiff(id: string, base?: string): Promise<DocumentDiff | null> {
+        const c = this.commit(id);
+        const b = base ?? c.parents[0];
+        if (!b) { return null; }
+        const after = await this.manifestOf(c.id);
+        const before = await this.manifestOf(b);
+        if (after.sha256 === before.sha256) { return null; }
+        const read = (x: SegmentRef) => readSegment(x, this.reader);
+        const has = (m: Manifest, n: string) => m.segments.some((x) => x.name === n);
+        const hashes = (m: Manifest) => new Map(m.segments.map((x) => [x.name, x.sha256]));
+        if (has(after, 'word/document.xml') || has(before, 'word/document.xml')) {
+            const blocks = async (m: Manifest) => {
+                const xml = await readXml(m, 'word/document.xml', read);
+                if (!xml) { return []; }
+                const r = await relations(m, 'word/_rels/document.xml.rels', 'word', read);
+                return parseDocument(xml, { rels: new Map([...r].map(([k, v]) => [k, v.target])), partHash: hashes(m) });
+            };
+            const [ba, bb] = await Promise.all([blocks(before), blocks(after)]);
+            return { kind: 'docx', changes: blockDiff(ba, bb), beforeBlocks: ba.length, afterBlocks: bb.length };
+        }
+        if (has(after, 'ppt/presentation.xml') || has(before, 'ppt/presentation.xml')) {
+            const slides = async (m: Manifest): Promise<Slide[]> => {
+                const out: Slide[] = [];
+                const ph = hashes(m);
+                let no = 0;
+                for (const part of await slideOrder(m, read)) {
+                    no++;
+                    const xml = await readXml(m, part, read);
+                    if (!xml) { continue; }
+                    const ro = relsOf(part);
+                    const rels = await relations(m, ro.rels, ro.base, read);
+                    const notesPart = [...rels.values()].find((x) => x.type === 'notesSlide')?.target;
+                    const notes = notesPart ? await readXml(m, notesPart, read) : null;
+                    const blocks = parseSlide(xml, { rels, partHash: ph }, notes);
+                    out.push({ no, part, title: slideTitle(blocks), blocks });
+                }
+                return out;
+            };
+            const [sa, sb] = await Promise.all([slides(before), slides(after)]);
+            return { kind: 'pptx', slides: diffSlides(sa, sb), beforeSlides: sa.length, afterSlides: sb.length };
+        }
+        return null;
     }
 
     /** 層の合計（Drive の容量に数える量。記事と画面の「丸ごと持つ場合との比べ」） */

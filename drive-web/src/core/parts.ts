@@ -2,7 +2,7 @@
  * ZIP の部品の名前（xl/worksheets/sheet2.xml など）を、利用者から見た名前（シート「経費」など）に読み替える。
  * Excel・Word・PowerPoint（Office Open XML）の決まった置き場所だけを見る。読めなければ元の名前のまま。
  *
- * ここは「どの部品が変わったか」を利用者の言葉で出すまで。セルの値の差分は xlsx.ts（段 1）、段落の文字は後の段（段 2）。
+ * ここは「どの部品が変わったか」を利用者の言葉で出すまで。セルの値の差分は xlsx.ts（段 1）、Word の段落・PowerPoint のスライドの文字は docx.ts・pptx.ts（段 2）。
  */
 import { inflateSegment } from './zip.ts';
 import { WHOLE_NAME, type Manifest, type SegmentRef } from './layers.ts';
@@ -50,15 +50,43 @@ function resolveTarget(baseDir: string, target: string): string {
     return out.join('/');
 }
 
-async function rels(m: Manifest, relsName: string, baseDir: string, read: Reader): Promise<Map<string, string>> {
+/** 部品のつながり（.rels）: ID → { 行き先の部品, 種類（Type の最後の語） }。外への URL は入れない */
+export async function relations(m: Manifest, relsName: string, baseDir: string, read: Reader): Promise<Map<string, { target: string; type: string }>> {
     const xml = await readXml(m, relsName, read);
-    const out = new Map<string, string>();
+    const out = new Map<string, { target: string; type: string }>();
     if (!xml) { return out; }
     for (const t of xml.matchAll(/<(?:\w+:)?Relationship\b[^>]*>/g)) {
         const a = attrs(t[0]);
         const id = a.get('Id');
         const target = a.get('Target');
-        if (id && target && a.get('TargetMode') !== 'External') { out.set(id, resolveTarget(baseDir, target)); }
+        if (id && target && a.get('TargetMode') !== 'External') { out.set(id, { target: resolveTarget(baseDir, target), type: (a.get('Type') ?? '').split('/').pop() ?? '' }); }
+    }
+    return out;
+}
+
+/** 部品の .rels の置き場所（ppt/slides/slide1.xml → ppt/slides/_rels/slide1.xml.rels）と、相対の行き先の基準 */
+export function relsOf(part: string): { rels: string; base: string } {
+    const i = part.lastIndexOf('/');
+    const dir = i < 0 ? '' : part.slice(0, i);
+    return { rels: `${dir ? `${dir}/` : ''}_rels/${part.slice(i + 1)}.rels`, base: dir };
+}
+
+async function rels(m: Manifest, relsName: string, baseDir: string, read: Reader): Promise<Map<string, string>> {
+    const r = await relations(m, relsName, baseDir, read);
+    return new Map([...r].map(([k, v]) => [k, v.target]));
+}
+
+/** PowerPoint のスライドの部品を、見せる順に */
+export async function slideOrder(m: Manifest, read: Reader): Promise<string[]> {
+    const pres = await readXml(m, 'ppt/presentation.xml', read);
+    if (!pres) { return []; }
+    const r = await rels(m, 'ppt/_rels/presentation.xml.rels', 'ppt', read);
+    const out: string[] = [];
+    for (const t of pres.matchAll(/<(?:\w+:)?sldId\b[^>]*>/g)) {
+        const a = attrs(t[0]);
+        const rid = a.get('r:id') ?? [...a.entries()].find(([k]) => k.endsWith(':id'))?.[1];
+        const part = rid ? r.get(rid) : undefined;
+        if (part) { out.push(part); }
     }
     return out;
 }

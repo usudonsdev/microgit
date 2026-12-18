@@ -75,6 +75,43 @@ test('層: 1 シートだけ変えた版は、変わったシートと目次と�
     assert.equal(d.find((x) => x.name === 'xl/media/image1.png')!.state, 'same');
 });
 
+/** 全部の部品のローカルヘッダーに更新時刻を書く（LibreOffice などが保存のたびにするのと同じ）。odd の部品だけ別の時刻 */
+function stamp(zip: Uint8Array, t: number, odd?: string): Uint8Array {
+    const out = zip.slice();
+    for (const s of splitZip(out)!) {
+        if (s.method < 0) { continue; }
+        const v = s.name === odd ? t + 1 : t;
+        new DataView(out.buffer, out.byteOffset + s.start + 10, 4).setUint32(0, v, true);
+    }
+    return out;
+}
+
+test('層: 保存の時刻だけが違う部品は「同じ」で、層にも入らない。組み立てると時刻まで元どおり', async () => {
+    const { layers, reader } = store();
+    const idx: ObjectIndex = new Map();
+    const v0 = stamp(makeXlsx(budgetSheets(1), IMG), 0x5d921234);
+    const l0 = await buildLayer(await decompose(v0), idx);
+    layers.set(l0.layerId!, l0.bytes!);
+    indexManifest(l0.manifest, idx, { hash: l0.manifestHash, layer: l0.layerId!, length: l0.manifestLength });
+    // 次の保存: 全部の部品の時刻が変わる（画像の部品だけさらに別の時刻）
+    const v1 = stamp(makeXlsx(budgetSheets(2), IMG), 0x5d925678, 'xl/media/image1.png');
+    const l1 = await buildLayer(await decompose(v1), idx);
+    layers.set(l1.layerId!, l1.bytes!);
+    assert.ok(l1.newBytes < 10_000, `時刻だけ違う部品は層に入らない（${l1.newBytes} バイト）`);
+    assert.equal(l1.manifest.zipTime, 0x5d925678);
+    const m1 = parseManifest(await reader.get(l1.manifestHash, l1.layerId!, l1.manifestLength), l1.layerId!);
+    assert.equal(m1.segments.find((x) => x.name === 'xl/media/image1.png')!.time, 0x5d925679);
+    assert.deepEqual(await materialize(m1, reader), v1);
+    const m0 = parseManifest(await reader.get(l0.manifestHash, l0.layerId!, l0.manifestLength), l0.layerId!);
+    assert.deepEqual(await materialize(m0, reader), v0);
+    const changed = diffManifests(m0, m1).filter((x) => x.state === 'changed').map((x) => x.name).sort();
+    assert.deepEqual(changed, [DIRECTORY_NAME, 'xl/worksheets/sheet2.xml']);
+    // 壊れた時刻の欄は読まない
+    const bad = JSON.parse(new TextDecoder().decode(await reader.get(l1.manifestHash, l1.layerId!, l1.manifestLength)));
+    bad.zipTime = -1;
+    assert.throws(() => parseManifest(new TextEncoder().encode(JSON.stringify(bad)), l1.layerId!), /時刻/);
+});
+
 test('層: 部品が消えると removed（whiteout）', async () => {
     const idx: ObjectIndex = new Map();
     const a = await buildLayer(await decompose(makeXlsx(budgetSheets(0), IMG)), idx);

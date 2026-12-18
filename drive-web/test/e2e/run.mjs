@@ -155,6 +155,60 @@ try {
         await page.getByTestId('row').first().waitFor();
         await page.screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-graph.png') });
     }
+
+    // Word の見本: 12/8 の版（表の 300 → 320、節「スケジュール」を足した）
+    await page.goto(`${base}?demo=docx`);
+    await page.getByTestId('import').click();
+    await waitIdle();
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').nth(1).locator('.commit-title').click();
+    await page.getByTestId('doc-diff').waitFor();
+    const blocks = await page.getByTestId('block-change').allTextContents();
+    expect(blocks.length === 3, blocks.join(' | '));
+    expect((await page.locator('[data-testid=block-change] del').first().textContent()) === '300', 'del 300');
+    expect((await page.locator('[data-testid=block-change] ins').first().textContent()) === '320', 'ins 320');
+    expect(blocks.some((t) => t.includes('見出し 1') && t.includes('スケジュール')), blocks.join(' | '));
+    await shot('docx');
+    if (process.env.SHOT_DIR) { await page.getByTestId('doc-diff').screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-docx.png') }); }
+    ok('Word: 本文の差分を段落・表の行ごとに出し、変わった所に色を付ける');
+
+    // PowerPoint の見本: 12/8 の版（「提案」を前へ動かし、スライド「スケジュール」を足した）と 12/12 の版（費用を直し、参考資料を消した）
+    await page.goto(`${base}?demo=pptx`);
+    await page.getByTestId('import').click();
+    await waitIdle();
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').nth(1).locator('.commit-title').click();
+    await page.getByTestId('doc-diff').waitFor();
+    let slides = await page.getByTestId('slide-change').allTextContents();
+    expect(slides.length === 2 && slides.some((t) => t.includes('動かした')) && slides.some((t) => t.includes('スケジュール') && t.includes('足した')), slides.join(' | '));
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').nth(0).locator('.commit-title').click();
+    await page.getByTestId('doc-diff').waitFor();
+    slides = await page.getByTestId('slide-change').allTextContents();
+    expect(slides.some((t) => t.includes('費用') && t.includes('変えた')) && slides.some((t) => t.includes('参考資料') && t.includes('消した')), slides.join(' | '));
+    // ブランチに見本の編集を上げ、本線と比べると、まとめのスライドの言葉の違いが出る
+    await page.getByTestId('nav-branches').click();
+    await page.getByTestId('new-branch').click();
+    await page.getByTestId('prompt-input').fill('言い回し');
+    await page.getByTestId('form-ok').click();
+    await waitIdle();
+    await page.getByTestId('demo-edit').click();
+    await waitIdle();
+    await page.getByTestId('nav-compare').click();
+    await page.getByTestId('compare-go').click();
+    await page.getByTestId('doc-diff').waitFor();
+    slides = await page.getByTestId('slide-change').allTextContents();
+    expect(slides.length === 1 && slides[0].includes('まとめ'), slides.join(' | '));
+    expect((await page.locator('[data-testid=slide-change] ins').first().textContent()).includes('案 1'), 'ins 案 1');
+    await shot('pptx');
+    if (process.env.SHOT_DIR) {
+        await page.getByTestId('nav-commits').click();
+        await page.getByTestId('commit-row').nth(1).locator('.commit-title').click();
+        await page.getByTestId('doc-diff').waitFor();
+        await page.getByTestId('doc-diff').screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-pptx.png') });
+    }
+    ok('PowerPoint: スライドごとに、変えた・足した・消した・動かしたを出す');
+
     expect(problems.length === 0, problems.join('\n'));
     ok('console のエラー・CSP の違反が無い');
 } catch (e) {

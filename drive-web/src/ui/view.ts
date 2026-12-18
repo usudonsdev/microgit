@@ -12,7 +12,9 @@
  *   #/graph                版とブランチの図
  *   #/compare/<元>/<先>     2 つの版の比較
  */
-import { NeedFolderAccessError, type DiffRow, type DriveStatus, type Session, type SheetDiff } from '../core/engine.ts';
+import { NeedFolderAccessError, type DiffRow, type DocumentDiff, type DriveStatus, type Session, type SheetDiff } from '../core/engine.ts';
+import type { BlockChange, Seg } from '../core/textdiff.ts';
+import type { SlideChange } from '../core/pptx.ts';
 import type { Cell, CellChange } from '../core/xlsx.ts';
 import { aheadBehind, ancestors, MAIN, orderCommits, own, type Commit } from '../core/repo.ts';
 import { branchLabel, KIND_LABEL, renderGraph } from './graph.ts';
@@ -22,12 +24,19 @@ import { icon } from './icons.ts';
 export interface ViewOptions {
     /** 見本のとき: 「見本の編集を上げる」で使う中身を作る */
     demoEdit?: (n: number) => Uint8Array;
+    /** 見本のとき: 「見本の編集を上げる」のコミットの説明 */
+    demoMessage?: (n: number) => string;
     /** 履歴を置くフォルダに書けなかったとき、フォルダを選んでもらう（Picker）。選べなければ false */
     grantFolder?: () => Promise<boolean>;
 }
 
 const STATE_LABEL: Record<DiffRow['state'], string> = { added: '増えた', removed: '消えた', changed: '変わった', same: '同じ' };
 const CELL_LABEL: Record<CellChange['state'], string> = { added: '入れた', removed: '消した', changed: '変えた', style: '書式だけ' };
+const SLIDE_LABEL: Record<SlideChange['state'], string> = { added: '足した', removed: '消した', changed: '変えた', moved: '動かした' };
+const BLOCK_LABEL: Record<BlockChange['state'], string> = { added: '足した', removed: '消した', changed: '変えた' };
+/** 文字の差分を出す部品（ここが変わったときは、上の本文・スライドの差分を見てもらう） */
+const DOC_PART = /^(word\/document\.xml|ppt\/slides\/[^/]+\.xml|ppt\/notesSlides\/[^/]+\.xml|ppt\/presentation\.xml)$/;
+const BLOCK_LIMIT = 200;
 /** 1 枚のシートで画面に出すセルの数の上限（それ以上は数だけ出す。取り出して Excel で見てもらう） */
 const CELL_LIMIT = 300;
 
@@ -362,6 +371,7 @@ export class HistoryView {
             ...others.map((o) => h('option', { value: o.id, selected: baseArg === o.id }, `${o.id.slice(0, 8)} ${o.message.slice(0, 30)}（${formatTime(o.time)}）`)));
         const d = await this.s.diff(c.id, base);
         const sheets = d.base ? await this.s.cellDiff(c.id, base).catch(() => [] as SheetDiff[]) : [];
+        const doc = d.base ? await this.s.documentDiff(c.id, base).catch(() => null) : null;
         const stack = await this.s.layerStack(c.id);
         const layers = h('details', { class: 'card layer-stack', 'data-testid': 'layer-stack' },
             h('summary', {}, icon('layers'), ` 層の重なり: ${stack.length} 枚の層から組み立てる`),
@@ -375,11 +385,12 @@ export class HistoryView {
                     h('td', { class: 'num' }, formatBytes(l.layerBytes)))))));
         return h('div', {}, head, info, layers,
             h('div', { class: 'diff-bar' }, h('label', { class: 'muted' }, '比べる相手: ', sel)),
-            this.diffView(d.rows, !!d.base, sheets));
+            doc ? this.documentView(doc) : null,
+            this.diffView(d.rows, !!d.base, sheets, !!doc));
     }
 
     /** 差分（GitLab の「N 個のファイルを変更」と、左のファイルの木・右のファイルごとの見出し） */
-    private diffView(rows: DiffRow[], hasBase: boolean, sheets: SheetDiff[] = []): HTMLElement {
+    private diffView(rows: DiffRow[], hasBase: boolean, sheets: SheetDiff[] = [], docShown = false): HTMLElement {
         const cells = new Map(sheets.map((x) => [x.part, x]));
         // 部品は同じでも、文字の表が変わってセルの値が変わったシートは「変わった」に出す
         const shown = (r: DiffRow) => r.state !== 'same' || (cells.get(r.name)?.changes.length ?? 0) > 0;
@@ -409,7 +420,7 @@ export class HistoryView {
                     h('span', { class: 'spacer' }),
                     h('span', { class: 'num muted' }, `${r.before !== undefined ? formatBytes(r.before) : '—'} → ${r.after !== undefined ? formatBytes(r.after) : '—'}`)),
                 cells.has(r.name) ? this.cellTable(cells.get(r.name)!) : h('div', { class: 'diff-file-body muted small' }, h('code', {}, r.name),
-                    r.state === 'changed' ? ' の中身が変わりました。中身の違いを出すのは、いまは Excel のセルだけです（Word・PowerPoint は次の段）。' : r.state === 'added' ? ' が増えました。' : r.state === 'removed' ? ' が消えました。' : ''))));
+                    r.state === 'changed' ? (docShown && DOC_PART.test(r.name) ? ' の中身が変わりました。文字の違いは上の差分に出ています。' : ' の中身が変わりました。中身の違いを出すのは、Excel のセルと、Word の本文・PowerPoint のスライドの文字です。') : r.state === 'added' ? ' が増えました。' : r.state === 'removed' ? ' が消えました。' : ''))));
         if (hasBase && changed.length === 0) { files.append(h('p', { class: 'muted' }, '中身は同じです。')); }
         const wrap = h('div', { class: 'diff' }, summary, h('div', { class: 'diff-layout' }, treeNav, files));
         if (same.length) {
@@ -417,6 +428,61 @@ export class HistoryView {
                 h('ul', { class: 'same-list' }, ...same.map((r) => h('li', { class: 'st-same', 'data-testid': 'diff-row' }, r.label, h('span', { class: 'muted' }, ` ${formatBytes(r.after ?? 0)}`))))));
         }
         return wrap;
+    }
+
+    /** Word の本文・PowerPoint のスライドの文字の差分（段落・表の行・画像ごと。変わった段落の中は文字の単位で色を付ける） */
+    private documentView(doc: DocumentDiff): HTMLElement {
+        if (doc.kind === 'docx') {
+            const added = doc.changes.filter((c) => c.state === 'added').length;
+            const removed = doc.changes.filter((c) => c.state === 'removed').length;
+            const changed = doc.changes.length - added - removed;
+            return h('section', { class: 'card doc-diff', 'data-testid': 'doc-diff' },
+                h('h2', { class: 'doc-diff-title' }, icon('file'), ' 本文の差分',
+                    h('span', { class: 'muted small' }, ` 変えた ${changed} · 足した ${added} · 消した ${removed}（${doc.beforeBlocks} → ${doc.afterBlocks} かたまり）`)),
+                doc.changes.length ? h('ol', { class: 'block-list' }, ...doc.changes.slice(0, BLOCK_LIMIT).map((c) => this.blockRow(c)))
+                    : h('p', { class: 'muted small' }, '本文の文字・表・画像は同じです（書式や、文書の情報だけが変わりました）。'),
+                doc.changes.length > BLOCK_LIMIT ? h('p', { class: 'muted small' }, `ほか ${doc.changes.length - BLOCK_LIMIT} か所が変わっています。`) : null,
+                h('p', { class: 'muted small' }, '文字の書式（太字・色）・コメント・変更履歴の消した文字は比べていません。'));
+        }
+        const counts = { added: 0, removed: 0, changed: 0, moved: 0 };
+        for (const x of doc.slides) { counts[x.state]++; }
+        return h('section', { class: 'card doc-diff', 'data-testid': 'doc-diff' },
+            h('h2', { class: 'doc-diff-title' }, icon('file'), ' スライドの差分',
+                h('span', { class: 'muted small' }, ` 変えた ${counts.changed} · 足した ${counts.added} · 消した ${counts.removed} · 動かした ${counts.moved}（${doc.beforeSlides} → ${doc.afterSlides} 枚）`)),
+            doc.slides.length ? h('div', { class: 'slide-list' }, ...doc.slides.map((x) => this.slideCard(x)))
+                : h('p', { class: 'muted small' }, 'スライドの文字・表・画像・ノートは同じです（デザインや、配置だけが変わりました）。'),
+            h('p', { class: 'muted small' }, '図形の位置・大きさ・色、アニメーションは比べていません。'));
+    }
+
+    private slideCard(x: SlideChange): HTMLElement {
+        const no = x.state === 'removed' ? `スライド ${x.before!.no}` : x.state === 'moved' || x.moved ? `スライド ${x.before!.no} → ${x.after!.no}` : `スライド ${x.after!.no}`;
+        const title = (x.after ?? x.before)!.title;
+        const renamed = x.state === 'changed' && x.before!.title !== x.after!.title;
+        return h('div', { class: `slide-card st-${x.state}`, 'data-testid': 'slide-change' },
+            h('div', { class: 'slide-head' },
+                h('span', { class: 'slide-no' }, no),
+                h('strong', { class: 'slide-title' }, renamed ? `${x.before!.title} → ${x.after!.title}` : title),
+                h('span', { class: `badge badge-slide-${x.state}` }, SLIDE_LABEL[x.state])),
+            x.state === 'moved' ? h('p', { class: 'muted small slide-body' }, '中身は同じで、順番だけが変わりました。')
+                : x.changes.length ? h('ol', { class: 'block-list' }, ...x.changes.slice(0, BLOCK_LIMIT).map((c) => this.blockRow(c)))
+                    : h('p', { class: 'muted small slide-body' }, '文字は同じです（配置やデザインだけが変わりました）。'));
+    }
+
+    private blockRow(c: BlockChange): HTMLElement {
+        const b = (c.after ?? c.before)!;
+        const tag = h('span', { class: 'block-kind' }, !b.label || b.label === b.kind ? b.kind : b.label.startsWith(b.kind) ? b.label : `${b.kind} · ${b.label}`);
+        const segs = (list: Seg[]) => list.map((g) => g.op === '=' ? document.createTextNode(g.text) : h(g.op === '+' ? 'ins' : 'del', {}, g.text));
+        let body: Node;
+        if (c.state === 'changed' && b.kind === '画像' || (c.state === 'changed' && c.before!.media !== c.after!.media && c.before!.text === c.after!.text)) {
+            body = h('span', {}, `${c.after!.text}（中身を差し替えた）`);
+        } else if (c.state === 'changed') {
+            body = h('span', {}, ...segs(c.inline ?? []));
+        } else {
+            body = h(c.state === 'added' ? 'ins' : 'del', {}, b.text);
+        }
+        return h('li', { class: `block-row block-${c.state}`, 'data-testid': 'block-change' },
+            h('span', { class: `block-mark mark-${c.state}`, 'aria-label': BLOCK_LABEL[c.state] }, c.state === 'added' ? '+' : c.state === 'removed' ? '−' : '~'),
+            tag, h('span', { class: 'block-text' }, body));
     }
 
     /** シート 1 枚のセルの差分（GitLab の左右に並べる差分の形: 番地 | 前 | 後） */
@@ -505,11 +571,13 @@ export class HistoryView {
         const only = [...ancestors(repo, b)].filter((x) => !ancestors(repo, a).has(x)).map((x) => this.s.commit(x)).sort((x, y) => y.time.localeCompare(x.time));
         const d = await this.s.diff(b, a);
         const sheets = await this.s.cellDiff(b, a).catch(() => [] as SheetDiff[]);
+        const doc = await this.s.documentDiff(b, a).catch(() => null);
         out.append(
             h('h2', { class: 'section-title' }, `コミット ${only.length} 件`),
             only.length ? h('ul', { class: 'card card-flush commit-list' }, ...only.map((c) => this.commitRow(c))) : h('p', { class: 'muted' }, '先にだけある版はありません。'),
+            ...(doc ? [this.documentView(doc)] : []),
             h('h2', { class: 'section-title' }, '変わった部品'),
-            this.diffView(d.rows, true, sheets));
+            this.diffView(d.rows, true, sheets, !!doc));
         return out;
     }
 
@@ -550,7 +618,7 @@ export class HistoryView {
     private async demoUpload(branch: string): Promise<void> {
         this.demoCount++;
         const n = this.demoCount;
-        await this.run('見本の編集を上げ', async () => { await this.s.commitFile(branch, this.opts.demoEdit!(n), `案 ${n}: 6 月の売上を見直す`); });
+        await this.run('見本の編集を上げ', async () => { await this.s.commitFile(branch, this.opts.demoEdit!(n), this.opts.demoMessage?.(n) ?? `案 ${n}: 6 月の売上を見直す`); });
     }
 
     private newBranchDialog(at: string | null | undefined): void {

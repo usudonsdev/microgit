@@ -12,6 +12,10 @@
  *   - 目録の部品をこの順でつなぐと元のファイルとバイト単位で同じになり、その SHA-256 は manifest.sha256。
  *     組み立てたときに必ず確かめる（materialize）。違えば失敗にし、違うものを Drive に上げない。
  *   - 層は書いたあと変えない（中身で名付ける。層の ID は層のバイト列の SHA-256）。
+ *   - ZIP の部品のローカルヘッダーの更新時刻（先頭から 10〜13 バイト目）は 0 にしてからハッシュを取り、チャンクに分ける。
+ *     時刻は目録に持ち（ファイルで最も多い値を zipTime に 1 つ、違う部品だけ time に）、組み立てるときに書き戻す。
+ *     LibreOffice・python-docx などは保存のたびに全部の部品に保存の時刻を書くため、そのままでは中身の変わらない部品まで
+ *     「変わった」になり、層にも入る（docs/dev-log/binary-versioning/ の測定）。Microsoft Office は固定の時刻を書く。
  */
 import { Chunker, CHUNKER_ID, DEFAULT_CHUNKER } from './cdc.ts';
 import { canonicalJson, concatBytes, sha256Hex, utf8, utf8d } from './hash.ts';
@@ -32,12 +36,16 @@ export interface SegmentRef {
     method?: number;
     dataStart?: number;
     compressedSize?: number;
+    /** ZIP の部品のローカルヘッダーの更新時刻（DOS 形式の 4 バイト、リトルエンディアン）。目録の zipTime と同じなら書かない */
+    time?: number;
     chunks: ChunkRef[];
 }
 
 export interface Manifest {
     format: 1;
     kind: 'zip' | 'whole';
+    /** ZIP の部品の更新時刻で最も多いもの（部品の time が無ければこれを書き戻す） */
+    zipTime?: number;
     chunker: string;
     size: number;
     sha256: string;
@@ -51,8 +59,14 @@ export interface Decomposed {
     kind: 'zip' | 'whole';
     size: number;
     sha256: string;
-    segments: { name: string; size: number; sha256: string; method?: number; dataStart?: number; compressedSize?: number; chunks: { hash: string; bytes: Uint8Array }[] }[];
+    zipTime?: number;
+    segments: { name: string; size: number; sha256: string; method?: number; dataStart?: number; compressedSize?: number; time?: number; chunks: { hash: string; bytes: Uint8Array }[] }[];
 }
+
+/** ローカルヘッダーの更新時刻の位置（PK\x03\x04 の先頭から） */
+const TIME_AT = 10;
+function timeOf(b: Uint8Array): number { return (b[TIME_AT] | (b[TIME_AT + 1] << 8) | (b[TIME_AT + 2] << 16) | (b[TIME_AT + 3] << 24)) >>> 0; }
+function putTime(b: Uint8Array, t: number): void { b[TIME_AT] = t & 0xff; b[TIME_AT + 1] = (t >>> 8) & 0xff; b[TIME_AT + 2] = (t >>> 16) & 0xff; b[TIME_AT + 3] = (t >>> 24) & 0xff; }
 
 async function chunkSegment(bytes: Uint8Array): Promise<{ hash: string; bytes: Uint8Array }[]> {
     const parts = bytes.length > SEGMENT_CHUNK_THRESHOLD
@@ -69,15 +83,25 @@ export async function decompose(file: Uint8Array): Promise<Decomposed> {
     const zs = splitZip(file);
     if (zs) {
         const segments: Decomposed['segments'] = [];
+        const counts = new Map<number, number>();
         for (const z of zs) {
-            const b = file.subarray(z.start, z.end);
+            let b = file.subarray(z.start, z.end);
+            let time: number | undefined;
+            if (z.method >= 0) {
+                // 更新時刻を 0 にした形で持つ（中身が同じなら、保存した時刻が違っても同じチャンク・同じハッシュになる）
+                time = timeOf(b);
+                b = b.slice();
+                putTime(b, 0);
+                counts.set(time, (counts.get(time) ?? 0) + 1);
+            }
             segments.push({
                 name: z.name, size: b.length, sha256: await sha256Hex(b),
-                ...(z.method >= 0 ? { method: z.method, dataStart: z.dataStart, compressedSize: z.compressedSize } : {}),
+                ...(z.method >= 0 ? { method: z.method, dataStart: z.dataStart, compressedSize: z.compressedSize, time } : {}),
                 chunks: await chunkSegment(b),
             });
         }
-        return { kind: 'zip', size: file.length, sha256, segments };
+        const zipTime = [...counts].sort((x, y) => y[1] - x[1] || x[0] - y[0])[0]?.[0];
+        return { kind: 'zip', size: file.length, sha256, ...(zipTime !== undefined ? { zipTime } : {}), segments };
     }
     return { kind: 'whole', size: file.length, sha256, segments: [{ name: WHOLE_NAME, size: file.length, sha256, chunks: await chunkSegment(file) }] };
 }
@@ -124,6 +148,7 @@ export async function buildLayer(d: Decomposed, idx: ObjectIndex): Promise<Built
     const segments: SegmentRef[] = d.segments.map((s) => ({
         name: s.name, size: s.size, sha256: s.sha256,
         ...(s.method !== undefined ? { method: s.method, dataStart: s.dataStart, compressedSize: s.compressedSize } : {}),
+        ...(s.time !== undefined && s.time !== d.zipTime ? { time: s.time } : {}),
         chunks: s.chunks.map((c): ChunkRef => {
             const known = idx.get(c.hash);
             if (known) { return [c.hash, known[0], c.bytes.length]; }
@@ -131,7 +156,7 @@ export async function buildLayer(d: Decomposed, idx: ObjectIndex): Promise<Built
             return [c.hash, SELF, c.bytes.length];
         }),
     }));
-    const manifest: Manifest = { format: 1, kind: d.kind, chunker: CHUNKER_ID, size: d.size, sha256: d.sha256, segments };
+    const manifest: Manifest = { format: 1, kind: d.kind, chunker: CHUNKER_ID, size: d.size, sha256: d.sha256, ...(d.zipTime !== undefined ? { zipTime: d.zipTime } : {}), segments };
     const mBytes = utf8.encode(canonicalJson(manifest));
     const manifestHash = await sha256Hex(mBytes);
     let newBytes = 0;
@@ -156,9 +181,19 @@ export async function buildLayer(d: Decomposed, idx: ObjectIndex): Promise<Built
     return { layerId, bytes, headerLength: 8 + header.length, manifest: resolveSelf(manifest, layerId), manifestHash, manifestLength: mBytes.length, newObjects: fresh.size, newBytes };
 }
 
-/** 目録の「@self」を層の ID に読み替える（目録のハッシュは、読み替える前の形で取る） */
+/**
+ * 目録の「@self」を層の ID に読み替え、ZIP の部品の time を埋める（目録のハッシュは、読み替える前の形で取る。
+ * 読み替えた目録は手元で使うだけで、書き出さない）
+ */
 export function resolveSelf(m: Manifest, layerId: string): Manifest {
-    return { ...m, segments: m.segments.map((s) => ({ ...s, chunks: s.chunks.map(([h, l, n]): ChunkRef => [h, l === SELF ? layerId : l, n]) })) };
+    return {
+        ...m,
+        segments: m.segments.map((s) => ({
+            ...s,
+            ...(s.method !== undefined && s.time === undefined && m.zipTime !== undefined ? { time: m.zipTime } : {}),
+            chunks: s.chunks.map(([h, l, n]): ChunkRef => [h, l === SELF ? layerId : l, n]),
+        })),
+    };
 }
 
 export interface LayerHeader {
@@ -188,6 +223,8 @@ export interface ObjectReader {
 export function parseManifest(bytes: Uint8Array, layerId: string): Manifest {
     const m = JSON.parse(utf8d.decode(bytes)) as Manifest;
     if (m.format !== 1 || (m.kind !== 'zip' && m.kind !== 'whole') || !Array.isArray(m.segments)) { throw new Error('知らない形の目録です'); }
+    const u32ok = (t: unknown) => t === undefined || (Number.isInteger(t) && (t as number) >= 0 && (t as number) <= 0xffffffff);
+    if (!u32ok(m.zipTime) || m.segments.some((s) => !u32ok(s.time) || (s.time !== undefined && s.method === undefined))) { throw new Error('目録の時刻の欄が壊れています'); }
     return resolveSelf(m, layerId);
 }
 
@@ -197,6 +234,12 @@ export async function readSegment(s: SegmentRef, r: ObjectReader): Promise<Uint8
     for (const [h, l, n] of s.chunks) { parts.push(await r.get(h, l, n)); }
     const b = concatBytes(parts);
     if (b.length !== s.size || (await sha256Hex(b)) !== s.sha256) { throw new Error(`部品「${s.name}」の中身が記録と違います`); }
+    // 0 にして持っていた更新時刻を書き戻す（ハッシュは 0 の形で確かめた。ファイル全体は materialize で確かめる）
+    if (s.time && s.method !== undefined && b.length >= TIME_AT + 4) {
+        const out = parts.length === 1 ? b.slice() : b;
+        putTime(out, s.time);
+        return out;
+    }
     return b;
 }
 

@@ -1,11 +1,12 @@
 /**
  * 入口。3 つの始まり方がある:
- *   ?demo=1            見本（メモリの上の Drive。Google につながない）
+ *   ?demo=1            見本（メモリの上の Drive。Google につながない）。?demo=docx は Word、?demo=pptx は PowerPoint の見本
  *   ?state=...         Drive の画面の「アプリで開く」から来た（state にファイルの ID）
  *   それ以外           Drive のファイルを選ぶ（Picker）か、見本へ
  */
 import { MemoryCache, Session } from './core/engine.ts';
 import { seedDemo, demoEdit } from './demo/seed.ts';
+import { deckDemoEdit, planDemoEdit, seedDeckDemo, seedPlanDemo } from './demo/office.ts';
 import { GoogleDrive } from './platform/gdrive.ts';
 import { IdbCache } from './platform/idbcache.ts';
 import { loadConfig, parseDriveState, pick, tokenSource, type AppConfig } from './platform/google.ts';
@@ -50,9 +51,12 @@ async function openSession(s: Session, opts: ConstructorParameters<typeof Histor
 }
 
 async function demo(): Promise<void> {
-    const d = seedDemo();
-    const s = await Session.open(d.drive, new MemoryCache(), d.fileId);
-    await openSession(s, { demoEdit });
+    const kind = new URLSearchParams(location.search).get('demo');
+    const pick = kind === 'docx' ? { d: seedPlanDemo(), demoEdit: planDemoEdit, demoMessage: (n: number) => `案 ${n}: 目的を書き直す` }
+        : kind === 'pptx' ? { d: seedDeckDemo(), demoEdit: deckDemoEdit, demoMessage: (n: number) => `案 ${n}: まとめの言葉を変える` }
+            : { d: seedDemo(), demoEdit };
+    const s = await Session.open(pick.d.drive, new MemoryCache(), pick.d.fileId);
+    await openSession(s, { demoEdit: pick.demoEdit, demoMessage: pick.demoMessage });
 }
 
 async function real(cfg: AppConfig): Promise<void> {
@@ -78,7 +82,14 @@ async function real(cfg: AppConfig): Promise<void> {
                 if (id) { await open(id); }
             } catch (e) { fail(e); }
         } }, 'Drive のファイルを選ぶ') : null,
-        h('p', {}, h('a', { href: '?demo=1' }, '見本で試す（Google につながずに、画面と動きを見られます）')));
+        demoLinks('見本で試す（Google につながずに、画面と動きを見られます）'));
+}
+
+function demoLinks(lead: string): HTMLElement {
+    return h('p', { class: 'demo-links' }, `${lead}: `,
+        h('a', { href: '?demo=1', 'data-testid': 'demo-link' }, 'Excel'), ' · ',
+        h('a', { href: '?demo=docx', 'data-testid': 'demo-link-docx' }, 'Word'), ' · ',
+        h('a', { href: '?demo=pptx', 'data-testid': 'demo-link-pptx' }, 'PowerPoint'));
 }
 
 async function main(): Promise<void> {
@@ -87,7 +98,7 @@ async function main(): Promise<void> {
     if (!cfg) {
         screen(
             h('p', {}, 'Google につなぐ設定（config.json）がまだありません。運営者が Google Cloud で OAuth のクライアントを作り、置く必要があります（docs/drive-web-setup.md）。'),
-            h('p', {}, h('a', { href: '?demo=1', 'data-testid': 'demo-link' }, '見本で試す')));
+            demoLinks('見本で試す'));
         return;
     }
     await real(cfg);
