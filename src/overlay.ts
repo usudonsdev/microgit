@@ -540,6 +540,23 @@ export function describeOverlayEngine(): string {
 }
 
 /**
+ * ファイルを複写する。Linux で、ファイルシステムが対応していれば、中身を写さずに「クローン」（reflink）で済ませる。
+ *
+ * COPYFILE_FICLONE を渡すと、libuv は Linux でだけ ioctl(FICLONE) を試す（btrfs・XFS（reflink=1）など）。
+ * 失敗すれば黙って通常の複写に落ちる（FICLONE_FORCE は使わない。使うと対応しない環境で失敗する）。
+ * クローンは書き込み時コピーで独立するので、結果はふつうの複写と区別できない。
+ * 効果の範囲（2026-12-15、libuv v1.51.0 の src/unix/fs.c で確かめた）:
+ * - Linux の btrfs では、フラグが無くても通常の複写（copy_file_range）がすでにクローンになっていた（実測）。
+ *   明示しておくことで、copy_file_range がクローンにしない場合（カーネルや FS の版による）にも試す。
+ * - macOS: libuv に copyfile(3) の経路は無く（v1.28.0 で削除）、FICLONE は Linux 専用の定数。効果なし。
+ * - Windows: CopyFileW を呼び、フラグは使わない。効果なし。
+ * 経緯は docs/translayfs-evaluation.md §6.1 の 4。
+ */
+export function cloneOrCopyFile(src: string, dest: string): void {
+    fs.copyFileSync(src, dest, fs.constants.COPYFILE_FICLONE);
+}
+
+/**
  * 同一ボリュームならハードリンク、ダメならコピー。
  * view→merge / 親view→子view の「載せ替え」を O(inode) に近づける。
  */
@@ -551,7 +568,7 @@ export function linkOrCopyFile(src: string, dest: string): void {
     try {
         fs.linkSync(src, dest);
     } catch {
-        fs.copyFileSync(src, dest);
+        cloneOrCopyFile(src, dest);
     }
 }
 
@@ -592,7 +609,7 @@ export function copyTreeBytes(srcDir: string, destDir: string): void {
             } else if (entry.isFile()) {
                 const to = path.join(destDir, ...rel.split('/'));
                 fs.mkdirSync(path.dirname(to), { recursive: true });
-                fs.copyFileSync(abs, to);
+                cloneOrCopyFile(abs, to);
             }
         }
     };
@@ -645,7 +662,7 @@ export function applyLayerOntoMerge(srcDir: string, mergeDir: string): void {
                 fs.unlinkSync(to);
             }
             // レイヤ実体は view と共有しない（後でレイヤを消しても merge/view が残るようコピー）
-            fs.copyFileSync(abs, to);
+            cloneOrCopyFile(abs, to);
         }
     };
 
@@ -1146,7 +1163,7 @@ export function syncMergeToWorkspace(
             conflicts.push(rel);
             continue;
         }
-        fs.copyFileSync(from, to);
+        cloneOrCopyFile(from, to);
         written.push(rel);
         nextCache[rel] = { size: srcStat.size, mtimeMs: srcStat.mtimeMs };
     }

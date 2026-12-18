@@ -60,27 +60,32 @@ verEve は、保存ごとの変更を「層」として積んでいます。過�
 
 ### 4.2 パソコンごとの動き方
 
+OverlayFS は Linux カーネルの機能です。Linux ではパソコン自身のカーネルを使い、それ以外の OS では拡張機能に同梱した Linux の仮想マシン（VM）を裏で動かします。
+
 | パソコン | 動き方 |
 |---|---|
-| Linux（カーネル 5.11 以降） | 仮想マシンは使わない。Linux に入っている OverlayFS を、管理者権限なしでそのまま使う |
-| Windows（ふつうの Intel・AMD の PC） | 拡張機能に入っている小さな Linux を、同梱の QEMU（仮想マシンのソフト）で裏で動かす。管理者権限は要らない |
-| Mac（Apple のチップ） | macOS に入っている仮想マシンの仕組み（Virtualization.framework）で、小さな Linux を動かす |
-| それ以外（Intel の Mac、Arm の Windows など） | Node.js 版 |
+| Linux（x64・arm64、カーネル 5.11 以降） | VM は使わない。同梱の agent（命令を受けて mount や読み書きをするプログラム）を `unshare -Urm` で起動する。`unshare -Urm` は、root 権限なしで新しいユーザー名前空間と mount 名前空間を作って、その中でプログラムを動かすコマンド。agent はその中で、パソコン自身のカーネルの OverlayFS を mount する |
+| Windows（x64） | 同梱の QEMU（`qemu-system-x86_64.exe`）で、同梱の Linux VM を起動する。Windows の機能「Windows ハイパーバイザー プラットフォーム」（WHPX）が有効なら CPU の仮想化支援を使い、無効なら QEMU のソフトウェア CPU エミュレーション（TCG）で動く。管理者権限・WSL2・Hyper-V の有効化は要らない |
+| Mac（Apple silicon） | macOS に標準で入っている VM 用の API（Virtualization.framework）で、同梱の Linux VM を起動する。起動役の小さなプログラム `microgit-vm` を同梱している |
+| それ以外（Intel の Mac、Arm の Windows など） | Node.js 版だけ。この環境向けの VSIX には agent も VM も入っていない |
 
-Ubuntu 23.10 以降の既定のように、管理者権限なしで隔離された空間を作る機能（非特権のユーザー名前空間）が止められている Linux でも、Node.js 版になります。
+Linux でも、次の場合は Node.js 版になります。
 
-**どのパソコンでも、カーネル版が使えなければ、何もしなくても Node.js 版に切り替わります。** 実際に小さな層を 1 枚作って捨てるところまで試してから使います。
+- カーネルが 5.11 より古い（root 権限なしで OverlayFS を mount できるのは 5.11 から）
+- 非特権のユーザー名前空間が止められている。Ubuntu 23.10 以降の既定では、AppArmor の設定 `kernel.apparmor_restrict_unprivileged_userns = 1` によって `unshare -Urm` が `write failed /proc/self/uid_map: Operation not permitted` で失敗する
 
-### 4.3 小さな Linux の中身
+**どのパソコンでも、カーネル版が使えなければ、何もしなくても Node.js 版に切り替わります。** 実際に agent を起動し、小さな層を 1 枚作って捨てるところまで試してから使います。
 
-仮想マシンの中に入っているのは、Linux カーネルと、命令を受けて実行する小さなプログラム（agent）の 2 つだけです。
+### 4.3 Linux VM の中身
+
+VM の中に入っているのは、Linux 6.18 のカーネルと agent（Go の静的バイナリ）の 2 つだけです。agent はカーネルに埋め込んだ initramfs の `/init`（PID 1）として起動します。x86_64 版はカーネルと agent を合わせて約 3.5 MB です。
 
 - シェルが無いので、任意のプログラムは動かせません
 - ネットワークの仕組みも入れていません。ホストとのやりとりは、仮想の線 1 本だけです
 - 層は仮想マシンのメモリに置きます。履歴の正本はあくまで隠しリポジトリ（Git）で、層はいつでも作り直せる下書きのようなものです
 - 仮想マシンが返したファイルは、必ずホストの上で検査してから作業フォルダに書きます（`.git` の中に書かない、作業フォルダの外に出ない、など）
 
-小さな Linux の起動には 1 秒ほどかかりますが、最初の保存のときに裏で起動を始めるので、起動を待たされることはほとんどありません。
+VM の起動には 0.6 秒（Mac）〜1 秒（Windows、WHPX）〜1.8 秒（Windows、TCG）ほどかかりますが、最初の保存のときに裏で起動を始めるので、起動を待たされることはほとんどありません。
 
 ### 4.4 どれくらい速いか
 
@@ -99,7 +104,7 @@ Ubuntu 23.10 以降の既定のように、管理者権限なしで隔離され�
 |---|---|
 | `vereve.overlayBackend` | `auto`（既定）：カーネル版を試し、だめなら Node.js 版。`kernel`：カーネル版を使い、だめなら理由を知らせる。`nodejs`：Node.js 版だけ |
 | `vereve.kernel.accel` | Windows の仮想マシンの動かし方。`auto`（既定）、`whpx`（速い。Windows の機能「Windows ハイパーバイザー プラットフォーム」が要る）、`tcg`（遅いが、仮想化の機能も管理者権限も要らない） |
-| `vereve.kernel.memoryMb` | 小さな Linux のメモリ（既定 256 MB）。大きなファイルを記録するときは増やす |
+| `vereve.kernel.memoryMb` | VM のメモリ（既定 256 MB）。層は VM のメモリに置くので、大きなファイルを記録するときは増やす |
 
 どちらで動いているかは、コマンド `verEve: Overlay Status` の先頭（`active=kernel` / `active=nodejs`）で分かります。
 
