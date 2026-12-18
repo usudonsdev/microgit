@@ -12,7 +12,7 @@ published: true
 
 ## TL;DR
 
-- **変わりそうな部分（CAD を実行する場所）と変わらない部分（骨格）を最初に分けておくと、実行基盤を差し替えやすくなります。** 骨格を Phase 1 で固めてあったので、Pi → Fargate の引っ越しでは、アプリ側の変更が Worker と drawing の dispatch 部分（同じ `ecs_dispatch.py`）にほぼ収まりました。
+- **変わりそうな部分（CAD を実行する場所）と変わらない部分（骨格）を最初に分けておくと、実行基盤を差し替えやすくなります。** 骨格を Phase 1 で固めてあったので、Pi → Fargate の引っ越しでは、移行のためのアプリ側の変更が Worker と drawing の dispatch 部分（それぞれ 78 行の同じ `ecs_dispatch.py` と、呼び出し側の書き換え）にほぼ収まりました。
 - 題材は、文章で頼むと AI が家具の 3D モデルと図面を作る自作サービス「**DIY-Agent**」です。図面用に FreeCAD を足したら、Raspberry Pi 4 がメモリ不足（OOM）で落ちるようになり、CAD の実行場所を **Raspberry Pi → AWS Fargate** に移しました（v2.1.0）。
 - ここで言う骨格は、Lambda（指揮）・DynamoDB（ジョブ）・S3（成果物）・Bedrock（コード生成）の 4 つのサービスと、「ジョブを DynamoDB に積み、完成を S3 のイベントで知る」という非同期のパターンです。入口の LINE → Web の移行も、認証と強度チェックの追加も、骨格を作り直さずに済みました。
 - 一方で、**骨格は、その上に足した検査が正しいかまでは保証しません。** 強度チェックは、解析が完全に失敗しているのに「応力 0.0」つまり「安全です」と返していました。
@@ -119,7 +119,9 @@ CAD 本体は Python の [build123d](https://build123d.readthedocs.io/) で、�
 
 ## 引っ越しの中身：Fargate への移行は、ほぼ dispatch 部分の差し替えで済んだ（v2.1.0）
 
-CAD 実行を **ジョブ単位の ECS Fargate Spot RunTask** に移しました。変えたのは実行場所だけで、アプリ側の変更は、Worker と drawing の dispatch 部分（同じ `ecs_dispatch.py`）にほぼ収まっています（差分の量は、この記事では示していません）。
+CAD 実行を **ジョブ単位の ECS Fargate Spot RunTask** に移しました。変えたのは実行場所だけで、Fargate への移行のためのアプリ側の変更は、Worker と drawing の dispatch 部分（同じ `ecs_dispatch.py`）にほぼ収まっています。
+
+v2.0.0 から v2.1.0 の差分では、Worker と drawing にそれぞれ 78 行の `ecs_dispatch.py` を足し、呼び出し側の `lambda_function.py` は Worker で 54 行足して 22 行削り、drawing で 61 行足して 21 行削りました。同じ差分には、入口の変更（新しい `web-api` の Lambda 270 行と、Notify の通知先の分岐 26 行。後述の「入口」の節）も含まれます。
 
 ```
 Worker → S3: generated-code/*.json
@@ -414,7 +416,7 @@ v2.2.0 では **生成結果を検証する側に回しました。** 単一の�
 ## 限界
 
 - 骨格についての主張は v2.2.0 までに限ります。その後の変更は末尾の補足に書いています。
-- 「dispatch 部分にほぼ収まった」は、Worker と drawing に同じ `ecs_dispatch.py` を足したことを指します。差分の量は、この記事では示していません。
+- 「dispatch 部分にほぼ収まった」は、Worker と drawing に同じ `ecs_dispatch.py`（それぞれ 78 行）を足し、呼び出し側の `lambda_function.py` を書き換えたことを指します。v2.0.0 から v2.1.0 の差分にあるほかのファイルを、移行のためのものと、入口の変更など移行以外のためのものに 1 つずつ分けて示してはいません。
 - 対象は、筆者の 1 つのサービスで、最初のアーキテクチャ図を描いてから約 2 か月の経験です。
 - Web では完了検知がポーリングしかなく、LINE の push より完成に気づくのが遅れます。
 
