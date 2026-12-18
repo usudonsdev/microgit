@@ -78,7 +78,7 @@ flowchart LR
 
 ※ この表は v2.2.0 までの履歴です。現行では build123d 経路を休止し、FreeCAD に一本化しています（末尾の「補足：v2.2.0 のあとに変えたこと」）。
 
-一方で、**Lambda（指揮）・DynamoDB（ジョブ）・S3（成果物）・Bedrock（コード生成）という骨格は、Phase 1 から v2.2.0 まで変えていません。** 実行場所の引っ越し（Pi → Fargate）で変わったのは「誰が STL と PDF をレンダリングするか」だけです。この非対称がどうして生まれたのかを、引っ越しの理由、引っ越しの中身、その後に骨格を作り直さずに足したもの、の順に書きます。
+一方で、**Lambda（指揮）・DynamoDB（ジョブ）・S3（成果物）・Bedrock（コード生成）という骨格は、Phase 1 から v2.2.0 まで変えていません。** 実行場所の引っ越し（Pi → Fargate）で変わったのは「誰が STL と PDF をレンダリングするか」だけです。この非対称がどうして生まれたのかを、引っ越しの理由、引っ越しの中身、その後に骨格を作り直さずに足したもの、の順に書きます。最後に、骨格では守れなかったもの（足した検査の正しさ）を書きます。
 
 ## 引っ越しの理由：図面を出そうとして、Pi が持たなくなった
 
@@ -119,7 +119,7 @@ CAD 本体は Python の [build123d](https://build123d.readthedocs.io/) で、�
 
 ## 引っ越しの中身：Fargate への移行は、ほぼ Worker の dispatch 1 箇所で済んだ（v2.1.0）
 
-CAD 実行を **ジョブ単位の ECS Fargate Spot RunTask** に移しました。変えたのは実行場所だけで、アプリ側の変更は Worker の dispatch 部分にほぼ収まっています。
+CAD 実行を **ジョブ単位の ECS Fargate Spot RunTask** に移しました。変えたのは実行場所だけで、アプリ側の変更は Worker の dispatch 部分にほぼ収まっています（これは筆者の説明で、変えたファイルや差分の量はこの記事では示せていません）。
 
 ```
 Worker → S3: generated-code/*.json
@@ -163,7 +163,9 @@ Pi で落ちていた記憶があるので、タスク定義には余裕を持�
 
 ## 入口：LINE → Web も、骨格を作り直さずに移せた（v2.1.0）
 
-CAD 実行基盤とは別の軸で、ユーザー入口も動かしました。こちらも骨格は作り直さず、ジョブテーブルと S3 の流れはそのままです。代わりに、LINE の push が使えなくなったぶんの不便と、CORS の罠を引き受けることになりました。
+CAD 実行基盤とは別の軸で、ユーザー入口も動かしました。こちらも骨格は作り直さず、ジョブテーブルと S3 の流れはそのままです。根拠は下の全体像で、Phase 1〜2 の Pi の位置に ECS が入っただけで、ジョブテーブルと S3 の流れは同じです。骨格の側で入口のために変えたのは、Notify の通知先の分岐だけでした（後述）。
+
+代わりに、LINE の push が使えなくなったぶんの不便と、CORS の罠を引き受けることになりました。この節の後半はその代価の話で、どちらも入口の層の中の話です。
 
 ### LINE から Web に移した理由
 
@@ -260,7 +262,7 @@ sequenceDiagram
     UI->>U: プレビューリンク表示
 ```
 
-Notify Lambda は `web_*` ユーザーに対しては LINE push をスキップし、ジョブテーブルの更新だけを行います。LINE 時代のコードをそのまま残しつつ、通知先だけ分岐させた形です。
+Notify Lambda は `web_*` ユーザーに対しては LINE push をスキップし、ジョブテーブルの更新だけを行います。LINE 時代のコードをそのまま残しつつ、通知先だけ分岐させた形です。ポーリングも、骨格のジョブテーブルを入口が読みに行くだけで、骨格の流れは変えていません。
 
 ### フロントと、CORS で溶かした半日
 
@@ -284,13 +286,11 @@ Notify Lambda は `web_*` ユーザーに対しては LINE push をスキップ�
 
 **Function URL 側の CORS 設定と、Lambda レスポンスの `Access-Control-Allow-Origin` を両方付けると、ブラウザは `Failed to fetch` になります。** ヘッダーが重複するとプリフライトが通りません。エラーメッセージからは「CORS が足りない」ようにしか見えないので、足す方向にデバッグしてしまうのが罠でした。正解は減らす方で、Function URL 側の CORS だけに任せ、Lambda からは CORS ヘッダーを返さないようにしています。
 
-この教訓は、後述の API Gateway 移行後もそのまま生きています。二重に付けると壊れるのは同じです。
+この教訓は、後述の API Gateway 移行後もそのまま生きています。二重に付けると壊れるのは同じです。CORS は入口（Function URL と Lambda のレスポンス）だけの問題で、骨格には触れていません。
 
 ## 追加：骨格を作り直さずに、認証と強度チェックを足した（v2.2.0）
 
 v2.2.0 では、入口を API Gateway + Cognito に替え、強度チェック用の Lambda `line-cad-analyze` を足しました。analyze も worker・drawing と同じく Fargate を起動して S3 に書き、notify がジョブテーブルを更新する流れに乗っています（後掲の全体像）。骨格はここでも作り直していません。ジョブテーブルに `failed` ステータスを足すという、骨格の中の項目を増やす変更はありましたが、ジョブを DynamoDB に積み、完成を S3 のイベントで知るという流れそのものは変えていません。FreeCAD 本体の差し替えは、骨格の外側（実行環境の中身）の変更です。
-
-そして、骨格がいくら安定していても、その上に足した検査が嘘をつけば意味がありません。
 
 ### 認証なしで Bedrock を公開していた
 
@@ -308,6 +308,47 @@ v2.2.0 で **API Gateway HTTP API + Cognito JWT Authorizer** に移しました�
 フロントは `web/auth.js` で PKCE フローを回します。ビルドステップを増やしたくなかったので、素の IIFE で書いて `chat.js` から `window.DiyCadAuth.getIdToken()` を呼ぶだけにしました。Amplify に載せている静的サイトの性格を崩さずに認証を足せたのは、結果的によかった点です。
 
 `user_id` が `web_{client_id}` から `web_{sub}` に変わったことで、**ジョブが端末ではなくアカウントに紐づく**ようになりました。これが履歴画面の前提になっています。
+
+### v2.2.0 の全体像
+
+```mermaid
+flowchart TB
+    WEB[Amplify Web<br/>chat / drawing / history / metrics]
+    HAPI[line-cad-web-api<br/>HTTP API + Cognito JWT]
+    WRK[line-cad-worker]
+    DRW[line-cad-drawing]
+    ANL[line-cad-analyze]
+    NTF[line-cad-notify]
+    ECS[Fargate Spot<br/>FreeCAD 1.1.3 + CalculiX + build123d]
+    DDB[(line-cad-jobs)]
+    S3[(S3)]
+
+    WEB -->|POST/GET /jobs| HAPI
+    HAPI --> DDB
+    HAPI -->|async| WRK
+    HAPI -->|approve| DRW
+    HAPI -->|analyze| ANL
+    WRK --> ECS
+    DRW --> ECS
+    ANL --> ECS
+    ECS --> S3
+    S3 --> NTF
+    NTF --> DDB
+    HAPI -->|poll| DDB
+    WEB --> S3
+```
+
+v2.2.0 の時点では、STL 生成 / 図面生成 / 強度チェックは **並列の 3 本の枝**で、互いの順序に依存しません（ただし図面と強度チェックは `stl_ready` 以降でないと受け付けません）。現行では、末尾の補足で書くとおり直列に変えています。
+
+Web 画面も増えました。チャットと図面ビューアに加えて、履歴（`history.html`）・メトリクス（`metrics.html`）・同意 UI。LINE Bot 自体は `line-cad-bot/archive/line-bot/`（v2.4.0 で `diy-cad/` に改名）にアーカイブし、`line-diy-cad-webhook` は 410 を返すスタブになっています。ユーザー入口は Web だけになりました。
+
+Pi 経路（`CAD_BACKEND=iot`）は、いまも切り替え可能なまま残してあります。
+
+## 裏側：骨格は、その上に足した検査の正しさまでは守らない（v2.2.0）
+
+ここまでは骨格が効いた話でした。ここからはその裏側です。骨格がいくら安定していても、その上に足した検査が嘘をつけば意味がありません。
+
+v2.2.0 で骨格の上に足した検査を 2 つ書きます。強度チェックと、浮いた部品の検証です。どちらも骨格の流れに乗っていますが、検査の中身が正しいかどうかは、骨格は保証しません。
 
 ### 応力 0.0 は「安全」ではなく「壊れている」
 
@@ -360,41 +401,6 @@ v2.2.0 では **生成結果を検証する側に回しました。** 単一の�
 
 「テンプレートを優先して LLM の出番を減らす」というこのプロジェクトの方針の延長ですが、**残った LLM 生成の品質を、プロンプトではなく検証で担保する**という一段になっています。プロンプトは守られないことがありますが、検証なら守られなかったことを検知できます。
 
-### v2.2.0 の全体像
-
-```mermaid
-flowchart TB
-    WEB[Amplify Web<br/>chat / drawing / history / metrics]
-    HAPI[line-cad-web-api<br/>HTTP API + Cognito JWT]
-    WRK[line-cad-worker]
-    DRW[line-cad-drawing]
-    ANL[line-cad-analyze]
-    NTF[line-cad-notify]
-    ECS[Fargate Spot<br/>FreeCAD 1.1.3 + CalculiX + build123d]
-    DDB[(line-cad-jobs)]
-    S3[(S3)]
-
-    WEB -->|POST/GET /jobs| HAPI
-    HAPI --> DDB
-    HAPI -->|async| WRK
-    HAPI -->|approve| DRW
-    HAPI -->|analyze| ANL
-    WRK --> ECS
-    DRW --> ECS
-    ANL --> ECS
-    ECS --> S3
-    S3 --> NTF
-    NTF --> DDB
-    HAPI -->|poll| DDB
-    WEB --> S3
-```
-
-v2.2.0 の時点では、STL 生成 / 図面生成 / 強度チェックは **並列の 3 本の枝**で、互いの順序に依存しません（ただし図面と強度チェックは `stl_ready` 以降でないと受け付けません）。現行では、末尾の補足で書くとおり直列に変えています。
-
-Web 画面も増えました。チャットと図面ビューアに加えて、履歴（`history.html`）・メトリクス（`metrics.html`）・同意 UI。LINE Bot 自体は `line-cad-bot/archive/line-bot/`（v2.4.0 で `diy-cad/` に改名）にアーカイブし、`line-diy-cad-webhook` は 410 を返すスタブになっています。ユーザー入口は Web だけになりました。
-
-Pi 経路（`CAD_BACKEND=iot`）は、いまも切り替え可能なまま残してあります。
-
 ## わかったこと
 
 - **オーケストレーション層を先に固めると、実行基盤を差し替えやすい。** Pi → Fargate の引っ越しは、ジョブテーブルと S3 イベントによる非同期パターンを Phase 1 で作ってあったので、アプリ側の変更はほぼ Worker の dispatch だけで済んだ。
@@ -406,7 +412,7 @@ Pi 経路（`CAD_BACKEND=iot`）は、いまも切り替え可能なまま残し
 ## 限界
 
 - 骨格についての主張は v2.2.0 までに限ります。その後の変更は末尾の補足に書いています。
-- 「ほぼ 1 箇所で済んだ」は、アプリ側の変更についてです。
+- 「ほぼ 1 箇所で済んだ」は、アプリ側の変更についての筆者の説明です。変えたファイルや差分の量など、確かめられる形では示せていません。
 - 対象は、筆者の 1 つのサービスで、最初のアーキテクチャ図を描いてから約 2 か月の経験です。
 - Web では完了検知がポーリングしかなく、LINE の push より完成に気づくのが遅れます。
 
@@ -422,7 +428,7 @@ LLM に CAD コードを書かせる部分は、最初プロンプトで品質�
 
 ## おわりに
 
-最初のアーキテクチャ図を描いてから、ここまで約 2 か月。一番高くついた学びは、**チェック機構を足すときは、チェックが失敗したときに何を返すかを先に決めておく**ことでした。
+最初のアーキテクチャ図を描いてから、ここまで約 2 か月。骨格を先に固めておいたので、実行場所も入口も後から差し替えられました。その裏側で一番高くついた学びは、骨格では守れない側の話で、**チェック機構を足すときは、チェックが失敗したときに何を返すかを先に決めておく**ことでした。
 
 いま作っているものも書いておきます。
 
