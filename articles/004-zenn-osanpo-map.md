@@ -3,7 +3,7 @@ title: "寄り道を挟む散歩ルートを返すアプリを、月3ドルの�
 emoji: "🚶"
 type: "tech"
 topics: ["個人開発", "AWS", "地図", "Bedrock"]
-published: true
+published: false
 ---
 
 Googleマップを開けば、最短・最速の道はすぐ出てくる。
