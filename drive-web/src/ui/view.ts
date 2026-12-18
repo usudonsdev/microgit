@@ -2,7 +2,7 @@
  * 1 つのファイルの履歴の画面。図・選んだ版の詳しい説明・操作（記録・取り込み・ブランチ・上げる・戻す・採用・取り出す）。
  */
 import { NeedFolderAccessError, type DiffRow, type Session } from '../core/engine.ts';
-import { MAIN, type Commit } from '../core/repo.ts';
+import { MAIN, own, type Commit } from '../core/repo.ts';
 import { branchLabel, KIND_LABEL, renderGraph } from './graph.ts';
 import { clear, confirmDialog, formatBytes, formatTime, h, promptDialog } from './dom.ts';
 
@@ -76,7 +76,7 @@ export class HistoryView {
         const st = await this.s.status().catch(() => null);
         const repo = this.s.repo;
         const hasCommits = Object.keys(repo.commits).length > 0;
-        if (this.selected && !(this.selected in repo.commits)) { this.selected = repo.branches[MAIN] ?? null; }
+        if (this.selected && !own(repo.commits, this.selected)) { this.selected = repo.branches[MAIN] ?? null; }
         clear(this.root);
         const file = this.s.file;
         const header = h('header', { class: 'top' },
@@ -117,7 +117,12 @@ export class HistoryView {
         const footer = hasCommits ? h('footer', { class: 'foot', 'data-testid': 'storage' },
             `層の合計 ${formatBytes(store.layers)}`,
             h('span', { class: 'muted' }, `（Drive の版で丸ごと持つと ${formatBytes(store.whole)}・${Object.keys(repo.commits).length} 版）`)) : null;
-        this.root.append(header, toolbar, this.toast, main, footer ?? '');
+        // 読めなかった図の情報のファイルがあれば知らせる（そのファイルにしか無い版は見えていない）
+        const broken = this.s.unreadable.length
+            ? h('p', { class: 'err', role: 'alert', 'data-testid': 'unreadable' },
+                `読めなかった図の情報のファイルが ${this.s.unreadable.length} 個あります（${this.s.unreadable.map((u) => `${u.name}: ${u.reason}`).join(' / ')}）。そのファイルにしか無い版は表示されていません。`)
+            : null;
+        this.root.append(header, broken ?? '', toolbar, this.toast, main, footer ?? '');
     }
 
     private uploadControl(): HTMLElement {

@@ -14,6 +14,24 @@ import { HistoryView } from './ui/view.ts';
 
 const root = document.getElementById('root')!;
 
+/**
+ * 書き手の鍵。図の情報（repo.json）は書き手ごとに別のファイルへ書く（engine.ts の saveRepo）。
+ * 同じブラウザでは同じ鍵を使い、ファイルを増やさない。消えても困らない（新しいファイルが 1 つ増えるだけで、読むときは全部を混ぜる）。
+ */
+function writerKey(): string {
+    const k = 'vereve.writer';
+    try {
+        let v = localStorage.getItem(k);
+        if (!v || !/^[0-9a-f]{16}$/.test(v)) {
+            v = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+            localStorage.setItem(k, v);
+        }
+        return v;
+    } catch {
+        return [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+}
+
 function screen(...children: (Node | string | null)[]): void {
     clear(root);
     root.append(h('div', { class: 'landing' }, h('div', { class: 'brand brand-lg' }, 'verEve', h('span', { class: 'brand-sub' }, 'Drive の版とブランチ')), ...children.filter((c): c is Node | string => c !== null)));
@@ -44,7 +62,7 @@ async function real(cfg: AppConfig): Promise<void> {
     const grantFolder = cfg.apiKey && cfg.appId ? async () => !!(await pick(cfg, await token(), true)) : undefined;
     const open = async (id: string) => {
         screen(h('p', {}, '開いています…'));
-        const s = await Session.open(drive, new IdbCache(), id);
+        const s = await Session.open(drive, new IdbCache(), id, { writer: writerKey() });
         await openSession(s, { grantFolder });
     };
     if (state?.action === 'open' && state.ids[0]) {
@@ -75,4 +93,17 @@ async function main(): Promise<void> {
     await real(cfg);
 }
 
-main().catch(fail);
+/**
+ * ほかのサイトの枠（iframe）の中では動かない。CSP の frame-ancestors は <meta> では効かないため（置き場所のサーバーの
+ * 応答ヘッダーで frame-ancestors 'none' を付けるのが本筋。docs/drive-web-setup.md）、ここでも止める。
+ * 枠の中に入れられると、見えない枠の上で「戻す」「採用」を押させる（クリックジャッキング）ことができる。
+ */
+function framed(): boolean {
+    try { return window.top !== window.self; } catch { return true; }
+}
+
+if (framed()) {
+    screen(h('p', { class: 'err', role: 'alert' }, 'この画面は、ほかのページの中では開けません。'), h('p', {}, h('a', { href: location.href, target: '_top', rel: 'noopener' }, 'この画面だけで開く')));
+} else {
+    main().catch(fail);
+}

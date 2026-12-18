@@ -56,8 +56,16 @@ export function tokenSource(cfg: AppConfig, loginHint?: string): (forceNew?: boo
     let token: { value: string; until: number } | null = null;
     let client: any = null;
     let waiting: { resolve: (t: string) => void; reject: (e: Error) => void } | null = null;
+    // 取りに行っている最中のトークン。同時に何本も呼ばれても、窓を 1 回だけ開き、全員が同じ結果を待つ
+    // （1 つの waiting に上書きすると、先に呼んだほうが永久に返らない）
+    let pending: Promise<string> | null = null;
     return async (forceNew = false) => {
         if (token && !forceNew && Date.now() < token.until) { return token.value; }
+        if (pending) { return pending; }
+        pending = request().finally(() => { pending = null; });
+        return pending;
+    };
+    async function request(): Promise<string> {
         await loadScript('https://accounts.google.com/gsi/client');
         if (!client) {
             client = google.accounts.oauth2.initTokenClient({
@@ -83,7 +91,7 @@ export function tokenSource(cfg: AppConfig, loginHint?: string): (forceNew?: boo
             waiting = { resolve, reject };
             client.requestAccessToken({ prompt: token ? '' : undefined });
         });
-    };
+    }
 }
 
 export interface DriveOpenState {

@@ -4,13 +4,17 @@
  *
  * Drive に置くもの（docs/drive-web-versioning-design.md §4.2）:
  *   <ファイルのあるフォルダ>/.vereve/                 フォルダ。appProperties { vereveFolder: "1" }
- *   <ファイルのあるフォルダ>/.vereve/vereve-<ID>.json  図の情報（repo.json）。appProperties { vereveRepo: <ファイルの ID> }
+ *   <ファイルのあるフォルダ>/.vereve/vereve-<ID>-<書き手>.json  図の情報（repo.json）。書き手ごとに 1 つ。
+ *                                                     appProperties { vereveRepo: <ファイルの ID>, vereveWriter: <書き手の鍵> }
  *   <ファイルのあるフォルダ>/.vereve/<層の ID>.vvl     層。appProperties { vereveLayer: <層の ID>, vereveTarget: <ファイルの ID> }
  *
  * 不変条件（破ると利用者のデータが消える）:
  *   - Drive のファイルを上書きする操作（戻す・採用・本線へ上げる）の前に、Drive の今の版が記録済みかを確かめ、
  *     記録されていなければ先に記録する（ensureRecorded）。Drive の画面で誰かが上書きした中身を、黙って消さない。
  *   - 上書きする中身は、組み立てたあとに SHA-256 を目録と照らす（layers.ts の materialize）。違えば上げない。
+ *   - 図の情報は、書き手ごとの自分のファイルにだけ書く。人のファイルは読むだけ（Drive に条件付きの更新が無いので、
+ *     同じファイルを 2 人が書くと、後から書いたほうが先の人の版を消す）。読むときは全部を混ぜる。
+ *   - 層・キャッシュ・図の情報から読んだものは、使う前に中身のハッシュで確かめる（人の書いた図の情報を信じない）。
  */
 import { isGoogleNative, type Drive, type DriveFile } from './drive.ts';
 import { sha256Hex, utf8, utf8d } from './hash.ts';
@@ -18,7 +22,7 @@ import {
     buildLayer, decompose, diffManifests, indexManifest, materialize, parseLayerHeader, parseManifest, readSegment,
     type LayerHeader, type Manifest, type ObjectIndex, type ObjectReader, type SegmentDiff,
 } from './layers.ts';
-import { commitId, emptyRepo, MAIN, mergeRepo, parseRepo, validBranchName, type Commit, type CommitKind, type MergeResult, type Repo } from './repo.ts';
+import { commitId, emptyRepo, isAncestor, MAIN, mergeRepo, own, parseRepo, validBranchName, type Commit, type CommitKind, type MergeResult, type Repo } from './repo.ts';
 import { labelParts } from './parts.ts';
 
 export interface ByteCache {
@@ -36,6 +40,7 @@ export class MemoryCache implements ByteCache {
 const WHOLE_LAYER_LIMIT = 8 * 1024 * 1024;
 const FOLDER_PROP = 'vereveFolder';
 const REPO_PROP = 'vereveRepo';
+const WRITER_PROP = 'vereveWriter';
 const LAYER_PROP = 'vereveLayer';
 const TARGET_PROP = 'vereveTarget';
 export const LAYER_MIME = 'application/octet-stream';
@@ -57,6 +62,17 @@ export interface DriveStatus {
     recorded: boolean;
 }
 
+/** 読めなかった図の情報のファイル（壊れている・形が違う・読めない）。画面で知らせ、ほかのファイルは読み続ける */
+export interface UnreadableRepo {
+    fileId: string;
+    name: string;
+    reason: string;
+}
+
+function randomWriter(): string {
+    return [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 export interface DiffRow extends SegmentDiff {
     label: string;
 }
@@ -72,25 +88,30 @@ export class Session {
     repo: Repo;
     readonly me: string;
     private folderId: string | null;
-    private repoFileId: string | null;
+    /** 自分（この書き手）の図の情報のファイル。まだ無ければ null */
+    private repoFileId: string | null = null;
+    /** 書き手の鍵。画面はブラウザごとに 1 つを localStorage に持つ（app.ts）。省略すると開くたびに新しい鍵 */
+    readonly writer: string;
     private readonly now: () => Date;
     private readonly headers = new Map<string, Promise<LayerHeader>>();
     private readonly manifests = new Map<string, Promise<Manifest>>();
     /** 最後の保存で、同じ名前のブランチが食い違って別の名前に移したもの（画面で知らせる） */
     lastRenamed: MergeResult['renamed'] = [];
+    /** 最後に読んだとき、読めなかった図の情報のファイル */
+    unreadable: UnreadableRepo[] = [];
 
-    private constructor(drive: Drive, cache: ByteCache, file: DriveFile, me: string, folderId: string | null, repoFileId: string | null, repo: Repo, now: () => Date) {
+    private constructor(drive: Drive, cache: ByteCache, file: DriveFile, me: string, folderId: string | null, writer: string, repo: Repo, now: () => Date) {
         this.drive = drive;
         this.cache = cache;
         this.file = file;
         this.me = me;
         this.folderId = folderId;
-        this.repoFileId = repoFileId;
+        this.writer = writer;
         this.repo = repo;
         this.now = now;
     }
 
-    static async open(drive: Drive, cache: ByteCache, fileId: string, opts: { now?: () => Date } = {}): Promise<Session> {
+    static async open(drive: Drive, cache: ByteCache, fileId: string, opts: { now?: () => Date; writer?: string } = {}): Promise<Session> {
         const file = await drive.getFile(fileId);
         if (isGoogleNative(file.mimeType)) {
             throw new Error('Google ドキュメント・スプレッドシートなどの Google の形式は、まだ対象にしていません（Google の形式には、それぞれの版の履歴があります）。');
@@ -99,22 +120,37 @@ export class Session {
         const me = await drive.me();
         const parent = file.parents?.[0] ?? null;
         const folder = parent ? (await drive.find({ [FOLDER_PROP]: '1' }, parent))[0] ?? null : null;
-        const s = new Session(drive, cache, file, me, folder?.id ?? null, null, emptyRepo(fileId), opts.now ?? (() => new Date()));
+        const s = new Session(drive, cache, file, me, folder?.id ?? null, opts.writer ?? randomWriter(), emptyRepo(fileId), opts.now ?? (() => new Date()));
         await s.reload();
         return s;
     }
 
     // ---- 図の情報（repo.json）の読み書き ----
 
+    private async readRepoFile(id: string): Promise<Repo> {
+        return parseRepo(utf8d.decode(await this.drive.download(id)), this.file.id);
+    }
+
+    /**
+     * このファイルの図の情報を全部読んで混ぜる。1 つが壊れていても、ほかは読む（壊れたものは unreadable で知らせる）。
+     * 自分の書くファイルは、読めた自分のファイルのうち最初のもの。自分のファイルが読めなければ書かない
+     * （読めないまま上書きすると、そこにしか無い自分の版を消しうる）。次の保存で新しいファイルを作る。
+     */
     private async loadRemote(): Promise<Repo> {
         const found = await this.drive.find({ [REPO_PROP]: this.file.id });
         let merged = emptyRepo(this.file.id);
+        const unreadable: UnreadableRepo[] = [];
+        let mine: string | null = null;
         for (const f of found) {
-            const r = parseRepo(utf8d.decode(await this.drive.download(f.id)), this.file.id);
-            merged = mergeRepo(merged, r).repo;
+            try {
+                merged = mergeRepo(merged, await this.readRepoFile(f.id)).repo;
+                if (!mine && f.appProperties?.[WRITER_PROP] === this.writer) { mine = f.id; }
+            } catch (e) {
+                unreadable.push({ fileId: f.id, name: f.name, reason: e instanceof Error ? e.message : String(e) });
+            }
         }
-        // 2 人が同時に最初の 1 つを作ると 2 つになりうる。いちばん古いものに書き、ほかは読むだけ（混ぜるので失われない）
-        if (found.length) { this.repoFileId = found[0].id; }
+        this.repoFileId = mine;
+        this.unreadable = unreadable;
         return merged;
     }
 
@@ -138,10 +174,13 @@ export class Session {
     }
 
     /**
-     * 図の情報を Drive に書く。書く前に読み直して混ぜ、書いたあとに読み直して、自分のコミットが残っているかを確かめる。
-     * Drive には「前に読んだ版のときだけ書く」という条件付きの更新が無いため（§4.2 の罠）。
+     * 図の情報を Drive に書く。書くのは自分（この書き手）のファイルだけ。
+     * 人のファイルは書き換えないので、2 人が同時に保存しても、どちらの版も消えない（読むときに混ぜる）。
+     * 書いたあとに自分のファイルを読み直して、足した版が残り、どれかのブランチから辿れるかを確かめる
+     * （同じブラウザの 2 つのタブは同じ書き手なので、そこでは上書きがありうる。そのときはやり直す）。
+     * mine: この保存で足した版。branches: この保存で作ったブランチ（名前が食い違って別の名前に移ってもよい）。
      */
-    private async saveRepo(mine: string[]): Promise<void> {
+    private async saveRepo(mine: string[], branches: string[] = []): Promise<void> {
         for (let attempt = 0; attempt < 4; attempt++) {
             const remote = await this.loadRemote();
             const m = mergeRepo(this.repo, remote);
@@ -150,18 +189,30 @@ export class Session {
                 await this.drive.updateContent(this.repoFileId, bytes, REPO_MIME);
             } else {
                 const folder = await this.ensureFolder();
-                const f = await this.drive.create({ name: `vereve-${this.file.id}.json`, parent: folder, mimeType: REPO_MIME, appProperties: { [REPO_PROP]: this.file.id } }, bytes);
+                const f = await this.drive.create({
+                    name: `vereve-${this.file.id}-${this.writer}.json`, parent: folder, mimeType: REPO_MIME,
+                    appProperties: { [REPO_PROP]: this.file.id, [WRITER_PROP]: this.writer },
+                }, bytes);
                 this.repoFileId = f.id;
             }
-            const check = await this.loadRemote();
-            if (mine.every((id) => id in check.commits)) {
-                this.repo = mergeRepo(check, m.repo).repo;
+            let check: Repo | null = null;
+            try { check = await this.readRepoFile(this.repoFileId); } catch { /* 読み直せなければ、やり直す */ }
+            if (check && this.contains(check, mine, branches)) {
+                this.repo = mergeRepo(m.repo, check).repo;
                 this.lastRenamed = m.renamed;
                 return;
             }
             this.repo = m.repo;
         }
-        throw new Error('図の情報を保存できませんでした（ほかの人と同時に書き込んでいる可能性があります）。少し待ってからもう一度試してください。');
+        throw new Error('図の情報を保存できませんでした（同じブラウザのほかのタブと同時に書き込んでいる可能性があります）。少し待ってからもう一度試してください。');
+    }
+
+    /** 足した版がすべて残り、どれかのブランチの先頭から辿れ、作ったブランチがあるか */
+    private contains(r: Repo, mine: string[], branches: string[]): boolean {
+        const heads = Object.values(r.branches);
+        const names = Object.keys(r.branches);
+        return mine.every((id) => own(r.commits, id) && heads.some((h) => isAncestor(r, id, h)))
+            && branches.every((b) => names.some((n) => n === b || n.startsWith(`${b}~`)));
     }
 
     // ---- 層を読む ----
@@ -169,9 +220,10 @@ export class Session {
     readonly reader: ObjectReader = {
         get: async (hash, layerId, length) => {
             const key = `o:${hash}`;
+            // キャッシュ（IndexedDB）も確かめる。ほかのタブ・古い版・壊れた書き込みが入っていても使わない
             const cached = await this.cache.get(key);
-            if (cached) { return cached; }
-            const info = this.repo.layers[layerId];
+            if (cached && (await sha256Hex(cached)) === hash) { return cached; }
+            const info = own(this.repo.layers, layerId) ? this.repo.layers[layerId] : undefined;
             if (!info) { throw new Error(`層 ${layerId.slice(0, 7)} の置き場所が図の情報にありません`); }
             const header = await this.header(layerId);
             const at = header.objects.get(hash);
@@ -179,6 +231,11 @@ export class Session {
             let bytes: Uint8Array;
             if (info.bytes <= WHOLE_LAYER_LIMIT) {
                 const all = await this.drive.download(info.fileId);
+                // 丸ごと読んだときは、層の ID（層全体の SHA-256）と照らせる。違えば、図の情報が別のファイルを指している
+                if ((await sha256Hex(all)) !== layerId) {
+                    this.headers.delete(`${info.fileId}:${layerId}`);
+                    throw new Error(`層 ${layerId.slice(0, 7)} の中身が ID と合いません（図の情報が別のファイルを指しています）`);
+                }
                 for (const [h, [o, n]] of header.objects) {
                     const b = all.slice(header.dataOffset + o, header.dataOffset + o + n);
                     if ((await sha256Hex(b)) === h) { await this.cache.put(`o:${h}`, b); }
@@ -187,39 +244,54 @@ export class Session {
             } else {
                 bytes = await this.drive.download(info.fileId, [header.dataOffset + at[0], header.dataOffset + at[0] + at[1] - 1]);
             }
-            if ((await sha256Hex(bytes)) !== hash) { throw new Error(`層 ${layerId.slice(0, 7)} の部品 ${hash.slice(0, 7)} が壊れています`); }
+            if ((await sha256Hex(bytes)) !== hash) {
+                this.headers.delete(`${info.fileId}:${layerId}`);
+                throw new Error(`層 ${layerId.slice(0, 7)} の部品 ${hash.slice(0, 7)} が壊れています`);
+            }
             await this.cache.put(key, bytes);
             return bytes;
         },
     };
 
+    /**
+     * 層の頭（見出し）。キャッシュの鍵は「層のファイルの ID:層の ID」。図の情報が層の ID に別のファイルを結び付けても、
+     * 正しいファイルから読んだ頭と混ざらない。読み取りに成功してからキャッシュに入れる。
+     * 頭そのものは層の ID と照らせない（ID は層全体のハッシュ）。中の部品は読むたびにハッシュで確かめる。
+     */
     private header(layerId: string): Promise<LayerHeader> {
-        let p = this.headers.get(layerId);
+        const info = own(this.repo.layers, layerId) ? this.repo.layers[layerId] : undefined;
+        if (!info) { return Promise.reject(new Error(`層 ${layerId.slice(0, 7)} の置き場所が図の情報にありません`)); }
+        const key = `${info.fileId}:${layerId}`;
+        let p = this.headers.get(key);
         if (!p) {
             p = (async () => {
-                const key = `h:${layerId}`;
-                let b = await this.cache.get(key);
-                if (!b) {
-                    const info = this.repo.layers[layerId];
-                    b = await this.drive.download(info.fileId, [0, info.headerLength - 1]);
-                    await this.cache.put(key, b);
+                const ck = `h:${key}`;
+                const cached = await this.cache.get(ck);
+                if (cached) {
+                    try { return parseLayerHeader(cached); } catch { /* 壊れたキャッシュは読み直す */ }
                 }
-                return parseLayerHeader(b);
+                const b = await this.drive.download(info.fileId, [0, info.headerLength - 1]);
+                const parsed = parseLayerHeader(b);
+                await this.cache.put(ck, b);
+                return parsed;
             })();
-            p.catch(() => this.headers.delete(layerId));
-            this.headers.set(layerId, p);
+            p.catch(() => this.headers.delete(key));
+            this.headers.set(key, p);
         }
         return p;
     }
 
     manifestOf(id: string): Promise<Manifest> {
         const c = this.commit(id);
-        const key = `${c.manifest.hash}@${c.manifest.layer}`;
+        const key = `${c.manifest.hash}@${c.manifest.layer}#${c.sha256}`;
         let p = this.manifests.get(key);
         if (!p) {
             p = (async () => {
                 const b = await this.reader.get(c.manifest.hash, c.manifest.layer, c.manifest.length);
-                return parseManifest(b, c.manifest.layer);
+                const m = parseManifest(b, c.manifest.layer);
+                // 版の欄（大きさ・SHA-256）と目録が食い違えば、目録を信じない（取り出した中身はこの SHA-256 で確かめる）
+                if (m.sha256 !== c.sha256 || m.size !== c.size) { throw new Error(`版 ${c.id.slice(0, 7)} の目録が版の情報と合いません`); }
+                return m;
             })();
             p.catch(() => this.manifests.delete(key));
             this.manifests.set(key, p);
@@ -228,7 +300,7 @@ export class Session {
     }
 
     commit(id: string): Commit {
-        const c = this.repo.commits[id];
+        const c = own(this.repo.commits, id) ? this.repo.commits[id] : undefined;
         if (!c) { throw new Error(`版 ${id.slice(0, 7)} がありません`); }
         return c;
     }
@@ -245,7 +317,7 @@ export class Session {
         const idx: ObjectIndex = new Map();
         const ids = new Set([...parents, ...Object.values(this.repo.branches)]);
         for (const id of ids) {
-            const c = this.repo.commits[id];
+            const c = own(this.repo.commits, id) ? this.repo.commits[id] : undefined;
             if (!c) { continue; }
             indexManifest(await this.manifestOf(id), idx, c.manifest);
         }
@@ -275,12 +347,16 @@ export class Session {
             let layer: string;
             if (built.layerId && built.bytes) {
                 layer = built.layerId;
-                if (!this.repo.layers[layer]) {
+                if (!own(this.repo.layers, layer)) {
                     const folder = await this.ensureFolder();
-                    const f = await this.drive.create({ name: `${layer}.vvl`, parent: folder, mimeType: LAYER_MIME, appProperties: { [LAYER_PROP]: layer, [TARGET_PROP]: this.file.id } }, built.bytes);
+                    // 取り込みが途中で止まったあとのやり直しでは、同じ層がもう Drive にある。二重に作らない
+                    // （読むときは中身をハッシュで確かめるので、同じ名前の別物を掴んでも黙って壊れはしない）
+                    const existing = (await this.drive.find({ [LAYER_PROP]: layer, [TARGET_PROP]: this.file.id }, folder))
+                        .find((x) => x.size === undefined || Number(x.size) === built.bytes!.length);
+                    const f = existing ?? await this.drive.create({ name: `${layer}.vvl`, parent: folder, mimeType: LAYER_MIME, appProperties: { [LAYER_PROP]: layer, [TARGET_PROP]: this.file.id } }, built.bytes);
                     this.repo.layers[layer] = { fileId: f.id, headerLength: built.headerLength, bytes: built.bytes.length };
                     // 書いた層は手元にもある。次に読むときに Drive から読み直さない
-                    await this.cache.put(`h:${layer}`, built.bytes.slice(0, built.headerLength));
+                    await this.cache.put(`h:${f.id}:${layer}`, built.bytes.slice(0, built.headerLength));
                 }
                 added = built.newBytes;
             } else {
@@ -350,14 +426,16 @@ export class Session {
     async record(message: string): Promise<Commit | null> {
         const st = await this.status();
         if (st.recorded) { return null; }
-        const bytes = await this.drive.download(this.file.id);
+        // 版の ID を決めてから、その版の中身を読む。今の中身を読むと、間に誰かが上書きしたとき、
+        // 版の ID と中身が食い違って記録される（その版を記録済みと見なし、中身の版を取りこぼす）
+        const revId = this.file.headRevisionId;
+        const bytes = revId ? await this.drive.downloadRevision(this.file.id, revId) : await this.drive.download(this.file.id);
         const head = this.mainHead();
         const revs = await this.drive.listRevisions(this.file.id);
-        const last = revs[revs.length - 1];
-        const author = last && last.id === this.file.headRevisionId ? last.author : undefined;
+        const author = revs.find((r) => r.id === revId)?.author;
         const c = await this.addCommit({
             parents: head ? [head.id] : [], branch: MAIN, kind: 'record', message: message || '版を残す',
-            author, bytes, driveRevisionId: this.file.headRevisionId,
+            author, bytes, driveRevisionId: revId,
         });
         await this.saveRepo([c.id]);
         return c;
@@ -369,15 +447,15 @@ export class Session {
 
     async createBranch(name: string, at: string): Promise<void> {
         if (!validBranchName(name)) { throw new Error('ブランチの名前に使えない文字があります（~ ^ : ? * [ \\ と制御文字、60 文字まで）'); }
-        if (name in this.repo.branches) { throw new Error(`「${name}」というブランチはもうあります`); }
+        if (own(this.repo.branches, name)) { throw new Error(`「${name}」というブランチはもうあります`); }
         this.commit(at);
         this.repo.branches[name] = at;
-        await this.saveRepo([]);
+        await this.saveRepo([], [name]);
     }
 
     /** 手元のファイルを、ブランチの新しい版として上げる。本線なら Drive のファイルも差し替える */
     async commitFile(branch: string, bytes: Uint8Array, message: string): Promise<Commit> {
-        if (!(branch in this.repo.branches)) { throw new Error(`ブランチ「${branch}」がありません`); }
+        if (!own(this.repo.branches, branch)) { throw new Error(`ブランチ「${branch}」がありません`); }
         if (branch === MAIN) { return this.writeMain(bytes, [], 'upload', message || 'ファイルを上げた'); }
         const c = await this.addCommit({ parents: [this.repo.branches[branch]], branch, kind: 'upload', message: message || 'ファイルを上げた', bytes });
         await this.saveRepo([c.id]);
@@ -390,6 +468,12 @@ export class Session {
         const head = this.mainHead();
         if (head && head.sha256 === (await sha256Hex(bytes)) && extraParents.length === 0) {
             throw new Error('Drive の今の中身と同じです。変えることはありません。');
+        }
+        // 記録してから差し替えるまでの間に、Drive の画面で誰かが上書きしていないかを、差し替える直前にもう一度見る。
+        // Drive の更新には「この版のときだけ」という条件が付けられないので、この確認と差し替えの間の隙間は残る（§4.2）
+        const now = await this.drive.getFile(this.file.id);
+        if (now.headRevisionId !== head?.driveRevisionId) {
+            throw new Error('いま Drive のファイルが変わりました（ほかの人が上書きした可能性があります）。もう一度試してください。');
         }
         this.file = await this.drive.updateContent(this.file.id, bytes, this.file.mimeType);
         const c = await this.addCommit({
@@ -410,7 +494,7 @@ export class Session {
     /** ブランチの先頭の中身を本線に採用する（中身を混ぜない。そのブランチの中身にする） */
     async adopt(branch: string): Promise<Commit> {
         if (branch === MAIN) { throw new Error('本線は本線に採用できません'); }
-        const bid = this.repo.branches[branch];
+        const bid = own(this.repo.branches, branch) ? this.repo.branches[branch] : undefined;
         if (!bid) { throw new Error(`ブランチ「${branch}」がありません`); }
         const bytes = await this.materialize(bid);
         return this.writeMain(bytes, [bid], 'adopt', `ブランチ「${branch}」を本線に採用した`, this.commit(bid));

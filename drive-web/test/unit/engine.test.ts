@@ -90,7 +90,7 @@ test('2 人が同時に書いても、どちらのコミットも残る', async 
     const ca = await a.commitFile('A', demoEdit(1), 'a');
     const cb = await b.commitFile('B', demoEdit(2), 'b');
     await a.reload();
-    assert.ok(ca.id in a.repo.commits && cb.id in a.repo.commits);
+    assert.ok(Object.hasOwn(a.repo.commits, ca.id) && Object.hasOwn(a.repo.commits, cb.id));
     assert.equal(a.repo.branches.A, ca.id);
     assert.equal(a.repo.branches.B, cb.id);
     // b の手元の層の情報で a の版が読める
@@ -124,4 +124,102 @@ test('同じ中身を本線に上げようとすると断る', async () => {
     await s.importRevisions();
     await assert.rejects(s.commitFile(MAIN, await s.materialize(s.repo.branches[MAIN]), 'x'), /同じ/);
     void XLSX_MIME;
+});
+
+/** 試験用: Drive の呼び出しの前に割り込む（ほかの人の操作を、ちょうどその隙間に入れる） */
+function intercept(drive: FakeDrive, hooks: { create?: (meta: { mimeType: string }) => Promise<void> | void; updateContent?: (id: string) => Promise<void> | void; getFile?: (n: number) => Promise<void> | void }): FakeDrive {
+    const w: FakeDrive = Object.create(drive);
+    let gets = 0;
+    w.create = async (meta, bytes) => { await hooks.create?.(meta); return drive.create(meta, bytes); };
+    w.updateContent = async (id, bytes) => { await hooks.updateContent?.(id); return drive.updateContent(id, bytes); };
+    w.getFile = async (id) => { gets++; await hooks.getFile?.(gets); return drive.getFile(id); };
+    return w;
+}
+
+test('読んでから書くまでの間にほかの人が保存しても、その人の版は消えない（書き手ごとのファイル）', async () => {
+    const d = seedDemo();
+    const a = await Session.open(d.drive, new MemoryCache(), d.fileId, { writer: 'aaaaaaaaaaaaaaaa' });
+    await a.importRevisions();
+    const head = a.repo.branches[MAIN];
+    await a.createBranch('A', head);
+    let armed = false;
+    let ca = null as { id: string } | null;
+    // b が図の情報を読み終えて書く直前に、a が版を足して保存する
+    const bd = intercept(d.drive, {
+        create: async (meta) => { if (armed && meta.mimeType === 'application/json') { armed = false; ca = await a.commitFile('A', demoEdit(1), 'a'); } },
+        updateContent: async () => { if (armed) { armed = false; ca = await a.commitFile('A', demoEdit(1), 'a'); } },
+    });
+    const b = await Session.open(bd, new MemoryCache(), d.fileId, { writer: 'bbbbbbbbbbbbbbbb' });
+    await b.createBranch('B', head);
+    armed = true;
+    const cb = await b.commitFile('B', demoEdit(2), 'b');
+    assert.ok(ca, '割り込みが起きた');
+    const c = await Session.open(d.drive, new MemoryCache(), d.fileId, { writer: 'cccccccccccccccc' });
+    assert.ok(Object.hasOwn(c.repo.commits, ca!.id), 'a の版が残る');
+    assert.ok(Object.hasOwn(c.repo.commits, cb.id), 'b の版が残る');
+    assert.equal(c.repo.branches.A, ca!.id);
+    assert.equal(c.repo.branches.B, cb.id);
+    // 書き手ごとに 1 つずつ
+    assert.equal((await d.drive.find({ vereveRepo: d.fileId })).length, 2);
+});
+
+test('記録してから差し替える直前に Drive が上書きされたら、上書きせずに止める', async () => {
+    const d = seedDemo();
+    const a = await Session.open(d.drive, new MemoryCache(), d.fileId);
+    await a.importRevisions();
+    const first = Object.values(a.repo.commits).sort((x, y) => x.time.localeCompare(y.time))[0];
+    const other = demoEdit(7);
+    // restore: 1 回目の getFile は記録済みかの確認、2 回目が差し替える直前の確認。その間に誰かが Drive の画面で上書きする
+    const bd = intercept(d.drive, { getFile: (n) => { if (n === 3) { d.drive.putAs('田中', d.fileId, other); } } });
+    const b = await Session.open(bd, new MemoryCache(), d.fileId);
+    await assert.rejects(b.restore(first.id), /いま Drive のファイルが変わりました/);
+    // 田中さんの中身が残っている
+    assert.deepEqual(await d.drive.download(d.fileId), other);
+    // もう一度やると、田中さんの版を記録してから戻す
+    await b.reload();
+    const c = await b.restore(first.id);
+    const recorded = Object.values(b.repo.commits).find((x) => x.author === '田中');
+    assert.ok(recorded, '田中さんの版が記録された');
+    assert.equal(c.parents[0], recorded!.id);
+});
+
+test('壊れた図の情報のファイルが 1 つあっても、ほかは読める', async () => {
+    const d = seedDemo();
+    const a = await Session.open(d.drive, new MemoryCache(), d.fileId);
+    await a.importRevisions();
+    const folder = (await d.drive.find({ vereveFolder: '1' }))[0];
+    await d.drive.create({ name: 'broken.json', parent: folder.id, mimeType: 'application/json', appProperties: { vereveRepo: d.fileId } }, new TextEncoder().encode('{"format":1,'));
+    const b = await Session.open(d.drive, new MemoryCache(), d.fileId);
+    assert.equal(b.unreadable.length, 1);
+    assert.equal(Object.keys(b.repo.commits).length, 4);
+    // 壊れたファイルには書かない
+    await b.createBranch('x', b.repo.branches[MAIN]);
+    assert.equal(new TextDecoder().decode(await d.drive.download(b.unreadable[0].fileId)), '{"format":1,');
+});
+
+test('図の情報が層の ID に別のファイルを結び付けていたら、読まずに止める', async () => {
+    const d = seedDemo();
+    const a = await Session.open(d.drive, new MemoryCache(), d.fileId);
+    await a.importRevisions();
+    const b = await Session.open(d.drive, new MemoryCache(), d.fileId);
+    const ids = Object.keys(b.repo.layers);
+    const [x, y] = [b.repo.layers[ids[0]], b.repo.layers[ids[1]]];
+    b.repo.layers[ids[0]] = { ...y };
+    b.repo.layers[ids[1]] = { ...x };
+    const head = b.repo.branches[MAIN];
+    await assert.rejects(b.materialize(head));
+});
+
+test('取り込みが途中で止まってやり直しても、層を二重に作らない', async () => {
+    const d = seedDemo();
+    let fail = true;
+    const bd = intercept(d.drive, { create: (meta) => { if (fail && meta.mimeType === 'application/json') { throw new Error('通信が切れた'); } } });
+    const a = await Session.open(bd, new MemoryCache(), d.fileId);
+    await assert.rejects(a.importRevisions(), /通信が切れた/);
+    const layersBefore = (await d.drive.find({ vereveTarget: d.fileId })).length;
+    fail = false;
+    const b = await Session.open(d.drive, new MemoryCache(), d.fileId);
+    await b.importRevisions();
+    assert.equal((await d.drive.find({ vereveTarget: d.fileId })).length, layersBefore);
+    assert.equal(Object.keys(b.repo.layers).length, layersBefore);
 });

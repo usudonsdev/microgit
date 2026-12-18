@@ -24,7 +24,11 @@ export class GoogleDrive implements Drive {
         this.token = token;
     }
 
-    /** 401 なら 1 回だけトークンを取り直す。429・5xx は少し待って 3 回まで */
+    /**
+     * 401 なら 1 回だけトークンを取り直す。429 は少し待って 3 回まで。
+     * 5xx は、何度送っても同じ結果になる呼び出し（GET・PUT の再開アップロード）だけやり直す。
+     * POST（作る）と PATCH は、Drive の側で済んでいて返事だけ落ちたことがありうるため、やり直すと二重に作る。
+     */
     private async call(url: string, init: RequestInit = {}): Promise<Response> {
         let force = false;
         for (let attempt = 0; ; attempt++) {
@@ -33,7 +37,8 @@ export class GoogleDrive implements Drive {
             const res = await fetch(url, { ...init, headers });
             if (res.ok) { return res; }
             if (res.status === 401 && !force) { force = true; continue; }
-            if ((res.status === 429 || res.status >= 500) && attempt < 3) {
+            const idempotent = (init.method ?? 'GET') === 'GET' || init.method === 'PUT';
+            if ((res.status === 429 || (res.status >= 500 && idempotent)) && attempt < 3) {
                 await new Promise((r) => setTimeout(r, 500 * 2 ** attempt + Math.random() * 300));
                 continue;
             }

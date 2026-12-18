@@ -6,8 +6,10 @@
  *   - コミットは書いたあと変えない。ID は中身（id を除く）の正準 JSON の SHA-256。
  *   - 本線（main）の先頭の中身は、Drive のファイルの今の中身と同じであるべき（R1。Drive の画面で見えるのは本線の最新）。
  *     Drive の画面で誰かが上書きすると食い違う。そのときは「記録していない変更」として記録してから、ほかの操作をする（engine.ts）。
- *   - 2 人が同時に repo.json を書くと、片方の書き込みが消えうる（Drive には書き込みの条件付き更新が無い）。
- *     書く前に読み直して混ぜ（mergeRepo）、書いたあとに読み直して自分のコミットが残っているか確かめる（engine.ts の saveRepo）。
+ *   - 2 人が同じ repo.json を書くと、後から書いたほうが先の人の版を消す（Drive には書き込みの条件付き更新が無い）。
+ *     そのため書き手ごとに別のファイルに書き、読むときに全部を混ぜる（mergeRepo。engine.ts の saveRepo）。
+ *   - Drive から読んだ repo.json は信じない。形・型を全部確かめ、コミットの ID を中身から計算し直す（parseRepo）。
+ *     表はプロトタイプを持たない（Object.create(null)）。持ち物かどうかは own() で見る（`in` を使わない）。
  */
 import { canonicalJson, sha256Hex, utf8 } from './hash.ts';
 
@@ -53,7 +55,7 @@ export interface Repo {
 }
 
 export function emptyRepo(target: string): Repo {
-    return { format: 1, app: 'vereve-drive-web', target, branches: {}, commits: {}, layers: {} };
+    return { format: 1, app: 'vereve-drive-web', target, branches: Object.create(null), commits: Object.create(null), layers: Object.create(null) };
 }
 
 export async function commitId(c: Omit<Commit, 'id'>): Promise<string> {
@@ -67,26 +69,74 @@ export function validBranchName(name: string): boolean {
     return BRANCH_NAME.test(name) && name.trim() === name && name.length > 0;
 }
 
-/** Drive から読んだ repo.json の形を確かめる。他の人が書いたもの・壊れたものを信じない */
-export function parseRepo(text: string, target: string): Repo {
-    const j = JSON.parse(text) as Repo;
+/** 図の情報に入っている名前として正しいか。利用者が付けた名前か、mergeRepo が食い違いを残すために付けた「名前~短い ID(-n)」 */
+export function validStoredBranchName(name: string): boolean {
+    // 食い違いが重なると「名前~ID~ID」になる。末尾から外していく
+    let base = name;
+    for (let i = 0; i < 16; i++) {
+        const m = /^(.*)~[0-9a-f]{7}(?:-\d{1,4})?$/.exec(base);
+        if (!m) { break; }
+        base = m[1];
+    }
+    return name.length <= 300 && validBranchName(base);
+}
+
+/** 自分の持ち物か（`in` はプロトタイプの constructor・toString なども見るので使わない） */
+export function own(o: object, k: string): boolean {
+    return Object.hasOwn(o, k);
+}
+
+const KINDS: CommitKind[] = ['import', 'record', 'upload', 'restore', 'adopt'];
+const isStr = (v: unknown, max = 2000): v is string => typeof v === 'string' && v.length <= max;
+const isNat = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+
+/**
+ * Drive から読んだ repo.json の形を確かめる。他の人が書いたもの・壊れたもの・わざと作ったものを信じない。
+ * - 欄の型・ID の形を全部確かめる。プロトタイプの名前（constructor など）を ID・ブランチ名として通さない
+ * - コミットの ID を中身から計算し直す（同じ ID で中身を差し替えたもの・親が自分になるような循環を拒む）
+ * - 返す表はプロトタイプを持たない（Object.create(null)）
+ */
+export async function parseRepo(text: string, target: string): Promise<Repo> {
+    const j = JSON.parse(text) as Record<string, unknown>;
     const bad = (why: string): never => { throw new Error(`図の情報（repo.json）の形が違います: ${why}`); };
-    if (j?.format !== 1 || j.app !== 'vereve-drive-web') { bad('知らない形'); }
+    if (!j || typeof j !== 'object' || j.format !== 1 || j.app !== 'vereve-drive-web') { bad('知らない形'); }
     if (j.target !== target) { bad('別のファイルの図'); }
-    if (typeof j.commits !== 'object' || typeof j.branches !== 'object' || typeof j.layers !== 'object') { bad('欄が足りない'); }
-    for (const [id, c] of Object.entries(j.commits)) {
+    const obj = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : bad('欄が足りない'));
+    const rawLayers = obj(j.layers);
+    const rawCommits = obj(j.commits);
+    const rawBranches = obj(j.branches);
+    const layers: Record<string, LayerInfo> = Object.create(null);
+    for (const [id, v] of Object.entries(rawLayers)) {
+        const l = obj(v);
+        if (!HEX64.test(id) || !isStr(l.fileId, 200) || !(l.fileId as string).length || !isNat(l.headerLength) || (l.headerLength as number) <= 8 || !isNat(l.bytes)) { bad('層の情報'); }
+        layers[id] = { fileId: l.fileId as string, headerLength: l.headerLength as number, bytes: l.bytes as number };
+    }
+    const commits: Record<string, Commit> = Object.create(null);
+    for (const [id, v] of Object.entries(rawCommits)) {
+        const c = obj(v);
+        const m = obj(c.manifest);
         if (!HEX64.test(id) || c.id !== id) { bad('コミットの ID'); }
-        if (!Array.isArray(c.parents) || c.parents.some((p) => !(p in j.commits))) { bad(`親の無いコミット ${id.slice(0, 7)}`); }
-        if (!c.manifest || !HEX64.test(c.manifest.hash) || !(c.manifest.layer in j.layers)) { bad(`層の無いコミット ${id.slice(0, 7)}`); }
-        if (typeof c.time !== 'string' || Number.isNaN(Date.parse(c.time))) { bad('時刻'); }
+        if (!Array.isArray(c.parents) || c.parents.length > 8 || c.parents.some((p) => typeof p !== 'string' || !HEX64.test(p) || !own(rawCommits, p))) { bad(`親の無いコミット ${id.slice(0, 7)}`); }
+        if (!isStr(m.hash, 64) || !HEX64.test(m.hash as string) || !isStr(m.layer, 64) || !own(layers, m.layer as string) || !isNat(m.length)) { bad(`層の無いコミット ${id.slice(0, 7)}`); }
+        if (!isStr(c.time, 40) || Number.isNaN(Date.parse(c.time as string))) { bad('時刻'); }
+        if (!isStr(c.branch, 300) || !isStr(c.message) || !isStr(c.author, 200) || !KINDS.includes(c.kind as CommitKind)) { bad(`コミット ${id.slice(0, 7)} の欄`); }
+        if (!isNat(c.size) || !isNat(c.added) || !isStr(c.sha256, 64) || !HEX64.test(c.sha256 as string)) { bad(`コミット ${id.slice(0, 7)} の大きさ`); }
+        if (c.driveRevisionId !== undefined && !isStr(c.driveRevisionId, 200)) { bad('Drive の版の ID'); }
+        const body: Omit<Commit, 'id'> = {
+            parents: [...(c.parents as string[])], branch: c.branch as string, kind: c.kind as CommitKind, message: c.message as string,
+            author: c.author as string, time: c.time as string, manifest: { hash: m.hash as string, layer: m.layer as string, length: m.length as number },
+            size: c.size as number, sha256: c.sha256 as string, added: c.added as number,
+            ...(c.driveRevisionId !== undefined ? { driveRevisionId: c.driveRevisionId as string } : {}),
+        };
+        if ((await commitId(body)) !== id) { bad(`コミット ${id.slice(0, 7)} の中身が ID と合いません`); }
+        commits[id] = { id, ...body };
     }
-    for (const [name, id] of Object.entries(j.branches)) {
-        if (!validBranchName(name) || !(id in j.commits)) { bad(`ブランチ「${name}」`); }
+    const branches: Record<string, string> = Object.create(null);
+    for (const [name, id] of Object.entries(rawBranches)) {
+        if (!validStoredBranchName(name) || typeof id !== 'string' || !own(commits, id)) { bad(`ブランチ「${name}」`); }
+        branches[name] = id as string;
     }
-    for (const [id, l] of Object.entries(j.layers)) {
-        if (!HEX64.test(id) || typeof l.fileId !== 'string' || !(l.headerLength > 8)) { bad('層の情報'); }
-    }
-    return j;
+    return { format: 1, app: 'vereve-drive-web', target, branches, commits, layers };
 }
 
 /** a が b の祖先（a === b を含む）か */
@@ -98,7 +148,7 @@ export function isAncestor(repo: Repo, a: string, b: string): boolean {
         if (x === a) { return true; }
         if (seen.has(x)) { continue; }
         seen.add(x);
-        const c = repo.commits[x];
+        const c = own(repo.commits, x) ? repo.commits[x] : undefined;
         if (c) { stack.push(...c.parents); }
     }
     return false;
@@ -119,13 +169,13 @@ export interface MergeResult {
 export function mergeRepo(a: Repo, b: Repo): MergeResult {
     const repo: Repo = {
         ...a,
-        commits: { ...b.commits, ...a.commits },
-        layers: { ...b.layers, ...a.layers },
-        branches: { ...a.branches },
+        commits: Object.assign(Object.create(null), b.commits, a.commits),
+        layers: Object.assign(Object.create(null), b.layers, a.layers),
+        branches: Object.assign(Object.create(null), a.branches),
     };
     const renamed: MergeResult['renamed'] = [];
     for (const [name, bid] of Object.entries(b.branches)) {
-        const aid = repo.branches[name];
+        const aid = own(repo.branches, name) ? repo.branches[name] : undefined;
         if (aid === undefined || aid === bid) { repo.branches[name] = bid; continue; }
         if (isAncestor(repo, aid, bid)) { repo.branches[name] = bid; continue; }
         if (isAncestor(repo, bid, aid)) { continue; }
@@ -133,7 +183,7 @@ export function mergeRepo(a: Repo, b: Repo): MergeResult {
         const tb = Date.parse(repo.commits[bid].time);
         const [kept, other] = ta > tb || (ta === tb && aid > bid) ? [aid, bid] : [bid, aid];
         let alt = `${name}~${other.slice(0, 7)}`;
-        for (let i = 2; alt in repo.branches && repo.branches[alt] !== other; i++) { alt = `${name}~${other.slice(0, 7)}-${i}`; }
+        for (let i = 2; own(repo.branches, alt) && repo.branches[alt] !== other; i++) { alt = `${name}~${other.slice(0, 7)}-${i}`; }
         repo.branches[name] = kept;
         repo.branches[alt] = other;
         renamed.push({ name, kept, movedTo: alt });

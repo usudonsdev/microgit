@@ -26,6 +26,8 @@
 決めたら、その URL の origin（例 `https://drive.kotobabench.com`）を §2 で使う。
 **CSP**: `static/index.html` の `<meta http-equiv="Content-Security-Policy">` が、Google のサインイン・Picker・Drive API だけを許している。置き場所の側でヘッダーの CSP を付けるなら、同じ中身にする。
 
+**ほかのページの枠（iframe）に入れさせない**: CSP の `frame-ancestors` は `<meta>` では効かない（ブラウザが無視する）。置き場所のサーバーの応答ヘッダーに `Content-Security-Policy: frame-ancestors 'none'`（と、古いブラウザ向けに `X-Frame-Options: DENY`）を付ける。付けられない置き場所でも、画面は枠の中だと動かずに案内を出す（`src/app.ts` の `framed()`）が、ヘッダーが本筋。見えない枠の上で「戻す」「採用」を押させる攻撃（クリックジャッキング）を防ぐため。
+
 ## 2. Google Cloud の設定
 
 1. Google Cloud コンソールでプロジェクトを作る（例「vereve-drive」）。**プロジェクト番号**を控える（`config.json` の `appId`）
