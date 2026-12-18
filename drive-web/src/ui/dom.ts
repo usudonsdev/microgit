@@ -64,21 +64,107 @@ export function confirmDialog(title: string, body: string[], ok: string, danger 
     });
 }
 
-/** 文字を 1 つ入れてもらう窓。やめたら null */
-export function promptDialog(title: string, label: string, ok: string, initial = ''): Promise<string | null> {
+const REL = new Intl.RelativeTimeFormat('ja-JP', { numeric: 'auto' });
+/** 「3 日前」のような言い方（GitLab の一覧と同じく、正確な日時は title で出す） */
+export function formatRelative(iso: string, now = Date.now()): string {
+    const sec = Math.round((Date.parse(iso) - now) / 1000);
+    const abs = Math.abs(sec);
+    if (abs < 60) { return 'たった今'; }
+    if (abs < 3600) { return REL.format(Math.round(sec / 60), 'minute'); }
+    if (abs < 86400) { return REL.format(Math.round(sec / 3600), 'hour'); }
+    if (abs < 86400 * 30) { return REL.format(Math.round(sec / 86400), 'day'); }
+    if (abs < 86400 * 365) { return REL.format(Math.round(sec / 86400 / 30), 'month'); }
+    return REL.format(Math.round(sec / 86400 / 365), 'year');
+}
+
+/** 時刻の表示: 相対の言い方と、title に正確な日時 */
+export function timeAgo(iso: string): HTMLElement {
+    return h('time', { datetime: iso, title: formatTime(iso) }, formatRelative(iso));
+}
+
+const AVATAR_COLORS = ['#e7e4f2', '#e1f1f5', '#fbe5e1', '#e9f3fc', '#ecf4ee', '#fdf1dd', '#f4f0ff'];
+const AVATAR_INK = ['#4f3a92', '#1f5e6d', '#a02e1c', '#1f5a99', '#24663b', '#8f4700', '#5b3c9c'];
+/** 名前の頭文字の丸（顔写真は使わない。Drive の表示名だけを持つため） */
+export function avatar(name: string, size = 24): HTMLElement {
+    let n = 0;
+    for (const ch of name) { n = (n * 31 + ch.codePointAt(0)!) >>> 0; }
+    const i = n % AVATAR_COLORS.length;
+    return h('span', {
+        class: 'avatar', 'aria-hidden': 'true',
+        style: `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px;background:${AVATAR_COLORS[i]};color:${AVATAR_INK[i]}`,
+    }, [...name.trim()][0] ?? '?');
+}
+
+export interface FormField {
+    name: string;
+    label: string;
+    type: 'text' | 'select' | 'file';
+    value?: string;
+    options?: { value: string; label: string }[];
+    testid?: string;
+    help?: string;
+}
+
+/** いくつかの欄を入れてもらう窓。やめたら null。file の欄は File を返す */
+export function formDialog(title: string, fields: FormField[], ok: string, testid?: string): Promise<Record<string, string | File> | null> {
     return new Promise((resolve) => {
-        const input = h('input', { type: 'text', class: 'input', value: initial, 'data-testid': 'prompt-input', maxlength: 60 });
-        const done = (v: string | null) => { d.close(); resolve(v); };
-        const d = h('dialog', { class: 'dlg' },
-            h('form', { method: 'dialog', onsubmit: (e: Event) => { e.preventDefault(); done(input.value.trim() || null); } },
+        const inputs = new Map<string, HTMLInputElement | HTMLSelectElement>();
+        const body = fields.map((f) => {
+            let el: HTMLInputElement | HTMLSelectElement;
+            if (f.type === 'select') {
+                el = h('select', { class: 'select', name: f.name, 'data-testid': f.testid },
+                    ...(f.options ?? []).map((o) => h('option', { value: o.value, selected: o.value === f.value }, o.label)));
+            } else {
+                el = h('input', { type: f.type, class: f.type === 'file' ? 'file-input' : 'input', name: f.name, value: f.type === 'text' ? f.value ?? '' : undefined, maxlength: f.type === 'text' ? 200 : undefined, 'data-testid': f.testid });
+            }
+            inputs.set(f.name, el);
+            return h('label', { class: 'field' }, h('span', { class: 'field-label' }, f.label), el, f.help ? h('span', { class: 'field-help' }, f.help) : null);
+        });
+        const done = (v: Record<string, string | File> | null) => { d.close(); resolve(v); };
+        const d = h('dialog', { class: 'dlg', 'data-testid': testid },
+            h('form', { method: 'dialog', onsubmit: (e: Event) => {
+                e.preventDefault();
+                const out: Record<string, string | File> = {};
+                for (const f of fields) {
+                    const el = inputs.get(f.name)!;
+                    if (f.type === 'file') {
+                        const file = (el as HTMLInputElement).files?.[0];
+                        if (!file) { el.focus(); return; }
+                        out[f.name] = file;
+                    } else {
+                        out[f.name] = el.value.trim();
+                    }
+                }
+                done(out);
+            } },
                 h('h2', {}, title),
-                h('label', { class: 'field' }, label, input),
+                ...body,
                 h('div', { class: 'dlg-actions' },
                     h('button', { type: 'button', class: 'btn', onclick: () => done(null) }, 'やめる'),
-                    h('button', { type: 'submit', class: 'btn btn-primary', 'data-testid': 'prompt-ok' }, ok))));
+                    h('button', { type: 'submit', class: 'btn btn-confirm', 'data-testid': 'form-ok' }, ok))));
         d.addEventListener('close', () => { d.remove(); resolve(null); });
         document.body.append(d);
         d.showModal();
-        input.focus();
+        inputs.values().next().value?.focus();
     });
+}
+
+/** ボタンを押すと開く選択肢の一覧（GitLab の「操作 ▾」）。外を押すか Esc で閉じる */
+export function dropdown(label: Node | string, items: ({ label: string; onclick: () => void; testid?: string; danger?: boolean } | null)[], attrs: { testid?: string; primary?: boolean } = {}): HTMLElement {
+    const menu = h('div', { class: 'dd-menu', role: 'menu', hidden: true });
+    const close = () => { menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); document.removeEventListener('click', outside, true); };
+    const outside = (e: Event) => { if (!wrap.contains(e.target as Node)) { close(); } };
+    for (const it of items) {
+        if (!it) { continue; }
+        menu.append(h('button', { type: 'button', role: 'menuitem', class: `dd-item${it.danger ? ' dd-danger' : ''}`, 'data-testid': it.testid, onclick: () => { close(); it.onclick(); } }, it.label));
+    }
+    const btn = h('button', {
+        type: 'button', class: `btn${attrs.primary ? ' btn-confirm' : ''} dd-toggle`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'data-testid': attrs.testid,
+        onclick: () => {
+            if (menu.hidden) { menu.hidden = false; btn.setAttribute('aria-expanded', 'true'); document.addEventListener('click', outside, true); } else { close(); }
+        },
+        onkeydown: (e: Event) => { if ((e as KeyboardEvent).key === 'Escape') { close(); } },
+    }, label, h('span', { class: 'caret', 'aria-hidden': 'true' }, '▾'));
+    const wrap = h('div', { class: 'dd' }, btn, menu);
+    return wrap;
 }

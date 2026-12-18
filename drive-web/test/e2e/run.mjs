@@ -43,15 +43,20 @@ try {
 
     await page.getByTestId('import').click();
     await waitIdle();
-    await page.getByTestId('row').first().waitFor();
-    expect((await page.getByTestId('row').count()) === 4, '4 版');
+    await page.getByTestId('tree-row').first().waitFor();
     expect((await toast()).includes('4 個'), await toast());
     expect((await page.getByTestId('status').textContent()).includes('記録済み'), 'status');
-    await shot('imported');
-    ok('Drive に残っていた 4 版を取り込む');
+    const parts = await page.getByTestId('tree-row').allTextContents();
+    expect(parts.some((t) => t.includes('シート「経費」')), parts.join(' | '));
+    await shot('overview');
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').first().waitFor();
+    expect((await page.getByTestId('commit-row').count()) === 4, '4 版');
+    await shot('commits');
+    ok('Drive に残っていた 4 版を取り込む（概要に部品の一覧、コミットの一覧に 4 件）');
 
-    // 3 番目（12/8 佐藤: 経費を変えた）を選ぶ → シート「経費」が変わった
-    await page.getByTestId('row').nth(1).click();
+    // 2 番目（12/8 佐藤: 経費を変えた）を開く → シート「経費」が変わった
+    await page.getByTestId('commit-row').nth(1).locator('.commit-title').click();
     await page.getByTestId('diff-row').first().waitFor();
     const rows = await page.locator('[data-testid=diff-row]:not(.st-same)').allTextContents();
     expect(rows.some((r) => r.includes('シート「経費」')), rows.join(' | '));
@@ -59,40 +64,61 @@ try {
     const layer = await page.getByTestId('layer-size').textContent();
     expect(/KB|B（/.test(layer) && !layer.includes('MB'), layer);
     await shot('diff');
-    ok('選んだ版の差分が、シートの名前で出る。層は KB 単位');
+    ok('コミットの差分が、シートの名前で出る。層は KB 単位');
 
+    await page.getByTestId('nav-branches').click();
     await page.getByTestId('new-branch').click();
     await page.getByTestId('prompt-input').fill('案A 強気の見込み');
-    await page.getByTestId('prompt-ok').click();
+    await page.getByTestId('form-ok').click();
     await waitIdle();
     expect((await toast()).includes('案A'), await toast());
     await page.getByTestId('demo-edit').click();
     await waitIdle();
     await page.getByTestId('demo-edit').click();
     await waitIdle();
+    const ab = await page.locator('[data-branch="案A 強気の見込み"] .ahead-behind').textContent();
+    expect(ab.replace(/\s/g, '') === '0|2', `進み・遅れ ${ab}`);
+    await shot('branches');
+    await page.getByTestId('nav-graph').click();
+    await page.getByTestId('row').first().waitFor();
     expect((await page.getByTestId('row').count()) === 6, '6 版');
     const chips = await page.getByTestId('branch-chip').allTextContents();
-    expect(chips.includes('案A 強気の見込み') && chips.some((c) => c.startsWith('本線')), chips.join(','));
-    await shot('branch');
-    ok('ブランチを作り、見本の編集を 2 回上げる（Drive の本線は変わらない）');
+    expect(chips.includes('案A 強気の見込み') && chips.includes('本線'), chips.join(','));
+    await shot('graph');
+    ok('ブランチを作り、見本の編集を 2 回上げる（Drive の本線は変わらない。本線より 2 版進む）');
 
+    await page.getByTestId('nav-compare').click();
+    await page.getByTestId('compare-go').click();
+    await page.getByTestId('diff-row').first().waitFor();
+    expect((await page.getByTestId('commit-row').count()) === 2, '先にだけある版 2 件');
+    await shot('compare');
+    ok('本線とブランチを比べる');
+
+    await page.getByTestId('nav-branches').click();
     await page.getByTestId('adopt').click();
     await page.getByTestId('confirm-ok').click();
     await waitIdle();
     expect((await toast()).includes('採用'), await toast());
+    await page.getByTestId('detail').waitFor();
     await shot('adopted');
-    ok('ブランチを本線に採用する（合流の線が出る）');
+    ok('ブランチを本線に採用する（採用のコミットが開く）');
 
     // いちばん古い版に戻す
-    await page.getByTestId('row').last().click();
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').last().locator('.commit-title').click();
+    await page.getByTestId('commit-options').click();
     await page.getByTestId('restore').click();
     await page.getByTestId('confirm-ok').click();
     await waitIdle();
     expect((await toast()).includes('選んだ版'), await toast());
-    expect((await page.getByTestId('row').count()) === 8, '8 版');
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').first().waitFor();
+    expect((await page.getByTestId('commit-row').count()) === 8, '8 版');
     await shot('restored');
     ok('前の版に戻す（今の版は消えずに残る）');
 
+    await page.getByTestId('commit-row').nth(2).locator('.commit-title').click();
+    await page.getByTestId('commit-options').click();
     const dl = page.waitForEvent('download');
     await page.getByTestId('download').click();
     const d = await dl;
@@ -107,9 +133,14 @@ try {
     const storage = await page.getByTestId('storage').textContent();
     console.log(`   ${storage}`);
     if (process.env.SHOT_DIR) {
-        await page.getByTestId('row').nth(2).click();
+        await page.getByTestId('nav-commits').click();
+        await page.getByTestId('commit-row').nth(5).locator('.commit-title').click();
         await page.getByTestId('diff-row').first().waitFor();
-        await page.screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-demo.png') });
+        await page.locator('[data-testid=layer-stack] summary').click();
+        await page.screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-commit.png'), fullPage: true });
+        await page.getByTestId('nav-graph').click();
+        await page.getByTestId('row').first().waitFor();
+        await page.screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-graph.png') });
     }
     expect(problems.length === 0, problems.join('\n'));
     ok('console のエラー・CSP の違反が無い');

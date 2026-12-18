@@ -73,6 +73,24 @@ function randomWriter(): string {
     return [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+export interface TreeRow {
+    name: string;
+    label: string;
+    size: number;
+    /** この部品を最後に変えた版 */
+    last: Commit;
+}
+
+export interface LayerUse {
+    layerId: string;
+    /** この版がこの層から読むバイト数 */
+    bytes: number;
+    /** 層のファイルの大きさ */
+    layerBytes: number;
+    /** この層を作った版（分からなければ null） */
+    by: Commit | null;
+}
+
 export interface DiffRow extends SegmentDiff {
     label: string;
 }
@@ -513,6 +531,48 @@ export class Session {
         const rows = diffManifests(before, after);
         const labels = await labelParts(after, before, (s) => readSegment(s, this.reader));
         return { base: b ? this.commit(b) : null, rows: rows.map((r) => ({ ...r, label: labels.get(r.name) ?? r.name })) };
+    }
+
+    /**
+     * 版の中の部品の一覧と、それぞれを最後に変えた版（GitLab のファイルの一覧の「最後のコミット」）。
+     * 最初の親を辿り、部品の SHA-256 が親と違う最初の版を探す。
+     */
+    async tree(id: string): Promise<TreeRow[]> {
+        const m = await this.manifestOf(id);
+        const labels = await labelParts(m, null, (s) => readSegment(s, this.reader));
+        const pending = new Map(m.segments.map((x) => [x.name, x.sha256]));
+        const last = new Map<string, Commit>();
+        let cur = this.commit(id);
+        for (let guard = 0; pending.size && guard < 100_000; guard++) {
+            const p = cur.parents[0];
+            if (!p || !own(this.repo.commits, p)) {
+                for (const n of pending.keys()) { last.set(n, cur); }
+                break;
+            }
+            const pm = new Map((await this.manifestOf(p)).segments.map((x) => [x.name, x.sha256]));
+            for (const [n, sha] of pending) {
+                if (pm.get(n) !== sha) { last.set(n, cur); pending.delete(n); }
+            }
+            cur = this.commit(p);
+        }
+        return m.segments.map((x) => ({ name: x.name, label: labels.get(x.name) ?? x.name, size: x.size, last: last.get(x.name) ?? cur }));
+    }
+
+    /**
+     * この版を組み立てるのに読む層と、それぞれから読むバイト数（OverlayFS の「下の層・上の層」にあたる。新しい層が上）。
+     * 層を作った版は、その層に目録を置いた版のうちいちばん古いもの。
+     */
+    async layerStack(id: string): Promise<LayerUse[]> {
+        const m = await this.manifestOf(id);
+        const use = new Map<string, number>();
+        for (const seg of m.segments) { for (const [, layer, n] of seg.chunks) { use.set(layer, (use.get(layer) ?? 0) + n); } }
+        const maker = new Map<string, Commit>();
+        for (const c of Object.values(this.repo.commits)) {
+            const prev = maker.get(c.manifest.layer);
+            if (!prev || c.time < prev.time) { maker.set(c.manifest.layer, c); }
+        }
+        const out: LayerUse[] = [...use].map(([layerId, bytes]) => ({ layerId, bytes, by: maker.get(layerId) ?? null, layerBytes: own(this.repo.layers, layerId) ? this.repo.layers[layerId].bytes : 0 }));
+        return out.sort((a, b) => (b.by?.time ?? '').localeCompare(a.by?.time ?? ''));
     }
 
     /** 層の合計（Drive の容量に数える量。記事と画面の「丸ごと持つ場合との比べ」） */

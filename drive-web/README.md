@@ -1,6 +1,6 @@
 # verEve Drive 版（drive-web）— 開発者向け
 
-Google ドライブの画面の「アプリで開く」から開き、ファイルの版を **層** で残し、Git Graph のような図でブランチを見て、
+Google ドライブの画面の「アプリで開く」から開き、ファイルの版を **層** で残し、GitLab のリポジトリの画面に寄せた画面（コミット・ブランチ・グラフ・比較）でブランチを見て、
 前の版にさかのぼる Web のページ。サーバーは無く、計算はすべてブラウザの中。VS Code の拡張機能（リポジトリの直下）とは別の部品で、
 版・変更履歴・タグ（`drive-web-v<版>`）も別に持つ。
 
@@ -33,7 +33,7 @@ src/
     engine.ts    1 つのファイルの履歴の操作（取り込む・記録・ブランチ・上げる・戻す・採用・取り出す・比べる）
     drive.ts     Drive の口。fakeDrive.ts はメモリの上の Drive（見本と試験）
   platform/    本物の Drive（gdrive.ts）、サインインと Picker（google.ts）、手元のキャッシュ（idbcache.ts）
-  ui/          画面（dom.ts・graph.ts・view.ts）
+  ui/          画面（dom.ts・icons.ts・graph.ts・view.ts）。GitLab のリポジトリの画面に寄せた構成（設計 §3.1）
   demo/        見本のファイル（Excel の予算表を 4 回直した履歴）
   app.ts       入口（見本・「アプリで開く」・Picker）
 ```

@@ -1,10 +1,22 @@
 /**
- * 1 つのファイルの履歴の画面。図・選んだ版の詳しい説明・操作（記録・取り込み・ブランチ・上げる・戻す・採用・取り出す）。
+ * 1 つのファイルの履歴の画面。見た目と操作の流れは GitLab のリポジトリの画面に寄せる（運営者の依頼 2026-12-18）:
+ *   左のメニュー（概要・コミット・ブランチ・グラフ・比較）、上にパンくず、ページごとの見出しと操作。
+ *   GitLab のロゴ・名前・絵の素材は使わない（構成と操作の流れだけを借りる。docs/drive-web-versioning-design.md §3.1）。
+ *
+ * ページ（URL の # の後ろ。Drive の「アプリで開く」の ?state= はそのまま残る）:
+ *   #/                     概要（本線の最新の部品の一覧と、最後の版）
+ *   #/tree/<ブランチか版>   概要を、ほかのブランチ・版で
+ *   #/commits/<ブランチ>    コミットの一覧（日付ごと）
+ *   #/commit/<版>[/<相手>]  コミットの詳しい説明と、部品ごとの差分
+ *   #/branches             ブランチの一覧（本線に対する進み・遅れ、採用・上げる）
+ *   #/graph                版とブランチの図
+ *   #/compare/<元>/<先>     2 つの版の比較
  */
-import { NeedFolderAccessError, type DiffRow, type Session } from '../core/engine.ts';
-import { MAIN, own, type Commit } from '../core/repo.ts';
+import { NeedFolderAccessError, type DiffRow, type DriveStatus, type Session } from '../core/engine.ts';
+import { aheadBehind, ancestors, MAIN, orderCommits, own, type Commit } from '../core/repo.ts';
 import { branchLabel, KIND_LABEL, renderGraph } from './graph.ts';
-import { clear, confirmDialog, formatBytes, formatTime, h, promptDialog } from './dom.ts';
+import { avatar, clear, confirmDialog, dropdown, formatBytes, formatTime, formDialog, h, timeAgo } from './dom.ts';
+import { icon } from './icons.ts';
 
 export interface ViewOptions {
     /** 見本のとき: 「見本の編集を上げる」で使う中身を作る */
@@ -15,15 +27,39 @@ export interface ViewOptions {
 
 const STATE_LABEL: Record<DiffRow['state'], string> = { added: '増えた', removed: '消えた', changed: '変わった', same: '同じ' };
 
+type Route =
+    | { page: 'overview'; ref: string }
+    | { page: 'commits'; ref: string }
+    | { page: 'commit'; id: string; base?: string }
+    | { page: 'branches' }
+    | { page: 'graph' }
+    | { page: 'compare'; from?: string; to?: string };
+
+function parseRoute(hash: string): Route {
+    const parts = hash.replace(/^#\/?/, '').split('/').filter(Boolean).map((x) => { try { return decodeURIComponent(x); } catch { return x; } });
+    switch (parts[0]) {
+        case 'tree': return { page: 'overview', ref: parts[1] ?? MAIN };
+        case 'commits': return { page: 'commits', ref: parts[1] ?? MAIN };
+        case 'commit': return parts[1] ? { page: 'commit', id: parts[1], base: parts[2] } : { page: 'commits', ref: MAIN };
+        case 'branches': return { page: 'branches' };
+        case 'graph': return { page: 'graph' };
+        case 'compare': return { page: 'compare', from: parts[1], to: parts[2] };
+        default: return { page: 'overview', ref: MAIN };
+    }
+}
+
+export function href(...parts: string[]): string {
+    return `#/${parts.map(encodeURIComponent).join('/')}`;
+}
+
 export class HistoryView {
     readonly root: HTMLElement;
     private readonly s: Session;
     private readonly opts: ViewOptions;
-    private selected: string | null = null;
-    private compareWith: string | null = null;
     private busy = false;
     private demoCount = 0;
     private readonly toast = h('div', { class: 'toast', role: 'status', 'aria-live': 'polite', 'data-testid': 'toast' });
+    private renderSeq = 0;
 
     constructor(session: Session, opts: ViewOptions = {}) {
         this.s = session;
@@ -32,214 +68,472 @@ export class HistoryView {
     }
 
     async start(): Promise<void> {
-        this.selected = this.s.repo.branches[MAIN] ?? null;
+        window.addEventListener('hashchange', () => { void this.render(); });
         await this.render();
     }
 
+    private go(hash: string): void {
+        if (location.hash === hash) { void this.render(); } else { location.hash = hash; }
+    }
+
+    private toastTimer: ReturnType<typeof setTimeout> | undefined;
+
     private say(text: string, kind: 'ok' | 'err' = 'ok'): void {
+        // 済んだ知らせは数秒で消す（GitLab の左下の知らせと同じ）。失敗は、次の操作まで残す
+        clearTimeout(this.toastTimer);
+        if (kind === 'ok' && !text.endsWith('…')) { this.toastTimer = setTimeout(() => { this.toast.className = 'toast'; }, 6000); }
         this.toast.textContent = text;
         this.toast.className = `toast toast-${kind} is-shown`;
         this.toast.setAttribute('role', kind === 'err' ? 'alert' : 'status');
     }
 
-    /** 操作を 1 つ行う。間は画面を止め、失敗したら知らせる。フォルダの許可が要るときは選んでもらってやり直す */
-    private async run(label: string, fn: () => Promise<string | void>): Promise<void> {
+    /** 操作を 1 つ行う。間は画面を止め、失敗したら知らせる。フォルダの許可が要るときは選んでもらってやり直す。next は終わったあとに開くページ */
+    private async run(label: string, fn: () => Promise<{ msg?: string; next?: string } | void>): Promise<void> {
         if (this.busy) { return; }
         this.busy = true;
         this.root.classList.add('is-busy');
         this.say(`${label}…`);
+        let next: string | undefined;
         try {
-            let msg: string | void;
+            let r: { msg?: string; next?: string } | void;
             try {
-                msg = await fn();
+                r = await fn();
             } catch (e) {
                 if (e instanceof NeedFolderAccessError && this.opts.grantFolder && (await this.opts.grantFolder())) {
-                    msg = await fn();
+                    r = await fn();
                 } else {
                     throw e;
                 }
             }
-            for (const r of this.s.lastRenamed) {
-                this.say(`ほかの人が同時にブランチ「${r.name}」を進めていたため、片方を「${r.movedTo}」として残しました。`, 'err');
+            next = r?.next;
+            for (const x of this.s.lastRenamed) {
+                this.say(`ほかの人が同時にブランチ「${x.name}」を進めていたため、片方を「${x.movedTo}」として残しました。`, 'err');
             }
-            if (this.s.lastRenamed.length === 0) { this.say(msg || `${label}ました`); }
+            if (this.s.lastRenamed.length === 0) { this.say(r?.msg || `${label}ました`); }
         } catch (e) {
             this.say(e instanceof Error ? e.message : String(e), 'err');
         } finally {
             this.busy = false;
             this.root.classList.remove('is-busy');
-            await this.render();
+            if (next) { this.go(next); } else { await this.render(); }
         }
     }
+
+    /** ブランチの名前か版の ID を、版の ID にする */
+    private resolve(ref: string | undefined): string | null {
+        if (!ref) { return null; }
+        const repo = this.s.repo;
+        if (own(repo.branches, ref)) { return repo.branches[ref]; }
+        if (own(repo.commits, ref)) { return ref; }
+        return null;
+    }
+
+    private sortedBranches(): string[] {
+        return Object.keys(this.s.repo.branches).sort((a, b) => (a === MAIN ? -1 : b === MAIN ? 1 : a.localeCompare(b)));
+    }
+
+    // ---- 枠（左のメニュー・パンくず） ----
 
     private async render(): Promise<void> {
+        const seq = ++this.renderSeq;
+        const route = parseRoute(location.hash);
         const st = await this.s.status().catch(() => null);
-        const repo = this.s.repo;
-        const hasCommits = Object.keys(repo.commits).length > 0;
-        if (this.selected && !own(repo.commits, this.selected)) { this.selected = repo.branches[MAIN] ?? null; }
-        clear(this.root);
-        const file = this.s.file;
-        const header = h('header', { class: 'top' },
-            h('div', { class: 'brand' }, 'verEve', h('span', { class: 'brand-sub' }, 'Drive の版とブランチ')),
-            h('div', { class: 'file' },
-                h('span', { class: 'file-name', 'data-testid': 'file-name' }, file.name),
-                file.webViewLink && file.webViewLink !== '#' ? h('a', { href: file.webViewLink, target: '_blank', rel: 'noopener', class: 'link' }, 'Drive で開く') : null),
-            st ? h('div', { class: `status ${st.recorded ? 'status-ok' : 'status-warn'}`, 'data-testid': 'status' },
-                st.recorded ? 'Drive の今の版は記録済み' : hasCommits ? 'Drive に記録していない変更があります' : 'まだ記録がありません') : null);
-        const toolbar = h('div', { class: 'toolbar' });
+        const hasCommits = Object.keys(this.s.repo.commits).length > 0;
+        let content: HTMLElement;
+        let crumb: string;
         if (!hasCommits) {
-            toolbar.append(
-                h('button', { class: 'btn btn-primary', 'data-testid': 'import', onclick: () => this.run('Drive に残っている版を取り込み', async () => {
-                    const r = await this.s.importRevisions((d, t, what) => this.say(`${what}（${d}/${t}）`));
-                    this.selected = this.s.repo.branches[MAIN] ?? null;
-                    return `Drive に残っていた版を ${r.imported} 個取り込みました${r.skipped ? `（${r.skipped} 個は読めませんでした）` : ''}`;
-                }) }, 'Drive に残っている版を取り込む'),
-                h('span', { class: 'hint' }, 'Drive はふつう 30 日分の版を残しています。取り込んだ版は、それより古くなっても消えません。'));
+            content = this.emptyPage();
+            crumb = '概要';
         } else {
-            toolbar.append(
-                h('button', { class: 'btn btn-primary', 'data-testid': 'record', disabled: !!st?.recorded, onclick: () => this.recordNow() }, 'Drive の今の版を記録'),
-                h('button', { class: 'btn', 'data-testid': 'new-branch', onclick: () => this.newBranch(this.selected ?? repo.branches[MAIN]) }, 'ブランチを作る'),
-                this.uploadControl(),
-                this.opts.demoEdit ? h('button', { class: 'btn btn-ghost', 'data-testid': 'demo-edit', onclick: () => this.demoUpload() }, '見本の編集を上げる') : '');
+            try {
+                [content, crumb] = await this.page(route, st);
+            } catch (e) {
+                content = h('div', { class: 'alert alert-danger', role: 'alert' }, e instanceof Error ? e.message : String(e));
+                crumb = 'エラー';
+            }
         }
-        const main = h('main', { class: 'body' });
-        if (hasCommits) {
-            const graph = renderGraph(repo, this.selected, (id) => { this.selected = id; this.compareWith = null; void this.render(); });
-            main.append(h('section', { class: 'pane pane-graph', 'aria-label': '版とブランチの図' }, graph));
-            main.append(h('section', { class: 'pane pane-detail', 'aria-label': '選んだ版', 'data-testid': 'detail' }, await this.detail()));
-        } else {
-            main.append(h('section', { class: 'empty' },
-                h('h2', {}, 'このファイルの履歴を始めましょう'),
-                h('p', {}, 'ファイル名に v1・v2 を付けなくても、版を残し、ブランチを分け、前の版にさかのぼれます。'),
-                h('p', {}, '履歴は、このファイルと同じフォルダの「.vereve」フォルダに置きます。中身は Google と、あなたのパソコンの外には出ません。')));
-        }
+        if (seq !== this.renderSeq) { return; } // 後から始めた描画が先に終わった
+        clear(this.root);
+        this.root.append(this.sidebar(route, hasCommits), h('div', { class: 'main' }, this.topbar(crumb, st, hasCommits), this.alerts(st, hasCommits), h('div', { class: 'content' }, content)), this.toast);
+    }
+
+    private sidebar(route: Route, hasCommits: boolean): HTMLElement {
+        const file = this.s.file;
+        const repo = this.s.repo;
+        const item = (page: Route['page'], to: string, ic: Parameters<typeof icon>[0], label: string, count?: number) =>
+            h('a', { class: `nav-item${route.page === page || (page === 'commits' && route.page === 'commit') ? ' is-active' : ''}`, href: to, 'data-testid': `nav-${page}`, 'aria-current': route.page === page ? 'page' : undefined },
+                icon(ic), h('span', {}, label), count !== undefined ? h('span', { class: 'count' }, String(count)) : null);
         const store = this.s.storage();
-        const footer = hasCommits ? h('footer', { class: 'foot', 'data-testid': 'storage' },
-            `層の合計 ${formatBytes(store.layers)}`,
-            h('span', { class: 'muted' }, `（Drive の版で丸ごと持つと ${formatBytes(store.whole)}・${Object.keys(repo.commits).length} 版）`)) : null;
-        // 読めなかった図の情報のファイルがあれば知らせる（そのファイルにしか無い版は見えていない）
-        const broken = this.s.unreadable.length
-            ? h('p', { class: 'err', role: 'alert', 'data-testid': 'unreadable' },
-                `読めなかった図の情報のファイルが ${this.s.unreadable.length} 個あります（${this.s.unreadable.map((u) => `${u.name}: ${u.reason}`).join(' / ')}）。そのファイルにしか無い版は表示されていません。`)
-            : null;
-        this.root.append(header, broken ?? '', toolbar, this.toast, main, footer ?? '');
+        return h('nav', { class: 'sidebar', 'aria-label': 'ページ' },
+            h('div', { class: 'brand' }, 'verEve', h('span', { class: 'brand-sub' }, 'Drive の版とブランチ')),
+            h('a', { class: 'project', href: '#/' },
+                h('span', { class: 'project-avatar', 'aria-hidden': 'true' }, [...file.name][0] ?? '?'),
+                h('span', { class: 'project-name', 'data-testid': 'file-name', title: file.name }, file.name)),
+            item('overview', '#/', 'overview', '概要'),
+            hasCommits ? h('div', { class: 'nav-group' },
+                h('div', { class: 'nav-group-title' }, 'リポジトリ'),
+                item('commits', href('commits', MAIN), 'commit', 'コミット', Object.keys(repo.commits).length),
+                item('branches', '#/branches', 'branch', 'ブランチ', Object.keys(repo.branches).length),
+                item('graph', '#/graph', 'graph', 'グラフ'),
+                item('compare', '#/compare', 'compare', '比較')) : null,
+            hasCommits ? h('div', { class: 'sidebar-foot', 'data-testid': 'storage', title: 'Drive の容量に数える量' },
+                icon('layers'), ` 層の合計 ${formatBytes(store.layers)}`,
+                h('div', { class: 'muted small' }, `Drive の版で丸ごと持つと ${formatBytes(store.whole)}・${Object.keys(repo.commits).length} 版`)) : null);
     }
 
-    private uploadControl(): HTMLElement {
-        const repo = this.s.repo;
-        const select = h('select', { class: 'select', 'aria-label': '上げる先のブランチ', 'data-testid': 'upload-branch' },
-            ...Object.keys(repo.branches).sort((a, b) => (a === MAIN ? -1 : b === MAIN ? 1 : a.localeCompare(b))).map((b) => h('option', { value: b }, branchLabel(b))));
-        const input = h('input', {
-            type: 'file', class: 'visually-hidden', 'data-testid': 'upload-input',
-            onchange: () => {
-                const f = input.files?.[0];
-                input.value = '';
-                if (f) { void this.upload(select.value, f); }
-            },
-        });
-        return h('span', { class: 'upload' },
-            h('button', { class: 'btn', onclick: () => input.click() }, '手元のファイルを上げる'), h('span', { class: 'muted' }, '先:'), select, input);
+    private topbar(crumb: string, st: DriveStatus | null, hasCommits: boolean): HTMLElement {
+        const file = this.s.file;
+        return h('header', { class: 'topbar' },
+            h('ol', { class: 'crumbs', 'aria-label': 'いまの場所' },
+                h('li', {}, icon('drive'), ' Google ドライブ'),
+                h('li', {}, h('a', { href: '#/' }, file.name)),
+                h('li', { 'aria-current': 'page' }, crumb)),
+            st ? h('span', { class: `badge ${st.recorded ? 'badge-success' : 'badge-warning'}`, 'data-testid': 'status' },
+                st.recorded ? 'Drive の今の版は記録済み' : hasCommits ? 'Drive に記録していない変更があります' : 'まだ記録がありません') : null,
+            file.webViewLink && file.webViewLink !== '#' ? h('a', { href: file.webViewLink, target: '_blank', rel: 'noopener', class: 'btn btn-sm' }, 'Drive で開く') : null);
     }
 
-    private recordNow(): void {
-        void (async () => {
-            const msg = await promptDialog('Drive の今の版を記録', 'この版の説明（あとで図に出ます）', '記録する', '');
-            if (msg === null) { return; }
-            await this.run('記録し', async () => {
-                const c = await this.s.record(msg);
-                if (c) { this.selected = c.id; return '記録しました'; }
-                return 'もう記録されています';
-            });
-        })();
-    }
-
-    private async upload(branch: string, f: File): Promise<void> {
-        if (f.name.split('.').pop()?.toLowerCase() !== this.s.file.name.split('.').pop()?.toLowerCase()) {
-            if (!(await confirmDialog('拡張子が違います', [`「${f.name}」を「${this.s.file.name}」の版として上げようとしています。よろしいですか。`], '上げる'))) { return; }
+    private alerts(st: DriveStatus | null, hasCommits: boolean): HTMLElement {
+        const box = h('div', { class: 'alerts' });
+        if (st && !st.recorded && hasCommits) {
+            box.append(h('div', { class: 'alert alert-warning' },
+                h('span', {}, 'Drive の画面で、記録していない変更があります。記録すると、コミットの一覧に入ります。'),
+                h('button', { class: 'btn btn-confirm btn-sm', 'data-testid': 'record', onclick: () => this.recordNow() }, 'Drive の今の版を記録')));
         }
-        const msg = await promptDialog(`「${branchLabel(branch)}」に上げる`, 'この版の説明', '上げる', f.name);
-        if (msg === null) { return; }
-        if (branch === MAIN && !(await confirmDialog('本線に上げる', ['本線に上げると、Drive のファイルの中身がこのファイルに変わります（今の中身は版として残ります）。'], '上げる'))) { return; }
-        const bytes = new Uint8Array(await f.arrayBuffer());
-        await this.run('上げ', async () => { const c = await this.s.commitFile(branch, bytes, msg); this.selected = c.id; });
-    }
-
-    private async demoUpload(): Promise<void> {
-        const branches = Object.keys(this.s.repo.branches).filter((b) => b !== MAIN);
-        const here = this.selected ? this.s.repo.commits[this.selected]?.branch : undefined;
-        const branch = here && branches.includes(here) ? here : branches[0];
-        if (!branch) { this.say('先に「ブランチを作る」で、見本の編集を上げるブランチを作ってください。', 'err'); return; }
-        this.demoCount++;
-        const n = this.demoCount;
-        await this.run('見本の編集を上げ', async () => { const c = await this.s.commitFile(branch, this.opts.demoEdit!(n), `案 ${n}: 6 月の売上を見直す`); this.selected = c.id; });
-    }
-
-    private newBranch(at: string | null | undefined): void {
-        if (!at) { return; }
-        void (async () => {
-            const name = await promptDialog('ブランチを作る', `${at.slice(0, 7)} の版から分けます。ブランチの名前`, '作る', '');
-            if (name === null) { return; }
-            await this.run('ブランチを作り', async () => { await this.s.createBranch(name, at); return `ブランチ「${name}」を作りました。「手元のファイルを上げる」で、このブランチに版を足せます。`; });
-        })();
-    }
-
-    private async detail(): Promise<HTMLElement> {
-        if (!this.selected) { return h('p', {}, '版を選んでください'); }
-        const c = this.s.commit(this.selected);
-        const repo = this.s.repo;
-        const headsHere = Object.entries(repo.branches).filter(([, id]) => id === c.id).map(([b]) => b);
-        const isMainHead = repo.branches[MAIN] === c.id;
-        const box = h('div', { class: 'detail' });
-        box.append(
-            h('h2', { class: 'detail-title' }, c.message),
-            h('dl', { class: 'props' },
-                h('dt', {}, '版'), h('dd', {}, h('code', {}, c.id.slice(0, 7)), ` ${KIND_LABEL[c.kind]}`),
-                h('dt', {}, '作った人'), h('dd', {}, c.author),
-                h('dt', {}, '日時'), h('dd', {}, formatTime(c.time)),
-                h('dt', {}, 'ブランチ'), h('dd', {}, headsHere.length ? headsHere.map(branchLabel).join('、') + '（の先頭）' : branchLabel(c.branch)),
-                h('dt', {}, '大きさ'), h('dd', {}, formatBytes(c.size)),
-                h('dt', {}, 'この版の層'), h('dd', { 'data-testid': 'layer-size' }, c.added === 0 ? '0（前の層の部品だけで組み立てられます）' : `${formatBytes(c.added)}（ファイル全体の ${((c.added / Math.max(1, c.size)) * 100).toFixed(c.added / c.size < 0.01 ? 2 : 0)}%）`)));
-        const actions = h('div', { class: 'actions' },
-            h('button', { class: 'btn', 'data-testid': 'download', onclick: () => this.download(c) }, '取り出す（ダウンロード）'),
-            !isMainHead ? h('button', { class: 'btn', 'data-testid': 'restore', onclick: () => this.restore(c) }, 'この版に戻す') : null,
-            h('button', { class: 'btn', onclick: () => this.newBranch(c.id) }, 'ここからブランチを作る'),
-            ...headsHere.filter((b) => b !== MAIN).map((b) => h('button', { class: 'btn btn-primary', 'data-testid': 'adopt', onclick: () => this.adopt(b) }, `「${b}」を本線に採用`)));
-        box.append(actions);
-        // 比べる
-        const others = Object.values(repo.commits).filter((x) => x.id !== c.id).sort((a, b) => b.time.localeCompare(a.time));
-        const base = this.compareWith ?? c.parents[0] ?? null;
-        const sel = h('select', { class: 'select', 'data-testid': 'compare', onchange: () => { this.compareWith = sel.value || null; void this.render(); } },
-            h('option', { value: '' }, c.parents[0] ? '1 つ前の版' : '（比べる版なし）'),
-            ...others.map((o) => h('option', { value: o.id, selected: this.compareWith === o.id }, `${o.id.slice(0, 7)} ${o.message.slice(0, 30)}（${formatTime(o.time)}）`)));
-        box.append(h('div', { class: 'compare' }, h('h3', {}, '比べる'), h('label', { class: 'muted' }, '相手: ', sel)));
-        try {
-            const d = await this.s.diff(c.id, base ?? undefined);
-            box.append(this.diffTable(d.rows, !!d.base));
-        } catch (e) {
-            box.append(h('p', { class: 'err' }, `比べられませんでした: ${e instanceof Error ? e.message : String(e)}`));
+        // 読めなかった図の情報のファイルがあれば知らせる（そのファイルにしか無い版は見えていない）
+        if (this.s.unreadable.length) {
+            box.append(h('div', { class: 'alert alert-danger', role: 'alert', 'data-testid': 'unreadable' },
+                `読めなかった図の情報のファイルが ${this.s.unreadable.length} 個あります（${this.s.unreadable.map((u) => `${u.name}: ${u.reason}`).join(' / ')}）。そのファイルにしか無い版は表示されていません。`));
         }
         return box;
     }
 
-    private diffTable(rows: DiffRow[], hasBase: boolean): HTMLElement {
-        const changed = rows.filter((r) => r.state !== 'same');
-        const same = rows.filter((r) => r.state === 'same');
-        const row = (r: DiffRow) => h('tr', { class: `st-${r.state}`, 'data-testid': 'diff-row' },
-            h('td', {}, h('span', { class: `badge badge-${r.state}` }, STATE_LABEL[r.state])),
-            h('td', { title: r.name }, r.label),
-            h('td', { class: 'num' }, r.before !== undefined ? formatBytes(r.before) : '—'),
-            h('td', { class: 'num' }, r.after !== undefined ? formatBytes(r.after) : '—'));
-        const table = h('table', { class: 'diff' },
-            h('thead', {}, h('tr', {}, h('th', {}, ''), h('th', {}, '部品'), h('th', { class: 'num' }, '前'), h('th', { class: 'num' }, '後'))),
-            h('tbody', {}, ...(hasBase ? changed : rows).map(row)));
-        const wrap = h('div', {}, table);
-        if (hasBase && changed.length === 0) { wrap.prepend(h('p', { class: 'muted' }, '中身は同じです。')); }
-        if (hasBase && same.length) {
-            wrap.append(h('details', { class: 'same' }, h('summary', {}, `変わらなかった部品 ${same.length} 個（層に入れていません）`),
-                h('table', { class: 'diff' }, h('tbody', {}, ...same.map(row)))));
+    private async page(route: Route, st: DriveStatus | null): Promise<[HTMLElement, string]> {
+        switch (route.page) {
+            case 'overview': return [await this.overviewPage(route.ref, st), '概要'];
+            case 'commits': return [this.commitsPage(route.ref), 'コミット'];
+            case 'commit': return [await this.commitPage(route.id, route.base), `コミット ${route.id.slice(0, 8)}`];
+            case 'branches': return [this.branchesPage(), 'ブランチ'];
+            case 'graph': return [this.graphPage(), 'グラフ'];
+            case 'compare': return [await this.comparePage(route.from, route.to), '比較'];
         }
-        wrap.append(h('p', { class: 'muted small' }, 'セルの値・段落の文字の違いは、次の段で出します（いまは、どの部品が変わったかまで）。'));
+    }
+
+    // ---- ページ ----
+
+    private emptyPage(): HTMLElement {
+        return h('section', { class: 'empty-state' },
+            h('div', { class: 'empty-icon', 'aria-hidden': 'true' }, icon('commit', 40)),
+            h('h1', {}, 'このファイルには、まだ履歴がありません'),
+            h('p', {}, 'ファイル名に v1・v2 を付けなくても、版を残し、ブランチを分け、前の版にさかのぼれます。'),
+            h('p', { class: 'muted' }, '履歴は、このファイルと同じフォルダの「.vereve」フォルダに置きます。中身は Google と、あなたのパソコンの外には出ません。'),
+            h('button', { class: 'btn btn-confirm', 'data-testid': 'import', onclick: () => this.run('Drive に残っている版を取り込み', async () => {
+                const r = await this.s.importRevisions((d, t, what) => this.say(`${what}（${d}/${t}）`));
+                return { msg: `Drive に残っていた版を ${r.imported} 個取り込みました${r.skipped ? `（${r.skipped} 個は読めませんでした）` : ''}`, next: '#/' };
+            }) }, 'Drive に残っている版を取り込む'),
+            h('p', { class: 'muted small' }, 'Drive はふつう 30 日分の版を残しています。取り込んだ版は、それより古くなっても消えません。'));
+    }
+
+    /** ブランチを選ぶ箱（GitLab の左上のブランチの切り替え） */
+    private refSelect(current: string, onchange: (ref: string) => void, testid: string, allowCommit = true): HTMLElement {
+        const sel = h('select', { class: 'select ref-select', 'aria-label': 'ブランチ', 'data-testid': testid, onchange: () => onchange(sel.value) },
+            ...this.sortedBranches().map((b) => h('option', { value: b, selected: b === current }, branchLabel(b))),
+            allowCommit && !own(this.s.repo.branches, current) && own(this.s.repo.commits, current) ? h('option', { value: current, selected: true }, `版 ${current.slice(0, 8)}`) : null);
+        return h('span', { class: 'ref' }, icon('branch'), sel);
+    }
+
+    /** 最後のコミットの箱（GitLab の概要の上の箱） */
+    private lastCommitBox(c: Commit): HTMLElement {
+        return h('div', { class: 'card last-commit' },
+            avatar(c.author, 32),
+            h('div', { class: 'lc-body' },
+                h('a', { class: 'commit-title', href: href('commit', c.id) }, c.message),
+                h('div', { class: 'muted small' }, h('strong', {}, c.author), ' が ', timeAgo(c.time), ' に作成 · ', KIND_LABEL[c.kind])),
+            h('a', { class: 'sha-btn', href: href('commit', c.id), title: c.id }, c.id.slice(0, 8)));
+    }
+
+    private async overviewPage(ref: string, st: DriveStatus | null): Promise<HTMLElement> {
+        const id = this.resolve(ref);
+        if (!id) { throw new Error(`「${ref}」というブランチ・版はありません`); }
+        const c = this.s.commit(id);
+        const repo = this.s.repo;
+        const rows = await this.s.tree(id);
+        const head = h('div', { class: 'project-head' },
+            h('span', { class: 'project-avatar project-avatar-lg', 'aria-hidden': 'true' }, [...this.s.file.name][0] ?? '?'),
+            h('div', {},
+                h('h1', {}, this.s.file.name),
+                h('div', { class: 'stats' },
+                    h('a', { href: href('commits', MAIN) }, icon('commit'), ` ${Object.keys(repo.commits).length} コミット`),
+                    h('a', { href: '#/branches' }, icon('branch'), ` ${Object.keys(repo.branches).length} ブランチ`),
+                    h('span', {}, icon('file'), ` ${formatBytes(c.size)}`),
+                    st?.file.modifiedTime ? h('span', { class: 'muted' }, 'Drive の更新 ', timeAgo(st.file.modifiedTime)) : null)));
+        const bar = h('div', { class: 'tree-bar' },
+            this.refSelect(ref, (r) => this.go(r === MAIN ? '#/' : href('tree', r)), 'tree-ref'),
+            h('span', { class: 'spacer' }),
+            h('a', { class: 'btn', href: href('commits', own(repo.branches, ref) ? ref : MAIN) }, '履歴'),
+            h('button', { class: 'btn', 'data-testid': 'download', onclick: () => this.download(c) }, icon('download'), ' 取り出す'),
+            dropdown('＋', [
+                { label: 'ファイルを上げる', testid: 'menu-upload', onclick: () => this.uploadDialog(own(repo.branches, ref) ? ref : MAIN) },
+                { label: '新しいブランチ', testid: 'menu-new-branch', onclick: () => this.newBranchDialog(id) },
+            ], { testid: 'plus-menu' }));
+        const table = h('table', { class: 'table tree' },
+            h('thead', {}, h('tr', {}, h('th', {}, '部品'), h('th', {}, '最後のコミット'), h('th', { class: 'num' }, '大きさ'), h('th', { class: 'num' }, '最後の更新'))),
+            h('tbody', {}, ...rows.map((r) => h('tr', { 'data-testid': 'tree-row' },
+                h('td', { title: r.name }, icon('file'), ' ', r.label),
+                h('td', {}, h('a', { class: 'muted-link', href: href('commit', r.last.id) }, r.last.message)),
+                h('td', { class: 'num' }, formatBytes(r.size)),
+                h('td', { class: 'num' }, timeAgo(r.last.time))))));
+        return h('div', {}, head, bar, this.lastCommitBox(c),
+            h('div', { class: 'card card-flush' }, table),
+            h('p', { class: 'muted small' }, 'Excel・Word・PowerPoint は中の部品（シート・本文・スライド・画像）ごとに、ほかの形式はファイル全体を 1 つの部品として扱います。'));
+    }
+
+    private commitsPage(ref: string): HTMLElement {
+        const id = this.resolve(ref);
+        if (!id) { throw new Error(`「${ref}」というブランチはありません`); }
+        const reach = ancestors(this.s.repo, id);
+        const list = orderCommits(this.s.repo).filter((c) => reach.has(c.id));
+        const out = h('div', {},
+            h('div', { class: 'page-head' }, h('h1', {}, 'コミット'), h('span', { class: 'spacer' }),
+                this.refSelect(ref, (r) => this.go(href('commits', r)), 'commits-ref', false)));
+        let day = '';
+        let group: HTMLElement | null = null;
+        for (const c of list) {
+            const d = new Date(c.time).toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' });
+            if (d !== day) {
+                day = d;
+                group = h('ul', { class: 'card card-flush commit-list' });
+                out.append(h('h2', { class: 'day' }, d, h('span', { class: 'muted' }, ` ${list.filter((x) => new Date(x.time).toLocaleDateString('ja-JP', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' }) === d).length} 件`)), group);
+            }
+            group!.append(this.commitRow(c));
+        }
+        return out;
+    }
+
+    private commitRow(c: Commit): HTMLElement {
+        const heads = Object.entries(this.s.repo.branches).filter(([, x]) => x === c.id).map(([b]) => b);
+        return h('li', { class: 'commit-row', 'data-testid': 'commit-row', 'data-id': c.id },
+            avatar(c.author, 32),
+            h('div', { class: 'cr-body' },
+                h('a', { class: 'commit-title', href: href('commit', c.id) }, c.message),
+                ...heads.map((b) => h('span', { class: `chip${b === MAIN ? ' chip-main' : ''}` }, branchLabel(b))),
+                h('div', { class: 'muted small' }, h('strong', {}, c.author), ' が ', timeAgo(c.time), ' に作成 · ', KIND_LABEL[c.kind],
+                    c.added ? h('span', { class: 'layer' }, ` · 層 +${formatBytes(c.added)}`) : h('span', {}, ' · 層 ±0'))),
+            h('div', { class: 'cr-actions' },
+                h('a', { class: 'sha-btn', href: href('commit', c.id), title: c.id }, c.id.slice(0, 8)),
+                h('a', { class: 'btn btn-icon', href: href('tree', c.id), title: 'この版の部品を見る', 'aria-label': 'この版の部品を見る' }, icon('file'))));
+    }
+
+    private async commitPage(id: string, baseArg?: string): Promise<HTMLElement> {
+        const c = this.s.commit(id);
+        const repo = this.s.repo;
+        const isMainHead = repo.branches[MAIN] === c.id;
+        const containing = this.sortedBranches().filter((b) => ancestors(repo, repo.branches[b]).has(c.id));
+        const heads = this.sortedBranches().filter((b) => repo.branches[b] === c.id);
+        const base = baseArg && own(repo.commits, baseArg) ? baseArg : c.parents[0];
+        const head = h('div', { class: 'page-head commit-head' },
+            h('div', {},
+                h('span', { class: 'muted' }, 'コミット '), h('code', { class: 'sha-full', title: c.id }, c.id.slice(0, 8)),
+                h('span', { class: 'muted' }, ' 作成: '), avatar(c.author, 20), ' ', h('strong', {}, c.author), ' ', h('span', { class: 'muted' }, timeAgo(c.time))),
+            h('span', { class: 'spacer' }),
+            h('a', { class: 'btn', href: href('tree', c.id) }, '部品を見る'),
+            dropdown('操作', [
+                { label: '取り出す（ダウンロード）', testid: 'download', onclick: () => this.download(c) },
+                !isMainHead ? { label: 'この版に戻す', testid: 'restore', onclick: () => this.restore(c) } : null,
+                { label: 'ここからブランチを作る', testid: 'branch-here', onclick: () => this.newBranchDialog(c.id) },
+                ...heads.filter((b) => b !== MAIN).map((b) => ({ label: `「${b}」を本線に採用`, testid: 'adopt-here', onclick: () => this.adopt(b) })),
+            ], { testid: 'commit-options' }));
+        const info = h('div', { class: 'card commit-box', 'data-testid': 'detail' },
+            h('h1', { class: 'commit-message' }, c.message),
+            h('dl', { class: 'props' },
+                h('dt', {}, '親'), h('dd', {}, ...(c.parents.length ? c.parents.flatMap((p, i) => [i ? ' + ' : '', h('a', { class: 'sha-link', href: href('commit', p) }, p.slice(0, 8))]) : ['（最初の版）'])),
+                h('dt', {}, '種類'), h('dd', {}, KIND_LABEL[c.kind]),
+                h('dt', {}, '含まれるブランチ'), h('dd', {}, ...containing.map((b) => h('a', { class: `chip${b === MAIN ? ' chip-main' : ''}`, href: href('commits', b) }, branchLabel(b)))),
+                h('dt', {}, '日時'), h('dd', {}, formatTime(c.time)),
+                h('dt', {}, '大きさ'), h('dd', {}, formatBytes(c.size)),
+                h('dt', {}, 'この版の層'), h('dd', { 'data-testid': 'layer-size' }, c.added === 0 ? '0（前の層の部品だけで組み立てられます）' : `${formatBytes(c.added)}（ファイル全体の ${((c.added / Math.max(1, c.size)) * 100).toFixed(c.added / c.size < 0.01 ? 2 : 0)}%）`)));
+        const others = Object.values(repo.commits).filter((x) => x.id !== c.id).sort((a, b) => b.time.localeCompare(a.time));
+        const sel = h('select', { class: 'select', 'data-testid': 'compare', onchange: () => this.go(sel.value ? href('commit', c.id, sel.value) : href('commit', c.id)) },
+            h('option', { value: '' }, c.parents[0] ? '1 つ前の版' : '（比べる版なし）'),
+            ...others.map((o) => h('option', { value: o.id, selected: baseArg === o.id }, `${o.id.slice(0, 8)} ${o.message.slice(0, 30)}（${formatTime(o.time)}）`)));
+        const d = await this.s.diff(c.id, base);
+        const stack = await this.s.layerStack(c.id);
+        const layers = h('details', { class: 'card layer-stack', 'data-testid': 'layer-stack' },
+            h('summary', {}, icon('layers'), ` 層の重なり: ${stack.length} 枚の層から組み立てる`),
+            h('p', { class: 'muted small' }, 'OverlayFS と同じ考え方です。書いた層は二度と変えず（下の層）、版ごとに変わった部品だけを新しい層（上の層）に足し、重ねて 1 つのファイルに見せます。上が新しい層。'),
+            h('table', { class: 'table' },
+                h('thead', {}, h('tr', {}, h('th', {}, '層'), h('th', {}, '作った版'), h('th', { class: 'num' }, 'この版が読む量'), h('th', { class: 'num' }, '層の大きさ'))),
+                h('tbody', {}, ...stack.map((l) => h('tr', {},
+                    h('td', {}, h('code', {}, l.layerId.slice(0, 8)), l.by?.id === c.id ? h('span', { class: 'badge badge-info' }, 'この版の層') : null),
+                    h('td', {}, l.by ? h('a', { class: 'muted-link', href: href('commit', l.by.id) }, `${l.by.id.slice(0, 8)} ${l.by.message}`) : '—'),
+                    h('td', { class: 'num' }, formatBytes(l.bytes)),
+                    h('td', { class: 'num' }, formatBytes(l.layerBytes)))))));
+        return h('div', {}, head, info, layers,
+            h('div', { class: 'diff-bar' }, h('label', { class: 'muted' }, '比べる相手: ', sel)),
+            this.diffView(d.rows, !!d.base));
+    }
+
+    /** 差分（GitLab の「N 個のファイルを変更」と、左のファイルの木・右のファイルごとの見出し） */
+    private diffView(rows: DiffRow[], hasBase: boolean): HTMLElement {
+        const changed = hasBase ? rows.filter((r) => r.state !== 'same') : rows;
+        const same = hasBase ? rows.filter((r) => r.state === 'same') : [];
+        let plus = 0;
+        let minus = 0;
+        for (const r of changed) {
+            const delta = (r.after ?? 0) - (r.before ?? 0);
+            if (delta > 0) { plus += delta; } else { minus -= delta; }
+        }
+        const summary = h('div', { class: 'diff-summary' },
+            hasBase ? `${changed.length} 個の部品を変更` : `最初の版: ${rows.length} 個の部品`,
+            hasBase && plus ? h('span', { class: 'plus' }, ` +${formatBytes(plus)}`) : null,
+            hasBase && minus ? h('span', { class: 'minus' }, ` −${formatBytes(minus)}`) : null,
+            hasBase && !plus && !minus && changed.length ? h('span', { class: 'muted' }, '（大きさは同じ）') : null);
+        const treeNav = h('ul', { class: 'diff-tree', 'aria-label': '変わった部品' },
+            ...changed.map((r, i) => h('li', {}, h('a', { href: `#diff-${i}`, onclick: (e: Event) => { e.preventDefault(); document.getElementById(`diff-${i}`)?.scrollIntoView({ block: 'start' }); } },
+                h('span', { class: `dot dot-${r.state}` }), r.label))));
+        const files = h('div', { class: 'diff-files' },
+            ...changed.map((r, i) => h('div', { class: `diff-file st-${r.state}`, id: `diff-${i}`, 'data-testid': 'diff-row' },
+                h('div', { class: 'diff-file-head' },
+                    icon('file'), h('span', { class: 'diff-file-name', title: r.name }, r.label),
+                    h('span', { class: `badge badge-${r.state}` }, STATE_LABEL[r.state]),
+                    h('span', { class: 'spacer' }),
+                    h('span', { class: 'num muted' }, `${r.before !== undefined ? formatBytes(r.before) : '—'} → ${r.after !== undefined ? formatBytes(r.after) : '—'}`)),
+                h('div', { class: 'diff-file-body muted small' }, h('code', {}, r.name),
+                    r.state === 'changed' ? ' の中身が変わりました。セルの値・段落の文字の違いは、次の段で出します。' : r.state === 'added' ? ' が増えました。' : r.state === 'removed' ? ' が消えました。' : ''))));
+        if (hasBase && changed.length === 0) { files.append(h('p', { class: 'muted' }, '中身は同じです。')); }
+        const wrap = h('div', { class: 'diff' }, summary, h('div', { class: 'diff-layout' }, treeNav, files));
+        if (same.length) {
+            wrap.append(h('details', { class: 'same' }, h('summary', {}, `変わらなかった部品 ${same.length} 個（層に入れていません）`),
+                h('ul', { class: 'same-list' }, ...same.map((r) => h('li', { class: 'st-same', 'data-testid': 'diff-row' }, r.label, h('span', { class: 'muted' }, ` ${formatBytes(r.after ?? 0)}`))))));
+        }
         return wrap;
+    }
+
+    private branchesPage(): HTMLElement {
+        const repo = this.s.repo;
+        const mainId = repo.branches[MAIN];
+        const list = h('ul', { class: 'card card-flush branch-list' });
+        for (const b of this.sortedBranches()) {
+            const c = this.s.commit(repo.branches[b]);
+            const ab = b === MAIN ? null : aheadBehind(repo, mainId, repo.branches[b]);
+            list.append(h('li', { class: 'branch-row', 'data-testid': 'branch-row', 'data-branch': b },
+                h('div', { class: 'br-body' },
+                    h('div', {}, icon('branch'), ' ', h('a', { class: 'branch-name', href: href('commits', b) }, b === MAIN ? MAIN : b),
+                        b === MAIN ? h('span', { class: 'badge badge-info' }, '本線 · Drive に見えている版') : null),
+                    h('div', { class: 'muted small' }, h('a', { class: 'sha-link', href: href('commit', c.id) }, c.id.slice(0, 8)), ' · ', c.message, ' · ', timeAgo(c.time))),
+                ab ? h('div', { class: 'ahead-behind', title: `本線より ${ab.behind} 版遅れ、${ab.ahead} 版進んでいます` },
+                    h('span', { class: 'behind' }, `${ab.behind}`), h('span', { class: 'sep' }, '|'), h('span', { class: 'ahead' }, `${ab.ahead}`)) : h('div', { class: 'ahead-behind' }),
+                h('div', { class: 'br-actions' },
+                    this.opts.demoEdit && b !== MAIN ? h('button', { class: 'btn btn-sm btn-dashed', 'data-testid': 'demo-edit', onclick: () => this.demoUpload(b) }, '見本の編集を上げる') : null,
+                    h('button', { class: 'btn btn-sm', 'data-testid': 'upload', onclick: () => this.uploadDialog(b) }, icon('upload'), ' 上げる'),
+                    b !== MAIN ? h('a', { class: 'btn btn-sm', href: href('compare', MAIN, b) }, '比較') : null,
+                    b !== MAIN && ab && ab.ahead > 0 ? h('button', { class: 'btn btn-sm btn-confirm', 'data-testid': 'adopt', onclick: () => this.adopt(b) }, icon('merge'), ' 本線に採用') : null)));
+        }
+        return h('div', {},
+            h('div', { class: 'page-head' }, h('h1', {}, 'ブランチ'), h('span', { class: 'spacer' }),
+                h('button', { class: 'btn btn-confirm', 'data-testid': 'new-branch', onclick: () => this.newBranchDialog(mainId) }, '新しいブランチ')),
+            h('p', { class: 'muted small' }, '数字は本線に対して「遅れている版 | 進んでいる版」。採用すると、Drive のファイルがそのブランチの中身になります（中身を混ぜることはしません）。'),
+            list);
+    }
+
+    private graphPage(): HTMLElement {
+        const graph = renderGraph(this.s.repo, null, (id) => this.go(href('commit', id)));
+        return h('div', {},
+            h('div', { class: 'page-head' }, h('h1', {}, 'グラフ')),
+            h('p', { class: 'muted small' }, '新しい版が上。線はブランチ、白抜きの点は採用（合流）。右端は、その版で新しく層に入れた量。'),
+            h('section', { class: 'card card-flush graph-card', 'aria-label': '版とブランチの図' }, graph));
+    }
+
+    private async comparePage(fromArg?: string, toArg?: string): Promise<HTMLElement> {
+        const repo = this.s.repo;
+        const fromRef = fromArg ?? MAIN;
+        const toRef = toArg ?? this.sortedBranches().find((b) => b !== MAIN) ?? MAIN;
+        const options = (cur: string) => [
+            ...this.sortedBranches().map((b) => h('option', { value: b, selected: b === cur }, `ブランチ ${branchLabel(b)}`)),
+            ...orderCommits(repo).map((c) => h('option', { value: c.id, selected: c.id === cur }, `${c.id.slice(0, 8)} ${c.message.slice(0, 30)}`)),
+        ];
+        const from = h('select', { class: 'select', 'data-testid': 'compare-from' }, ...options(fromRef));
+        const to = h('select', { class: 'select', 'data-testid': 'compare-to' }, ...options(toRef));
+        const out = h('div', {},
+            h('div', { class: 'page-head' }, h('h1', {}, '比較')),
+            h('p', { class: 'muted small' }, '2 つのブランチ・版の中身を、部品ごとに比べます。'),
+            h('div', { class: 'card compare-bar' },
+                h('label', {}, h('span', { class: 'muted' }, '元 '), from),
+                h('span', { class: 'muted' }, '…'),
+                h('label', {}, h('span', { class: 'muted' }, '先 '), to),
+                h('button', { class: 'btn btn-confirm', 'data-testid': 'compare-go', onclick: () => this.go(href('compare', from.value, to.value)) }, '比較')));
+        if (fromArg === undefined) { return out; }
+        const a = this.resolve(fromRef);
+        const b = this.resolve(toRef);
+        if (!a || !b) { throw new Error('比べるブランチ・版がありません'); }
+        const only = [...ancestors(repo, b)].filter((x) => !ancestors(repo, a).has(x)).map((x) => this.s.commit(x)).sort((x, y) => y.time.localeCompare(x.time));
+        const d = await this.s.diff(b, a);
+        out.append(
+            h('h2', { class: 'section-title' }, `コミット ${only.length} 件`),
+            only.length ? h('ul', { class: 'card card-flush commit-list' }, ...only.map((c) => this.commitRow(c))) : h('p', { class: 'muted' }, '先にだけある版はありません。'),
+            h('h2', { class: 'section-title' }, '変わった部品'),
+            this.diffView(d.rows, true));
+        return out;
+    }
+
+    // ---- 操作 ----
+
+    private recordNow(): void {
+        void (async () => {
+            const v = await formDialog('Drive の今の版を記録', [{ name: 'msg', label: 'コミットの説明（あとで一覧に出ます）', type: 'text', testid: 'prompt-input' }], '記録する');
+            if (!v) { return; }
+            await this.run('記録し', async () => {
+                const c = await this.s.record(String(v.msg));
+                return c ? { msg: '記録しました', next: href('commit', c.id) } : { msg: 'もう記録されています' };
+            });
+        })();
+    }
+
+    private uploadDialog(branch: string): void {
+        void (async () => {
+            const v = await formDialog('ファイルを上げる', [
+                { name: 'file', label: 'ファイル', type: 'file', testid: 'upload-input' },
+                { name: 'branch', label: '上げる先のブランチ', type: 'select', value: branch, testid: 'upload-branch', options: this.sortedBranches().map((b) => ({ value: b, label: branchLabel(b) })), help: '本線に上げると、Drive のファイルの中身がこのファイルに変わります（今の中身は版として残ります）。' },
+                { name: 'msg', label: 'コミットの説明', type: 'text', testid: 'upload-msg' },
+            ], '上げる', 'upload-dialog');
+            if (!v) { return; }
+            const f = v.file as File;
+            const target = String(v.branch);
+            if (f.name.split('.').pop()?.toLowerCase() !== this.s.file.name.split('.').pop()?.toLowerCase()) {
+                if (!(await confirmDialog('拡張子が違います', [`「${f.name}」を「${this.s.file.name}」の版として上げようとしています。よろしいですか。`], '上げる'))) { return; }
+            }
+            const bytes = new Uint8Array(await f.arrayBuffer());
+            await this.run('上げ', async () => {
+                const c = await this.s.commitFile(target, bytes, String(v.msg) || f.name);
+                return { next: href('commit', c.id) };
+            });
+        })();
+    }
+
+    private async demoUpload(branch: string): Promise<void> {
+        this.demoCount++;
+        const n = this.demoCount;
+        await this.run('見本の編集を上げ', async () => { await this.s.commitFile(branch, this.opts.demoEdit!(n), `案 ${n}: 6 月の売上を見直す`); });
+    }
+
+    private newBranchDialog(at: string | null | undefined): void {
+        if (!at) { return; }
+        void (async () => {
+            const repo = this.s.repo;
+            const v = await formDialog('新しいブランチ', [
+                { name: 'name', label: 'ブランチの名前', type: 'text', testid: 'prompt-input' },
+                { name: 'from', label: '作成元', type: 'select', value: at, testid: 'new-branch-from', options: [
+                    ...this.sortedBranches().map((b) => ({ value: repo.branches[b], label: `ブランチ ${branchLabel(b)}（${repo.branches[b].slice(0, 8)}）` })),
+                    ...(Object.values(repo.branches).includes(at) ? [] : [{ value: at, label: `版 ${at.slice(0, 8)}` }]),
+                ] },
+            ], 'ブランチを作る', 'new-branch-dialog');
+            if (!v || !v.name) { return; }
+            const name = String(v.name);
+            await this.run('ブランチを作り', async () => {
+                await this.s.createBranch(name, String(v.from));
+                return { msg: `ブランチ「${name}」を作りました。「上げる」で、このブランチに版を足せます。`, next: '#/branches' };
+            });
+        })();
     }
 
     private download(c: Commit): void {
@@ -254,7 +548,7 @@ export class HistoryView {
             a.click();
             a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 60_000);
-            return `「${name}」として取り出しました（Drive のファイルは変わりません）`;
+            return { msg: `「${name}」として取り出しました（Drive のファイルは変わりません）` };
         });
     }
 
@@ -266,7 +560,7 @@ export class HistoryView {
                 'Drive の画面で開いている人がいれば、その人の画面にも反映されます。',
             ], '戻す');
             if (!ok) { return; }
-            await this.run('戻し', async () => { const r = await this.s.restore(c.id); this.selected = r.id; return 'Drive のファイルを、選んだ版の中身にしました'; });
+            await this.run('戻し', async () => { const r = await this.s.restore(c.id); return { msg: 'Drive のファイルを、選んだ版の中身にしました', next: href('commit', r.id) }; });
         })();
     }
 
@@ -277,7 +571,7 @@ export class HistoryView {
                 '今の本線の中身は消えません。本線の 1 つ前の版として残ります。',
             ], '採用する');
             if (!ok) { return; }
-            await this.run('採用し', async () => { const r = await this.s.adopt(branch); this.selected = r.id; return `ブランチ「${branch}」を本線に採用しました`; });
+            await this.run('採用し', async () => { const r = await this.s.adopt(branch); return { msg: `ブランチ「${branch}」を本線に採用しました`, next: href('commit', r.id) }; });
         })();
     }
 }

@@ -1,14 +1,15 @@
 /**
- * Git Graph のような図: 左に線と点、右に 1 行ずつ版の説明。配置の計算は core/layout.ts。
+ * 版とブランチの図（GitLab の「リポジトリのグラフ」の位置づけ）: 左に線と点、右に 1 行ずつ版の説明。配置の計算は core/layout.ts。
  */
 import { layoutGraph } from '../core/layout.ts';
 import { MAIN, orderCommits, type Commit, type Repo } from '../core/repo.ts';
-import { formatBytes, formatTime, h, s } from './dom.ts';
+import { avatar, formatBytes, h, s, timeAgo } from './dom.ts';
 
 export const ROW = 40;
 const LANE = 20;
 const PAD = 14;
-const COLORS = ['#2f6fde', '#d9480f', '#2b8a3e', '#ae3ec9', '#e67700', '#0c8599', '#c2255c', '#5f3dc4'];
+// 線の色（本線は青。ほかは見分けやすい順）
+const COLORS = ['#1f75cb', '#c95d0a', '#108548', '#7b58cf', '#ab6100', '#0e7c86', '#c4255c', '#535158'];
 
 export const KIND_LABEL: Record<Commit['kind'], string> = {
     import: 'Drive の版',
@@ -19,7 +20,7 @@ export const KIND_LABEL: Record<Commit['kind'], string> = {
 };
 
 export function branchLabel(name: string): string {
-    return name === MAIN ? '本線（Drive の今の版）' : name;
+    return name === MAIN ? '本線' : name;
 }
 
 export function renderGraph(repo: Repo, selected: string | null, onSelect: (id: string) => void): HTMLElement {
@@ -48,7 +49,7 @@ export function renderGraph(repo: Repo, selected: string | null, onSelect: (id: 
         const c = repo.commits[n.id];
         const color = COLORS[n.col % COLORS.length];
         const isHead = heads.has(n.id);
-        svg.append(s('circle', { cx: x(n.col), cy: y(n.row), r: isHead ? 6 : 4.5, fill: c.parents.length > 1 ? '#fff' : color, stroke: color, 'stroke-width': c.parents.length > 1 ? 3 : 1.5 }));
+        svg.append(s('circle', { cx: x(n.col), cy: y(n.row), r: isHead ? 6 : 4.5, fill: c.parents.length > 1 ? 'var(--panel)' : color, stroke: color, 'stroke-width': c.parents.length > 1 ? 3 : 1.5 }));
     }
     const rows = h('div', { class: 'graph-rows', role: 'listbox', 'aria-label': '版の一覧（新しい順）' });
     for (const n of lay.nodes) {
@@ -62,10 +63,12 @@ export function renderGraph(repo: Repo, selected: string | null, onSelect: (id: 
             onkeydown: (e: Event) => { const k = (e as KeyboardEvent).key; if (k === 'Enter' || k === ' ') { e.preventDefault(); onSelect(n.id); } },
         },
             ...names.map((b) => h('span', { class: `chip${b === MAIN ? ' chip-main' : ''}`, 'data-testid': 'branch-chip' }, branchLabel(b))),
-            h('span', { class: 'kind' }, KIND_LABEL[c.kind]),
             h('span', { class: 'msg', title: c.message }, c.message),
+            h('span', { class: 'kind' }, KIND_LABEL[c.kind]),
+            avatar(c.author, 18),
             h('span', { class: 'meta' }, c.author),
-            h('span', { class: 'meta' }, formatTime(c.time)),
+            h('span', { class: 'meta' }, timeAgo(c.time)),
+            h('code', { class: 'sha' }, c.id.slice(0, 8)),
             h('span', { class: `layer${c.added === 0 ? ' layer-zero' : ''}`, title: 'この版で新しく層に入れた量' }, c.added === 0 ? '±0' : `+${formatBytes(c.added)}`)));
     }
     return h('div', { class: 'graph' }, svg, rows);

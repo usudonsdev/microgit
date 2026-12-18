@@ -223,3 +223,18 @@ test('取り込みが途中で止まってやり直しても、層を二重に�
     assert.equal((await d.drive.find({ vereveTarget: d.fileId })).length, layersBefore);
     assert.equal(Object.keys(b.repo.layers).length, layersBefore);
 });
+
+test('部品の一覧（最後に変えた版）と、層の重なり', async () => {
+    const { s } = await opened();
+    await s.importRevisions();
+    const head = s.repo.branches[MAIN];
+    const rows = await s.tree(head);
+    const commits = Object.values(s.repo.commits).sort((a, b) => a.time.localeCompare(b.time));
+    // 画像は最初の版から変わっていない
+    const img = rows.find((r) => r.label.startsWith('画像'))!;
+    assert.equal(img.last.id, commits[0].id);
+    assert.ok(rows.some((r) => r.last.id === head));
+    const stack = await s.layerStack(head);
+    assert.equal(stack[stack.length - 1].by!.id, commits[0].id, 'いちばん下は最初の版の層');
+    assert.equal(stack.reduce((n, l) => n + l.bytes, 0) > 2_000_000, true);
+});

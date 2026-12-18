@@ -154,6 +154,30 @@ export function isAncestor(repo: Repo, a: string, b: string): boolean {
     return false;
 }
 
+/** id から辿れるコミット全部（id を含む） */
+export function ancestors(repo: Repo, id: string): Set<string> {
+    const seen = new Set<string>();
+    const stack = [id];
+    while (stack.length) {
+        const x = stack.pop()!;
+        if (seen.has(x) || !own(repo.commits, x)) { continue; }
+        seen.add(x);
+        stack.push(...repo.commits[x].parents);
+    }
+    return seen;
+}
+
+/** ブランチ b が a より何版進み（ahead）、何版遅れているか（behind）。GitLab のブランチ一覧の「↑ ↓」 */
+export function aheadBehind(repo: Repo, a: string, b: string): { ahead: number; behind: number } {
+    const A = ancestors(repo, a);
+    const B = ancestors(repo, b);
+    let ahead = 0;
+    let behind = 0;
+    for (const x of B) { if (!A.has(x)) { ahead++; } }
+    for (const x of A) { if (!B.has(x)) { behind++; } }
+    return { ahead, behind };
+}
+
 export interface MergeResult {
     repo: Repo;
     /** 同じ名前のブランチが別々に進んでいたので、片方を別の名前で残したもの */
