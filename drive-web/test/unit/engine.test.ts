@@ -238,3 +238,23 @@ test('部品の一覧（最後に変えた版）と、層の重なり', async ()
     assert.equal(stack[stack.length - 1].by!.id, commits[0].id, 'いちばん下は最初の版の層');
     assert.equal(stack.reduce((n, l) => n + l.bytes, 0) > 2_000_000, true);
 });
+
+test('Excel のセルの差分: 変わったセルだけを、シートの名前と番地で出す', async () => {
+    const { s } = await opened();
+    await s.importRevisions();
+    const commits = Object.values(s.repo.commits).sort((a, b) => a.time.localeCompare(b.time));
+    // 2 版目: 6 月の売上 140 → 150、見込み → 上方修正。合計・前年差（共有の式）の値も変わる
+    const d = await s.cellDiff(commits[1].id);
+    const sales = d.find((x) => x.label === 'シート「売上」')!;
+    assert.deepEqual(sales.changes.map((c) => `${c.ref}:${c.before?.v}→${c.after?.v}`), ['B4:140→150', 'C4:見込み→上方修正', 'D4:40→50', 'B5:395→405']);
+    assert.equal(sales.changes[2].after!.f, 'B4-100', '共有の式を書き直す');
+    // 文字の表の番号がずれただけのシート（経費・メモ）は、XML は変わったが値は同じ
+    const costs = d.find((x) => x.label === 'シート「経費」');
+    assert.ok(!costs || costs.changes.length === 0);
+    // 4 版目: メモに 1 行足した
+    const d3 = await s.cellDiff(commits[3].id);
+    const memo = d3.find((x) => x.label === 'シート「メモ」')!;
+    assert.deepEqual(memo.changes.map((c) => `${c.ref}:${c.state}`), ['A3:added']);
+    // 最初の版は比べる相手が無い
+    assert.deepEqual(await s.cellDiff(commits[0].id), []);
+});

@@ -61,10 +61,14 @@ try {
     const rows = await page.locator('[data-testid=diff-row]:not(.st-same)').allTextContents();
     expect(rows.some((r) => r.includes('シート「経費」')), rows.join(' | '));
     expect(!rows.some((r) => r.includes('画像')), '画像は変わっていない');
+    // セルの差分: 外注費 30 → 45、合計（=SUM）137
+    const cells = await page.getByTestId('cell-row').allTextContents();
+    expect(cells.some((t) => t.startsWith('B3') && t.includes('30') && t.includes('45')), cells.join(' | '));
+    expect(cells.some((t) => t.startsWith('B5') && t.includes('=SUM(B2:B4)') && t.includes('137')), cells.join(' | '));
     const layer = await page.getByTestId('layer-size').textContent();
     expect(/KB|B（/.test(layer) && !layer.includes('MB'), layer);
     await shot('diff');
-    ok('コミットの差分が、シートの名前で出る。層は KB 単位');
+    ok('コミットの差分が、シートの名前とセルの番地で出る（式も）。層は KB 単位');
 
     await page.getByTestId('nav-branches').click();
     await page.getByTestId('new-branch').click();
@@ -77,6 +81,15 @@ try {
     await page.getByTestId('demo-edit').click();
     await waitIdle();
     const ab = await page.locator('[data-branch="案A 強気の見込み"] .ahead-behind').textContent();
+    // 2 回目の見本の編集は、経費に行を挿入した。挿入した行だけが「入れた」で、下の広告費は動いただけ（変わったにならない）
+    await page.locator('[data-branch="案A 強気の見込み"] .sha-link').click();
+    await page.getByTestId('row-note').waitFor();
+    const note = await page.getByTestId('row-note').textContent();
+    expect(note.includes('1 行挿入') && note.includes('4'), note);
+    const rowCells = await page.getByTestId('cell-row').allTextContents();
+    expect(!rowCells.some((t) => t.includes('広告費')), rowCells.join(' | '));
+    await shot('row-insert');
+    await page.getByTestId('nav-branches').click();
     expect(ab.replace(/\s/g, '') === '0|2', `進み・遅れ ${ab}`);
     await shot('branches');
     await page.getByTestId('nav-graph').click();

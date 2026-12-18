@@ -50,13 +50,14 @@ test('deflate の部品も展開できる', async () => {
 test('層: 1 シートだけ変えた版は、変わったシートと目次と目録だけを層に入れる', async () => {
     const { layers, reader } = store();
     const idx: ObjectIndex = new Map();
-    const v0 = makeXlsx(budgetSheets(0), IMG);
+    // 外注費の金額だけを変えた版（新しい文字は無いので、文字の表は変わらない）
+    const v0 = makeXlsx(budgetSheets(1), IMG);
     const l0 = await buildLayer(await decompose(v0), idx);
     layers.set(l0.layerId!, l0.bytes!);
     indexManifest(l0.manifest, idx, { hash: l0.manifestHash, layer: l0.layerId!, length: l0.manifestLength });
     assert.ok(l0.newBytes > IMG.length, '最初の層は全部入る');
 
-    const v1 = makeXlsx(budgetSheets(1), IMG);
+    const v1 = makeXlsx(budgetSheets(2), IMG);
     const l1 = await buildLayer(await decompose(v1), idx);
     layers.set(l1.layerId!, l1.bytes!);
     assert.ok(l1.newBytes < 10_000, `2 つ目の層は小さい（${l1.newBytes} バイト）`);
@@ -70,7 +71,7 @@ test('層: 1 シートだけ変えた版は、変わったシートと目次と�
 
     const d = diffManifests(m0, m1);
     const changed = d.filter((x) => x.state === 'changed').map((x) => x.name).sort();
-    assert.deepEqual(changed, [DIRECTORY_NAME, 'xl/worksheets/sheet1.xml']);
+    assert.deepEqual(changed, [DIRECTORY_NAME, 'xl/worksheets/sheet2.xml']);
     assert.equal(d.find((x) => x.name === 'xl/media/image1.png')!.state, 'same');
 });
 

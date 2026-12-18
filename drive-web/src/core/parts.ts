@@ -2,7 +2,7 @@
  * ZIP の部品の名前（xl/worksheets/sheet2.xml など）を、利用者から見た名前（シート「経費」など）に読み替える。
  * Excel・Word・PowerPoint（Office Open XML）の決まった置き場所だけを見る。読めなければ元の名前のまま。
  *
- * ここは「どの部品が変わったか」を利用者の言葉で出すまで。セルの値・段落の文字の差分は後の段（設計 §6 の段 1・2）。
+ * ここは「どの部品が変わったか」を利用者の言葉で出すまで。セルの値の差分は xlsx.ts（段 1）、段落の文字は後の段（段 2）。
  */
 import { inflateSegment } from './zip.ts';
 import { WHOLE_NAME, type Manifest, type SegmentRef } from './layers.ts';
@@ -29,7 +29,7 @@ function decodeXml(s: string): string {
     });
 }
 
-async function readXml(m: Manifest, name: string, read: Reader): Promise<string | null> {
+export async function readXml(m: Manifest, name: string, read: Reader): Promise<string | null> {
     const s = m.segments.find((x) => x.name === name);
     if (!s || s.method === undefined || s.dataStart === undefined || s.compressedSize === undefined) { return null; }
     try {

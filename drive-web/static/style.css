@@ -243,3 +243,24 @@ a.chip:hover { text-decoration: none; filter: brightness(.97); }
 .layer-stack summary { cursor: pointer; font-weight: 600; }
 .layer-stack .table { margin-top: 8px; font-size: 13px; }
 .layer-stack .badge-info { margin-left: 8px; }
+
+/* セルの差分（左右に並べる） */
+.cell-diff { padding: 0; }
+.cell-table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+.cell-table th, .cell-table td { padding: 4px 10px; border-bottom: 1px solid var(--line-soft); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+.cell-table thead th { background: var(--subtle); font-weight: 600; color: var(--muted); font-size: 12px; }
+.cell-table .cell-ref { width: 72px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); font-weight: 400; }
+.cell-table th:last-child, .cell-table td.cell-state { width: 84px; text-align: right; }
+.cell-changed .cell-before, .cell-removed .cell-before { background: var(--red-soft); }
+.cell-changed .cell-after, .cell-added .cell-after { background: var(--green-soft); }
+.cell-v { white-space: pre-wrap; }
+.cell-f { display: block; color: var(--muted); }
+.cell-s { display: block; font-size: 11px; color: var(--muted); }
+.badge-cell-changed { background: var(--orange-soft); color: var(--orange); }
+.badge-cell-added { background: var(--green-soft); color: var(--green); }
+.badge-cell-removed { background: var(--red-soft); color: var(--red); }
+.badge-cell-style { background: var(--line-soft); color: var(--muted); }
+.cell-more { padding: 6px 12px; margin: 0; }
+.cell-count { font-weight: 400; color: var(--muted); }
+.cell-moved { display: block; font-size: 11px; color: var(--muted); }
+.cell-rows { margin: 0; padding: 6px 12px; background: var(--blue-soft); color: var(--ink); }

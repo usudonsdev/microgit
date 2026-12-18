@@ -12,7 +12,8 @@
  *   #/graph                版とブランチの図
  *   #/compare/<元>/<先>     2 つの版の比較
  */
-import { NeedFolderAccessError, type DiffRow, type DriveStatus, type Session } from '../core/engine.ts';
+import { NeedFolderAccessError, type DiffRow, type DriveStatus, type Session, type SheetDiff } from '../core/engine.ts';
+import type { Cell, CellChange } from '../core/xlsx.ts';
 import { aheadBehind, ancestors, MAIN, orderCommits, own, type Commit } from '../core/repo.ts';
 import { branchLabel, KIND_LABEL, renderGraph } from './graph.ts';
 import { avatar, clear, confirmDialog, dropdown, formatBytes, formatTime, formDialog, h, timeAgo } from './dom.ts';
@@ -26,6 +27,9 @@ export interface ViewOptions {
 }
 
 const STATE_LABEL: Record<DiffRow['state'], string> = { added: '増えた', removed: '消えた', changed: '変わった', same: '同じ' };
+const CELL_LABEL: Record<CellChange['state'], string> = { added: '入れた', removed: '消した', changed: '変えた', style: '書式だけ' };
+/** 1 枚のシートで画面に出すセルの数の上限（それ以上は数だけ出す。取り出して Excel で見てもらう） */
+const CELL_LIMIT = 300;
 
 type Route =
     | { page: 'overview'; ref: string }
@@ -357,6 +361,7 @@ export class HistoryView {
             h('option', { value: '' }, c.parents[0] ? '1 つ前の版' : '（比べる版なし）'),
             ...others.map((o) => h('option', { value: o.id, selected: baseArg === o.id }, `${o.id.slice(0, 8)} ${o.message.slice(0, 30)}（${formatTime(o.time)}）`)));
         const d = await this.s.diff(c.id, base);
+        const sheets = d.base ? await this.s.cellDiff(c.id, base).catch(() => [] as SheetDiff[]) : [];
         const stack = await this.s.layerStack(c.id);
         const layers = h('details', { class: 'card layer-stack', 'data-testid': 'layer-stack' },
             h('summary', {}, icon('layers'), ` 層の重なり: ${stack.length} 枚の層から組み立てる`),
@@ -370,13 +375,17 @@ export class HistoryView {
                     h('td', { class: 'num' }, formatBytes(l.layerBytes)))))));
         return h('div', {}, head, info, layers,
             h('div', { class: 'diff-bar' }, h('label', { class: 'muted' }, '比べる相手: ', sel)),
-            this.diffView(d.rows, !!d.base));
+            this.diffView(d.rows, !!d.base, sheets));
     }
 
     /** 差分（GitLab の「N 個のファイルを変更」と、左のファイルの木・右のファイルごとの見出し） */
-    private diffView(rows: DiffRow[], hasBase: boolean): HTMLElement {
-        const changed = hasBase ? rows.filter((r) => r.state !== 'same') : rows;
-        const same = hasBase ? rows.filter((r) => r.state === 'same') : [];
+    private diffView(rows: DiffRow[], hasBase: boolean, sheets: SheetDiff[] = []): HTMLElement {
+        const cells = new Map(sheets.map((x) => [x.part, x]));
+        // 部品は同じでも、文字の表が変わってセルの値が変わったシートは「変わった」に出す
+        const shown = (r: DiffRow) => r.state !== 'same' || (cells.get(r.name)?.changes.length ?? 0) > 0;
+        const changed = hasBase ? rows.filter(shown) : rows;
+        const same = hasBase ? rows.filter((r) => !shown(r)) : [];
+        const cellCount = sheets.reduce((n, x) => n + x.changes.length, 0);
         let plus = 0;
         let minus = 0;
         for (const r of changed) {
@@ -387,7 +396,8 @@ export class HistoryView {
             hasBase ? `${changed.length} 個の部品を変更` : `最初の版: ${rows.length} 個の部品`,
             hasBase && plus ? h('span', { class: 'plus' }, ` +${formatBytes(plus)}`) : null,
             hasBase && minus ? h('span', { class: 'minus' }, ` −${formatBytes(minus)}`) : null,
-            hasBase && !plus && !minus && changed.length ? h('span', { class: 'muted' }, '（大きさは同じ）') : null);
+            hasBase && !plus && !minus && changed.length ? h('span', { class: 'muted' }, '（大きさは同じ）') : null,
+            sheets.length ? h('span', { class: 'cell-count', 'data-testid': 'cell-count' }, ` · セル ${cellCount} 個`) : null);
         const treeNav = h('ul', { class: 'diff-tree', 'aria-label': '変わった部品' },
             ...changed.map((r, i) => h('li', {}, h('a', { href: `#diff-${i}`, onclick: (e: Event) => { e.preventDefault(); document.getElementById(`diff-${i}`)?.scrollIntoView({ block: 'start' }); } },
                 h('span', { class: `dot dot-${r.state}` }), r.label))));
@@ -398,8 +408,8 @@ export class HistoryView {
                     h('span', { class: `badge badge-${r.state}` }, STATE_LABEL[r.state]),
                     h('span', { class: 'spacer' }),
                     h('span', { class: 'num muted' }, `${r.before !== undefined ? formatBytes(r.before) : '—'} → ${r.after !== undefined ? formatBytes(r.after) : '—'}`)),
-                h('div', { class: 'diff-file-body muted small' }, h('code', {}, r.name),
-                    r.state === 'changed' ? ' の中身が変わりました。セルの値・段落の文字の違いは、次の段で出します。' : r.state === 'added' ? ' が増えました。' : r.state === 'removed' ? ' が消えました。' : ''))));
+                cells.has(r.name) ? this.cellTable(cells.get(r.name)!) : h('div', { class: 'diff-file-body muted small' }, h('code', {}, r.name),
+                    r.state === 'changed' ? ' の中身が変わりました。中身の違いを出すのは、いまは Excel のセルだけです（Word・PowerPoint は次の段）。' : r.state === 'added' ? ' が増えました。' : r.state === 'removed' ? ' が消えました。' : ''))));
         if (hasBase && changed.length === 0) { files.append(h('p', { class: 'muted' }, '中身は同じです。')); }
         const wrap = h('div', { class: 'diff' }, summary, h('div', { class: 'diff-layout' }, treeNav, files));
         if (same.length) {
@@ -407,6 +417,32 @@ export class HistoryView {
                 h('ul', { class: 'same-list' }, ...same.map((r) => h('li', { class: 'st-same', 'data-testid': 'diff-row' }, r.label, h('span', { class: 'muted' }, ` ${formatBytes(r.after ?? 0)}`))))));
         }
         return wrap;
+    }
+
+    /** シート 1 枚のセルの差分（GitLab の左右に並べる差分の形: 番地 | 前 | 後） */
+    private cellTable(sd: SheetDiff): HTMLElement {
+        if (!sd.changes.length) {
+            return h('div', { class: 'diff-file-body muted small' }, 'セルの値・式・書式は同じです（文字の表の番号の並びなど、内部の書き方だけが変わりました）。');
+        }
+        const show = (c: Cell | undefined) => c && (c.v !== '' || c.f !== undefined)
+            ? h('div', {}, h('span', { class: 'cell-v' }, c.v === '' ? '（空）' : c.v), c.f !== undefined ? h('code', { class: 'cell-f' }, `=${c.f}`) : null, c.s ? h('span', { class: 'cell-s', title: '書式の番号（xl/styles.xml）' }, `書式 ${c.s}`) : null)
+            : h('span', { class: 'muted' }, c?.s ? `（空・書式 ${c.s}）` : '—');
+        const rows = sd.changes.slice(0, CELL_LIMIT).map((c) => h('tr', { class: `cell-row cell-${c.state}`, 'data-testid': 'cell-row' },
+            h('th', { scope: 'row', class: 'cell-ref', title: c.beforeRef ? `前の版では ${c.beforeRef}（行の挿入・削除で動いた）` : undefined }, c.beforeRef ? h('span', { class: 'cell-moved' }, `${c.beforeRef} →`) : null, c.ref),
+            h('td', { class: 'cell-before' }, show(c.before)),
+            h('td', { class: 'cell-after' }, show(c.after)),
+            h('td', { class: 'cell-state' }, h('span', { class: `badge badge-cell-${c.state}` }, CELL_LABEL[c.state]))));
+        const rowNote = [
+            sd.insertedRows.length ? `行を ${sd.insertedRows.length} 行挿入（${sd.insertedRows.slice(0, 5).join('・')}${sd.insertedRows.length > 5 ? ' ほか' : ''} 行目）` : '',
+            sd.deletedRows.length ? `行を ${sd.deletedRows.length} 行削除（前の版の ${sd.deletedRows.slice(0, 5).join('・')}${sd.deletedRows.length > 5 ? ' ほか' : ''} 行目）` : '',
+        ].filter(Boolean).join('、');
+        return h('div', { class: 'cell-diff' },
+            rowNote ? h('p', { class: 'cell-rows small', 'data-testid': 'row-note' }, `${rowNote}。それより下の行は中身で対応付けて比べています。`) : null,
+            h('table', { class: 'cell-table' },
+                h('thead', {}, h('tr', {}, h('th', { class: 'cell-ref' }, 'セル'), h('th', {}, '前'), h('th', {}, '後'), h('th', {}, ''))),
+                h('tbody', {}, ...rows)),
+            sd.changes.length > CELL_LIMIT ? h('p', { class: 'muted small cell-more' }, `ほか ${sd.changes.length - CELL_LIMIT} 個のセルが変わっています（全部は、取り出して Excel で見てください）。`) : null,
+            h('p', { class: 'muted small cell-more' }, '値は Excel が最後に保存したときの値です（ここでは計算し直しません）。日付は通し番号のまま出ます。'));
     }
 
     private branchesPage(): HTMLElement {
@@ -468,11 +504,12 @@ export class HistoryView {
         if (!a || !b) { throw new Error('比べるブランチ・版がありません'); }
         const only = [...ancestors(repo, b)].filter((x) => !ancestors(repo, a).has(x)).map((x) => this.s.commit(x)).sort((x, y) => y.time.localeCompare(x.time));
         const d = await this.s.diff(b, a);
+        const sheets = await this.s.cellDiff(b, a).catch(() => [] as SheetDiff[]);
         out.append(
             h('h2', { class: 'section-title' }, `コミット ${only.length} 件`),
             only.length ? h('ul', { class: 'card card-flush commit-list' }, ...only.map((c) => this.commitRow(c))) : h('p', { class: 'muted' }, '先にだけある版はありません。'),
             h('h2', { class: 'section-title' }, '変わった部品'),
-            this.diffView(d.rows, true));
+            this.diffView(d.rows, true, sheets));
         return out;
     }
 

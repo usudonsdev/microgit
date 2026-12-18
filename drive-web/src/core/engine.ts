@@ -20,10 +20,11 @@ import { isGoogleNative, type Drive, type DriveFile } from './drive.ts';
 import { sha256Hex, utf8, utf8d } from './hash.ts';
 import {
     buildLayer, decompose, diffManifests, indexManifest, materialize, parseLayerHeader, parseManifest, readSegment,
-    type LayerHeader, type Manifest, type ObjectIndex, type ObjectReader, type SegmentDiff,
+    type LayerHeader, type Manifest, type ObjectIndex, type ObjectReader, type SegmentDiff, type SegmentRef,
 } from './layers.ts';
 import { commitId, emptyRepo, isAncestor, MAIN, mergeRepo, own, parseRepo, validBranchName, type Commit, type CommitKind, type MergeResult, type Repo } from './repo.ts';
-import { labelParts } from './parts.ts';
+import { labelParts, readXml } from './parts.ts';
+import { diffSheet, parseSheet, parseSharedStrings, type CellChange } from './xlsx.ts';
 
 export interface ByteCache {
     get(key: string): Promise<Uint8Array | undefined>;
@@ -90,6 +91,19 @@ export interface LayerUse {
     /** この層を作った版（分からなければ null） */
     by: Commit | null;
 }
+
+/** Excel のシート 1 枚のセルの差分 */
+export interface SheetDiff {
+    /** ZIP の中の部品の名前（xl/worksheets/sheet2.xml） */
+    part: string;
+    label: string;
+    changes: CellChange[];
+    insertedRows: number[];
+    deletedRows: number[];
+}
+
+const SHEET_PART = /^xl\/worksheets\/[^/]+\.xml$/;
+const SST_PART = 'xl/sharedStrings.xml';
 
 export interface DiffRow extends SegmentDiff {
     label: string;
@@ -573,6 +587,40 @@ export class Session {
         }
         const out: LayerUse[] = [...use].map(([layerId, bytes]) => ({ layerId, bytes, by: maker.get(layerId) ?? null, layerBytes: own(this.repo.layers, layerId) ? this.repo.layers[layerId].bytes : 0 }));
         return out.sort((a, b) => (b.by?.time ?? '').localeCompare(a.by?.time ?? ''));
+    }
+
+    /**
+     * Excel のセルの差分（設計 §5.1）。シートの XML が変わったものと、文字の表が変わったときはすべてのシートを比べる
+     * （文字の表の中身だけが変わると、シートの XML は同じでも値が変わるため）。Excel でなければ空。
+     */
+    async cellDiff(id: string, base?: string): Promise<SheetDiff[]> {
+        const c = this.commit(id);
+        const b = base ?? c.parents[0];
+        if (!b) { return []; }
+        const after = await this.manifestOf(c.id);
+        const before = await this.manifestOf(b);
+        if (after.kind !== 'zip' && before.kind !== 'zip') { return []; }
+        const read = (x: SegmentRef) => readSegment(x, this.reader);
+        const sha = (m: Manifest) => new Map(m.segments.map((x) => [x.name, x.sha256]));
+        const sa = sha(after);
+        const sb = sha(before);
+        const sheets = [...new Set([...sa.keys(), ...sb.keys()])].filter((n) => SHEET_PART.test(n));
+        if (!sheets.length) { return []; }
+        const sstChanged = sa.get(SST_PART) !== sb.get(SST_PART);
+        const todo = sheets.filter((n) => sstChanged || sa.get(n) !== sb.get(n));
+        if (!todo.length) { return []; }
+        const sstOf = async (m: Manifest) => { const x = await readXml(m, SST_PART, read); return x ? parseSharedStrings(x) : []; };
+        const [sstA, sstB] = await Promise.all([sstOf(after), sstOf(before)]);
+        const labels = await labelParts(after, before, read);
+        const out: SheetDiff[] = [];
+        for (const part of todo) {
+            const [xa, xb] = await Promise.all([sa.has(part) ? readXml(after, part, read) : null, sb.has(part) ? readXml(before, part, read) : null]);
+            const d = diffSheet(xb !== null ? parseSheet(xb, sstB) : null, xa !== null ? parseSheet(xa, sstA) : null);
+            // XML は変わらず値も変わらないシート（文字の表が変わったときに見ただけ）は出さない
+            if (!d.changes.length && sa.get(part) === sb.get(part)) { continue; }
+            out.push({ part, label: labels.get(part) ?? part, ...d });
+        }
+        return out;
     }
 
     /** 層の合計（Drive の容量に数える量。記事と画面の「丸ごと持つ場合との比べ」） */

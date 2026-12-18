@@ -17,7 +17,7 @@ Google ドライブの画面の「アプリで開く」から開き、ファイ�
 | `npm run serve` | 作って `http://localhost:8787/` で出す。`?demo=1` で見本 |
 | `npm run lint` | 型の確認と構成の確認（`innerHTML` などを使っていないか） |
 | `npm test` | 単体試験（Node が `.ts` の型を取り除いてそのまま動かす。`test/unit/`） |
-| `npm run e2e` | 見本を Chromium で通す（取り込み・差分・ブランチ・採用・戻す・取り出し）。画面写真は `.e2e-shots/` |
+| `npm run e2e` | 見本を Chromium で通す（取り込み・部品とセルの差分・行の挿入・ブランチ・比較・採用・戻す・取り出し）。画面写真は `.e2e-shots/` |
 
 ## 配置
 
@@ -29,6 +29,7 @@ src/
     layers.ts    部品とチャンク → 目録と層。組み立て（SHA-256 で確かめる）・部品ごとの差分
     repo.ts      図の情報（コミット・ブランチ・層の置き場所）、同時に書いたときの混ぜ方
     layout.ts    Git Graph のような図の配置
+    xlsx.ts      Excel のセルの差分（文字の表・共有の式・行の対応付け）
     parts.ts     ZIP の部品の名前 → 利用者の名前（シート「経費」・スライド 3）
     engine.ts    1 つのファイルの履歴の操作（取り込む・記録・ブランチ・上げる・戻す・採用・取り出す・比べる）
     drive.ts     Drive の口。fakeDrive.ts はメモリの上の Drive（見本と試験）
