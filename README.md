@@ -95,6 +95,13 @@ OverlayFS は Linux カーネルの機能なので、Linux 以外では、同梱
 - 設定 `vereve.showSaveStatus`（`false` が既定）。保存のたびに、ステータスバーへ「[verEve] 記録 …」（同じ中身に戻したときは「[verEve] 同一変更のため HEAD のみ復帰 …」）を 3 秒出したいときは `true` にしてください
 - 同梱している第三者のソフトウェア（QEMU、Linux カーネルなど）とライセンスは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を見てください
 
+## Drive 版（試作）
+
+Google ドライブの画面で扱う Word・Excel・PowerPoint・動画・音声などのファイルを、名前に v1・v2 を付けずに版で残し、Git Graph のような図でブランチを見て、前の版にさかのぼるための Web のページを [drive-web/](drive-web/) で作っています（0.1.0・試作。Google につなぐ設定と置き場所はまだ）。この VS Code 拡張機能とは別の部品で、VSIX には入りません。
+
+- 設計: [docs/drive-web-versioning-design.md](docs/drive-web-versioning-design.md)、運営者の準備: [docs/drive-web-setup.md](docs/drive-web-setup.md)
+- 開発者向け（試し方・試験）: [drive-web/README.md](drive-web/README.md)
+
 ## 免責事項
 
 本拡張機能は研究・開発段階のプロトタイプです。重要なプロジェクトで利用する際は、事前に通常の Git でコミットを行ってからご使用ください。

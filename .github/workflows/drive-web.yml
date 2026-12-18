@@ -1,0 +1,71 @@
+name: Drive web (verEve Drive 版)
+
+# Drive 版（drive-web/。Drive の画面の「アプリで開く」から使う Web のページ）の確認。
+# 型・構成の確認・単体試験・組み立て・見本（?demo=1）を Chromium で通す E2E。
+# 置き場所への配備はしない（置き場所は運営者が決める。docs/drive-web-setup.md）。
+on:
+  push:
+    branches: [master]
+    tags: ['drive-web-v*']
+    paths:
+      - 'drive-web/**'
+      - 'scripts/check-versions.mjs'
+      - '.github/workflows/drive-web.yml'
+  pull_request:
+    paths:
+      - 'drive-web/**'
+      - 'scripts/check-versions.mjs'
+      - '.github/workflows/drive-web.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drive-web:
+    name: Build and test the Drive web page
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: drive-web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 版の確認がタグ drive-web-v* と比べるため
+
+      # 試験は Node の型の取り除き（.ts をそのまま動かす）を使うので 22.18 以上
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: drive-web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check versions
+        working-directory: .
+        run: node scripts/check-versions.mjs --strict
+
+      - name: Typecheck and static checks
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      # package.json の playwright と同じ版の Chromium を入れる
+      - name: Install Chromium for E2E
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E (demo in Chromium)
+        run: npm run e2e
+
+      - name: Upload the built page and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drive-web
+          path: |
+            drive-web/dist/
+            drive-web/.e2e-shots/
+          if-no-files-found: ignore
