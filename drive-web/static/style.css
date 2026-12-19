@@ -293,3 +293,17 @@ a.chip:hover { text-decoration: none; filter: brightness(.97); }
 .badge-slide-removed { background: var(--red-soft); color: var(--red); }
 .badge-slide-moved { background: var(--blue-soft); color: var(--blue); }
 @media (max-width: 720px) { .block-row { grid-template-columns: 20px minmax(0, 1fr); } .block-row .block-text { grid-column: 2; } }
+
+/* 音声の差分（設計 §5.5）: 2 つの版の波形を同じ時間の物差しで並べ、変わった区間に色を付ける */
+.wave-row { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 10px; align-items: center; margin: 6px 0; }
+.wave { width: 100%; height: 60px; display: block; }
+.wave-bg { fill: var(--subtle); }
+.wave-line { stroke: var(--blue); stroke-width: 1; fill: none; vector-effect: non-scaling-stroke; }
+.wave-region { opacity: 0.35; }
+.wave-added { fill: var(--green); }
+.wave-removed { fill: var(--red); }
+.wave-changed { fill: var(--orange); }
+.audio-region { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); }
+.audio-region:last-child { border-bottom: 0; }
+.tag-table { margin: 10px 0; }
+@media (max-width: 720px) { .wave-row { grid-template-columns: minmax(0, 1fr); } }

@@ -224,6 +224,40 @@ try {
     }
     ok('PowerPoint: スライドごとに、変えた・足した・消した・動かしたを出す');
 
+    // 音声: 見本の 4 版（足した・消した＋曲名・音量）を取り込み、波形と区間とタグの違いを出す（Web Audio で WAV を読む）
+    await page.goto(`${base}?demo=audio`);
+    await page.getByTestId('import').click();
+    await waitIdle();
+    await page.getByTestId('nav-commits').click();
+    // 一覧は新しい順: 0 音量 / 1 消した＋曲名 / 2 足した / 3 最初
+    await page.getByTestId('commit-row').nth(2).locator('.commit-title').click();
+    await page.getByTestId('audio-diff').waitFor();
+    let regions = await page.getByTestId('audio-region').allTextContents();
+    expect(regions.length === 1 && regions[0].includes('足した') && regions[0].includes('0:04.0') && regions[0].includes('2.0 秒'), regions.join(' | '));
+    expect(await page.getByTestId('wave-before').isVisible() && await page.getByTestId('wave-after').isVisible(), '波形が 2 つ');
+    // 聞き比べのボタンは、鳴らせなくても（自動再生の決まり）画面を壊さない
+    await page.getByTestId('play-after').first().click();
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').nth(1).locator('.commit-title').click();
+    await page.getByTestId('audio-diff').waitFor();
+    regions = await page.getByTestId('audio-region').allTextContents();
+    expect(regions.length === 1 && regions[0].includes('消した') && regions[0].includes('0:10.0'), regions.join(' | '));
+    const tags = await page.getByTestId('audio-tags').textContent();
+    expect(tags.includes('曲名') && tags.includes('よりみちのうた（短く）'), tags);
+    await page.getByTestId('nav-commits').click();
+    await page.getByTestId('commit-row').nth(0).locator('.commit-title').click();
+    await page.getByTestId('audio-diff').waitFor();
+    regions = await page.getByTestId('audio-region').allTextContents();
+    expect(regions.length === 1 && regions[0].includes('音量') && regions[0].includes('+6'), regions.join(' | '));
+    await shot('audio');
+    if (process.env.SHOT_DIR) {
+        await page.getByTestId('nav-commits').click();
+        await page.getByTestId('commit-row').nth(1).locator('.commit-title').click();
+        await page.getByTestId('audio-diff').waitFor();
+        await page.getByTestId('audio-diff').screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-audio.png') });
+    }
+    ok('音声: 波形を並べ、足した・消した・音量だけ変えた区間を秒で出し、タグの違いも出す');
+
     // Drive の画面のボタン: 偽の Drive のページ（プレビューの URL・一覧で 1 つ選んだ状態）で出て、押すと拡張機能の画面が開く
     await ctx.route('https://drive.google.com/**', (r) => r.fulfill({ contentType: 'text/html; charset=utf-8', body:
         '<!doctype html><title>Drive</title><div role="grid"><div role="row" data-id="1RowSelectedId01" aria-selected="false">a.xlsx</div><div role="row" data-id="1RowOtherId00002" aria-selected="false">b.docx</div></div>' }));
