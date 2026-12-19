@@ -64,9 +64,9 @@ test('層: 1 シートだけ変えた版は、変わったシートと目次と�
     assert.ok(l1.bytes!.length < 20_000);
 
     // 組み立てるとバイト単位で同じ
-    const m1 = parseManifest(await reader.get(l1.manifestHash, l1.layerId!, l1.manifestLength), l1.layerId!);
+    const m1 = await parseManifest(await reader.get(l1.manifestHash, l1.layerId!, l1.manifestLength), l1.layerId!);
     assert.deepEqual(await materialize(m1, reader), v1);
-    const m0 = parseManifest(await reader.get(l0.manifestHash, l0.layerId!, l0.manifestLength), l0.layerId!);
+    const m0 = await parseManifest(await reader.get(l0.manifestHash, l0.layerId!, l0.manifestLength), l0.layerId!);
     assert.deepEqual(await materialize(m0, reader), v0);
 
     const d = diffManifests(m0, m1);
@@ -99,17 +99,17 @@ test('層: 保存の時刻だけが違う部品は「同じ」で、層にも入
     layers.set(l1.layerId!, l1.bytes!);
     assert.ok(l1.newBytes < 10_000, `時刻だけ違う部品は層に入らない（${l1.newBytes} バイト）`);
     assert.equal(l1.manifest.zipTime, 0x5d925678);
-    const m1 = parseManifest(await reader.get(l1.manifestHash, l1.layerId!, l1.manifestLength), l1.layerId!);
+    const m1 = await parseManifest(await reader.get(l1.manifestHash, l1.layerId!, l1.manifestLength), l1.layerId!);
     assert.equal(m1.segments.find((x) => x.name === 'xl/media/image1.png')!.time, 0x5d925679);
     assert.deepEqual(await materialize(m1, reader), v1);
-    const m0 = parseManifest(await reader.get(l0.manifestHash, l0.layerId!, l0.manifestLength), l0.layerId!);
+    const m0 = await parseManifest(await reader.get(l0.manifestHash, l0.layerId!, l0.manifestLength), l0.layerId!);
     assert.deepEqual(await materialize(m0, reader), v0);
     const changed = diffManifests(m0, m1).filter((x) => x.state === 'changed').map((x) => x.name).sort();
     assert.deepEqual(changed, [DIRECTORY_NAME, 'xl/worksheets/sheet2.xml']);
     // 壊れた時刻の欄は読まない
     const bad = JSON.parse(new TextDecoder().decode(await reader.get(l1.manifestHash, l1.layerId!, l1.manifestLength)));
     bad.zipTime = -1;
-    assert.throws(() => parseManifest(new TextEncoder().encode(JSON.stringify(bad)), l1.layerId!), /時刻/);
+    await assert.rejects(parseManifest(new TextEncoder().encode(JSON.stringify(bad)), l1.layerId!), /時刻/);
 });
 
 test('層: 部品が消えると removed（whiteout）', async () => {
@@ -133,7 +133,7 @@ test('ZIP でない大きなファイルは、チャンクで変わったとこ�
     const lb = await buildLayer(await decompose(b), idx);
     layers.set(lb.layerId!, lb.bytes!);
     assert.ok(lb.newBytes < 1024 * 1024, `変わったチャンクだけ（${lb.newBytes} バイト）`);
-    const m = parseManifest(await reader.get(lb.manifestHash, lb.layerId!, lb.manifestLength), lb.layerId!);
+    const m = await parseManifest(await reader.get(lb.manifestHash, lb.layerId!, lb.manifestLength), lb.layerId!);
     assert.equal(await sha256Hex(await materialize(m, reader)), await sha256Hex(b));
 });
 
