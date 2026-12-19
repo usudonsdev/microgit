@@ -1,15 +1,16 @@
 /**
- * 入口。3 つの始まり方がある:
+ * 拡張機能の画面（app.html）の入口。3 つの始まり方がある:
  *   ?demo=1            見本（メモリの上の Drive。Google につながない）。?demo=docx は Word、?demo=pptx は PowerPoint の見本
- *   ?state=...         Drive の画面の「アプリで開く」から来た（state にファイルの ID）
- *   それ以外           Drive のファイルを選ぶ（Picker）か、見本へ
+ *   ?id=<ファイルの ID> Drive の画面のボタン・ツールバーのアイコンから来た
+ *   それ以外           使い方の案内と、Drive のファイルの URL を貼る欄・見本へ
  */
 import { MemoryCache, Session } from './core/engine.ts';
+import { fileIdFromUrl, validFileId } from './core/driveurl.ts';
 import { seedDemo, demoEdit } from './demo/seed.ts';
 import { deckDemoEdit, planDemoEdit, seedDeckDemo, seedPlanDemo } from './demo/office.ts';
 import { GoogleDrive } from './platform/gdrive.ts';
 import { IdbCache } from './platform/idbcache.ts';
-import { loadConfig, parseDriveState, pick, tokenSource, type AppConfig } from './platform/google.ts';
+import { loadConfig, rememberAccount, signOut, tokenSource, type ExtensionConfig } from './platform/chromeauth.ts';
 import { clear, h } from './ui/dom.ts';
 import { HistoryView } from './ui/view.ts';
 
@@ -59,30 +60,31 @@ async function demo(): Promise<void> {
     await openSession(s, { demoEdit: pick.demoEdit, demoMessage: pick.demoMessage });
 }
 
-async function real(cfg: AppConfig): Promise<void> {
-    const state = parseDriveState(location.search);
-    const token = tokenSource(cfg);
-    const drive = new GoogleDrive(token);
-    const grantFolder = cfg.apiKey && cfg.appId ? async () => !!(await pick(cfg, await token(), true)) : undefined;
-    const open = async (id: string) => {
-        screen(h('p', {}, '開いています…'));
-        const s = await Session.open(drive, new IdbCache(), id, { writer: writerKey() });
-        await openSession(s, { grantFolder });
-    };
-    if (state?.action === 'open' && state.ids[0]) {
-        // サインインの窓はクリックからでないと止められることがあるので、ボタンを押してもらう
-        screen(h('p', {}, 'Drive の画面から開きました。'), h('button', { class: 'btn btn-primary', onclick: () => open(state.ids[0]).catch(fail) }, 'Google でサインインして開く'));
+async function real(cfg: ExtensionConfig | null, id: string | null): Promise<void> {
+    if (!id) {
+        const input = h('input', { class: 'input', type: 'url', placeholder: 'https://drive.google.com/file/d/…', 'aria-label': 'Drive のファイルの URL', 'data-testid': 'url-input' });
+        const err = h('p', { class: 'err', role: 'alert' });
+        screen(
+            h('p', {}, 'Google ドライブの画面でファイルを開くか、一覧で 1 つ選ぶと、右下に「verEve の履歴」のボタンが出ます。ツールバーの verEve のアイコンからも開けます。'),
+            h('form', { class: 'url-form', onsubmit: (e: Event) => {
+                e.preventDefault();
+                const got = fileIdFromUrl(input.value);
+                if (!got) { err.textContent = 'Drive のファイルの URL として読めませんでした（「リンクをコピー」の URL を貼ってください）。'; return; }
+                location.search = `?id=${encodeURIComponent(got)}`;
+            } }, h('label', {}, 'または、ファイルの URL を貼る: ', input), ' ', h('button', { class: 'btn btn-primary', type: 'submit', 'data-testid': 'url-open' }, '開く')),
+            err,
+            demoLinks('見本で試す（Google につながずに、画面と動きを見られます）'));
         return;
     }
-    screen(
-        h('p', {}, 'Google ドライブの画面で、ファイルを右クリック →「アプリで開く」→「verEve」で開けます。'),
-        cfg.apiKey && cfg.appId ? h('button', { class: 'btn btn-primary', onclick: async () => {
-            try {
-                const id = await pick(cfg, await token(), false);
-                if (id) { await open(id); }
-            } catch (e) { fail(e); }
-        } }, 'Drive のファイルを選ぶ') : null,
-        demoLinks('見本で試す（Google につながずに、画面と動きを見られます）'));
+    if (!cfg) {
+        screen(h('p', { class: 'err', role: 'alert', 'data-testid': 'no-config' }, 'この拡張機能には、Google につなぐ設定（OAuth のクライアント）が入っていません。開発用に作ったものなら、VEREVE_CLIENT_ID を付けて作り直してください（docs/drive-web-setup.md）。'), demoLinks('見本で試す'));
+        return;
+    }
+    screen(h('p', {}, '開いています…（初めてのときは Google の画面で、Drive のファイルの読み書きを許可してください）'));
+    const drive = new GoogleDrive(tokenSource(cfg));
+    const s = await Session.open(drive, new IdbCache(), id, { writer: writerKey() });
+    void drive.emailAddress().then(rememberAccount).catch(() => undefined);
+    await openSession(s, { signOut: async () => { await signOut(); location.reload(); } });
 }
 
 function demoLinks(lead: string): HTMLElement {
@@ -93,21 +95,15 @@ function demoLinks(lead: string): HTMLElement {
 }
 
 async function main(): Promise<void> {
-    if (new URLSearchParams(location.search).has('demo')) { await demo(); return; }
-    const cfg = await loadConfig();
-    if (!cfg) {
-        screen(
-            h('p', {}, 'Google につなぐ設定（config.json）がまだありません。運営者が Google Cloud で OAuth のクライアントを作り、置く必要があります（docs/drive-web-setup.md）。'),
-            demoLinks('見本で試す'));
-        return;
-    }
-    await real(cfg);
+    const q = new URLSearchParams(location.search);
+    if (q.has('demo')) { await demo(); return; }
+    const id = q.get('id');
+    await real(await loadConfig(), validFileId(id) ? id : null);
 }
 
 /**
- * ほかのサイトの枠（iframe）の中では動かない。CSP の frame-ancestors は <meta> では効かないため（置き場所のサーバーの
- * 応答ヘッダーで frame-ancestors 'none' を付けるのが本筋。docs/drive-web-setup.md）、ここでも止める。
- * 枠の中に入れられると、見えない枠の上で「戻す」「採用」を押させる（クリックジャッキング）ことができる。
+ * ほかのページの枠（iframe）の中では動かない。拡張機能の画面は web_accessible_resources に入れていないので、
+ * ふつうのサイトからは枠に入れられないが、念のためここでも止める（見えない枠の上で「戻す」「採用」を押させる攻撃を防ぐ）。
  */
 function framed(): boolean {
     try { return window.top !== window.self; } catch { return true; }

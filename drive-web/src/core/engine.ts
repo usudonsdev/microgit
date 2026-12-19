@@ -50,11 +50,11 @@ const TARGET_PROP = 'vereveTarget';
 export const LAYER_MIME = 'application/octet-stream';
 const REPO_MIME = 'application/json';
 
-/** 履歴を置くフォルダに書けない（drive.file で、そのフォルダをこのアプリに許していない）。画面はフォルダを選んでもらう */
+/** 履歴を置くフォルダ（.vereve）を、ファイルの入っているフォルダに作れない（そのフォルダの編集の権限が無い） */
 export class NeedFolderAccessError extends Error {
     readonly folderId: string;
     constructor(folderId: string, cause: unknown) {
-        super('履歴を置くフォルダに書き込めませんでした。ファイルの入っているフォルダを選んで、このアプリに許可してください。');
+        super('履歴を置くフォルダ（.vereve）を作れませんでした。ファイルの入っているフォルダの編集の権限が要ります（フォルダの持ち主に頼むか、ファイルを自分のフォルダにコピーしてください）。');
         this.folderId = folderId;
         this.cause = cause;
     }
@@ -158,9 +158,7 @@ export class Session {
         }
         if (file.mimeType === 'application/vnd.google-apps.folder') { throw new Error('フォルダは開けません。ファイルを選んでください。'); }
         const me = await drive.me();
-        const parent = file.parents?.[0] ?? null;
-        const folder = parent ? (await drive.find({ [FOLDER_PROP]: '1' }, parent))[0] ?? null : null;
-        const s = new Session(drive, cache, file, me, folder?.id ?? null, opts.writer ?? randomWriter(), emptyRepo(fileId), opts.now ?? (() => new Date()));
+        const s = new Session(drive, cache, file, me, null, opts.writer ?? randomWriter(), emptyRepo(fileId), opts.now ?? (() => new Date()));
         await s.reload();
         return s;
     }
@@ -177,7 +175,13 @@ export class Session {
      * （読めないまま上書きすると、そこにしか無い自分の版を消しうる）。次の保存で新しいファイルを作る。
      */
     private async loadRemote(): Promise<Repo> {
-        const found = await this.drive.find({ [REPO_PROP]: this.file.id });
+        // 探すのは、ファイルの入っているフォルダの .vereve の中だけ（権限が drive（全部）なので、場所を絞らないと Drive 全体から拾う。
+        // ほかの場所に置かれた、同じファイルを名乗る図の情報を混ぜない）。.vereve が 2 つできていたら（同時に作った）両方を見る
+        const parent = this.file.parents?.[0];
+        const folders = parent ? await this.drive.find({ [FOLDER_PROP]: '1' }, parent) : [];
+        if (!this.folderId && folders[0]) { this.folderId = folders[0].id; }
+        const found: DriveFile[] = [];
+        for (const f of folders) { found.push(...await this.drive.find({ [REPO_PROP]: this.file.id }, f.id)); }
         let merged = emptyRepo(this.file.id);
         const unreadable: UnreadableRepo[] = [];
         let mine: string | null = null;

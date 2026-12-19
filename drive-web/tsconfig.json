@@ -10,7 +10,7 @@
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": ["node", "chrome"]
   },
   "include": ["src/**/*.ts", "test/**/*.ts"]
 }

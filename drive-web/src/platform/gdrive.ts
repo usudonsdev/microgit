@@ -1,9 +1,7 @@
 /**
- * 本物の Drive（Drive API v3 を fetch で呼ぶ）。トークンは platform/google.ts が Google Identity Services で取る。
+ * 本物の Drive（Drive API v3 を fetch で呼ぶ）。トークンは platform/chromeauth.ts が chrome.identity で取る（権限は drive）。
  *
- * 【未確認・試作で最初に確かめる】（docs/drive-web-versioning-design.md §9）:
- *   U-1 drive.file で、チームの他の人がこのアプリで作った .vereve の中のファイルを find・download できるか
- *   U-2 drive.file で、このアプリに許していないフォルダ（開いたファイルの親）の中に、.vereve を作れるか
+ * 【未確認・本物で最初に確かめる】（docs/drive-web-versioning-design.md §9）:
  *   U-3 版（revisions）と層（files）の alt=media の読み出しで Range が効くか（効かなければ全体が返る。下で見分ける）
  */
 import { DriveError, type Drive, type DriveFile, type DriveRevision } from '../core/drive.ts';
@@ -55,6 +53,14 @@ export class GoogleDrive implements Drive {
         const r = await this.call(`${API}/about?fields=user(displayName)`);
         const j = (await r.json()) as { user?: { displayName?: string } };
         return j.user?.displayName || '（名前なし）';
+    }
+
+    /** サインインしているアカウントのメール（次のサインインで同じアカウントを選ぶ手がかり。履歴には入れない） */
+    async emailAddress(): Promise<string> {
+        const r = await this.call(`${API}/about?fields=user(emailAddress)`);
+        const j = (await r.json()) as { user?: { emailAddress?: string } };
+        if (!j.user?.emailAddress) { throw new Error('メールが分かりません'); }
+        return j.user.emailAddress;
     }
 
     async getFile(id: string): Promise<DriveFile> {

@@ -1,7 +1,7 @@
 /**
  * Drive の口。本物（platform/gdrive.ts、Drive API v3）と、見本・試験用（core/fakeDrive.ts、メモリ）の 2 つがある。
- * 使う権限は drive.file（このアプリで開いた・作ったファイルだけ）。広い権限（drive）は使わない
- * （docs/drive-web-versioning-design.md §3）。
+ * 本物の権限は drive（全部。Chrome 拡張だけで動かすための運営者の決定 2026-12-18。docs/drive-web-versioning-design.md §3）。
+ * そのぶん、探す場所はファイルの入っているフォルダの .vereve に絞る（engine.ts の loadRemote）。
  */
 
 export interface DriveFile {

@@ -10,7 +10,7 @@
  *   extension  拡張機能（アプリ）。版は package.json の version、記録は CHANGELOG.md、タグは v<版>
  *   agent      ゲストの中で命令を受けるサーバー（microgit-agent）。版は guest/agent/main.go の agentVersion、
  *              記録は guest/agent/CHANGELOG.md、タグは agent-v<版>
- *   drive-web  Drive 版（Drive の画面の「アプリで開く」から使う Web のページ。drive-web/）。版は drive-web/package.json の
+ *   drive-web  Drive 版（Google ドライブの画面から使う Chrome 拡張。drive-web/）。版は drive-web/package.json の
  *              version（package-lock.json も同じ値）、記録は drive-web/CHANGELOG.md、タグは drive-web-v<版>
  *
  * 確かめること（部品ごと）:
@@ -127,11 +127,11 @@ function agentShips(p) {
     return (p.endsWith('.go') && !p.endsWith('_test.go')) || p.endsWith('/go.mod') || p.endsWith('/go.sum');
 }
 
-/** パスが Drive 版（drive-web）の dist/ に入るもの（またはそれを作るもの）か。試験・文書は含めない。 */
+/** パスが Drive 版（drive-web）のストアに出す zip に入るもの（またはそれを作るもの）か。試験・文書は含めない。 */
 function driveWebShips(p) {
     if (!p.startsWith('drive-web/')) { return false; }
     const r = p.slice('drive-web/'.length);
-    return r.startsWith('src/') || r.startsWith('static/') || r === 'package.json' || r === 'scripts/build.mjs';
+    return r.startsWith('src/') || r.startsWith('static/') || r === 'package.json' || r === 'scripts/build.mjs' || r === 'scripts/zip.mjs';
 }
 
 const COMPONENTS = [

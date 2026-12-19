@@ -1,12 +1,11 @@
 name: Drive web (verEve Drive 版)
 
-# Drive 版（drive-web/。Drive の画面の「アプリで開く」から使う Web のページ）の確認。
-# 型・構成の確認・単体試験・組み立て・見本（?demo=1）を Chromium で通す E2E。
-# 置き場所への配備はしない（置き場所は運営者が決める。docs/drive-web-setup.md）。
+# Drive 版（drive-web/。Google ドライブの画面から使う Chrome 拡張「verEve ファイル履歴」）の確認。
+# 型・構成の確認・単体試験・ストアに出す zip の組み立てと検査・拡張を Chromium に読み込ませた E2E。
+# ストアへの公開はしない（タグ drive-web-v* で drive-web-release.yml が行う）。
 on:
   push:
     branches: [master]
-    tags: ['drive-web-v*']
     paths:
       - 'drive-web/**'
       - 'scripts/check-versions.mjs'
@@ -23,7 +22,7 @@ permissions:
 
 jobs:
   drive-web:
-    name: Build and test the Drive web page
+    name: Build and test the Drive extension
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -53,19 +52,23 @@ jobs:
       - name: Unit tests
         run: npm test
 
-      # package.json の playwright と同じ版の Chromium を入れる
+      # ストアに出す形の zip を作って検査する（OAuth のクライアント ID は入れない。入れるのはリリースだけ）
+      - name: Package for the Chrome Web Store (checks the zip)
+        run: npm run package
+
+      # package.json の playwright と同じ版の Chromium を入れる（拡張を読み込めるのは channel: chromium）
       - name: Install Chromium for E2E
         run: npx playwright install --with-deps chromium
 
-      - name: E2E (demo in Chromium)
+      - name: E2E (the extension loaded in Chromium)
         run: npm run e2e
 
-      - name: Upload the built page and screenshots
+      - name: Upload the zip and screenshots
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: drive-web
           path: |
-            drive-web/dist/
+            drive-web/vereve-file-history-*.zip
             drive-web/.e2e-shots/
           if-no-files-found: ignore

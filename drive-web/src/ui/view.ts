@@ -3,7 +3,7 @@
  *   左のメニュー（概要・コミット・ブランチ・グラフ・比較）、上にパンくず、ページごとの見出しと操作。
  *   GitLab のロゴ・名前・絵の素材は使わない（構成と操作の流れだけを借りる。docs/drive-web-versioning-design.md §3.1）。
  *
- * ページ（URL の # の後ろ。Drive の「アプリで開く」の ?state= はそのまま残る）:
+ * ページ（URL の # の後ろ。?id= や ?demo= はそのまま残る）:
  *   #/                     概要（本線の最新の部品の一覧と、最後の版）
  *   #/tree/<ブランチか版>   概要を、ほかのブランチ・版で
  *   #/commits/<ブランチ>    コミットの一覧（日付ごと）
@@ -12,7 +12,7 @@
  *   #/graph                版とブランチの図
  *   #/compare/<元>/<先>     2 つの版の比較
  */
-import { NeedFolderAccessError, type DiffRow, type DocumentDiff, type DriveStatus, type Session, type SheetDiff } from '../core/engine.ts';
+import { type DiffRow, type DocumentDiff, type DriveStatus, type Session, type SheetDiff } from '../core/engine.ts';
 import type { BlockChange, Seg } from '../core/textdiff.ts';
 import type { SlideChange } from '../core/pptx.ts';
 import type { Cell, CellChange } from '../core/xlsx.ts';
@@ -26,8 +26,8 @@ export interface ViewOptions {
     demoEdit?: (n: number) => Uint8Array;
     /** 見本のとき: 「見本の編集を上げる」のコミットの説明 */
     demoMessage?: (n: number) => string;
-    /** 履歴を置くフォルダに書けなかったとき、フォルダを選んでもらう（Picker）。選べなければ false */
-    grantFolder?: () => Promise<boolean>;
+    /** 本物の Drive につないでいるとき: サインアウト */
+    signOut?: () => Promise<void>;
 }
 
 const STATE_LABEL: Record<DiffRow['state'], string> = { added: '増えた', removed: '消えた', changed: '変わった', same: '同じ' };
@@ -108,16 +108,7 @@ export class HistoryView {
         this.say(`${label}…`);
         let next: string | undefined;
         try {
-            let r: { msg?: string; next?: string } | void;
-            try {
-                r = await fn();
-            } catch (e) {
-                if (e instanceof NeedFolderAccessError && this.opts.grantFolder && (await this.opts.grantFolder())) {
-                    r = await fn();
-                } else {
-                    throw e;
-                }
-            }
+            const r = await fn();
             next = r?.next;
             for (const x of this.s.lastRenamed) {
                 this.say(`ほかの人が同時にブランチ「${x.name}」を進めていたため、片方を「${x.movedTo}」として残しました。`, 'err');
@@ -191,7 +182,8 @@ export class HistoryView {
                 item('compare', '#/compare', 'compare', '比較')) : null,
             hasCommits ? h('div', { class: 'sidebar-foot', 'data-testid': 'storage', title: 'Drive の容量に数える量' },
                 icon('layers'), ` 層の合計 ${formatBytes(store.layers)}`,
-                h('div', { class: 'muted small' }, `Drive の版で丸ごと持つと ${formatBytes(store.whole)}・${Object.keys(repo.commits).length} 版`)) : null);
+                h('div', { class: 'muted small' }, `Drive の版で丸ごと持つと ${formatBytes(store.whole)}・${Object.keys(repo.commits).length} 版`)) : null,
+            this.opts.signOut ? h('button', { class: 'btn btn-sm btn-link sign-out', 'data-testid': 'sign-out', onclick: () => { void this.opts.signOut!(); } }, 'サインアウト') : null);
     }
 
     private topbar(crumb: string, st: DriveStatus | null, hasCommits: boolean): HTMLElement {

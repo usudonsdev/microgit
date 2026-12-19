@@ -1,27 +1,34 @@
-// 見本（?demo=1）を本物の Chromium で通す: 取り込み → 差分 → ブランチ → 上げる → 採用 → 戻す → 取り出す。
+// 拡張機能（dist/）を本物の Chromium に読み込んで通す: 見本（?demo=）で 取り込み → 差分 → ブランチ → 上げる → 採用 → 戻す → 取り出す、
+// Word・PowerPoint の差分、Drive の画面のボタン（drive.google.com はネットにつながず、Playwright の route で偽のページを返す）。
 // 画面写真は .e2e-shots/（git に入れない）。console のエラー・CSP の違反があれば失敗にする。
 import { chromium } from 'playwright';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { serve } from '../../scripts/serve.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const shots = join(root, '.e2e-shots');
+const dist = join(root, 'dist');
+rmSync(shots, { recursive: true, force: true });
 mkdirSync(shots, { recursive: true });
-const server = await serve(0);
-const base = `http://127.0.0.1:${server.address().port}/`;
-const browser = await chromium.launch();
-const ctx = await browser.newContext({ viewport: { width: 1360, height: 860 }, deviceScaleFactor: Number(process.env.DSF ?? 1), acceptDownloads: true, locale: 'ja-JP', timezoneId: 'Asia/Tokyo' });
+// 拡張機能を読み込めるのは、新しい headless（channel: 'chromium'）と永続のプロフィールだけ
+const ctx = await chromium.launchPersistentContext('', {
+    channel: 'chromium', headless: true,
+    args: [`--disable-extensions-except=${dist}`, `--load-extension=${dist}`],
+    viewport: { width: 1360, height: 860 }, deviceScaleFactor: Number(process.env.DSF ?? 1), acceptDownloads: true, locale: 'ja-JP', timezoneId: 'Asia/Tokyo',
+});
 await ctx.addInitScript(() => {
     const click = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () { if (this.download) { window.__lastDownload = this.download; } return click.call(this); };
 });
+let [worker] = ctx.serviceWorkers();
+if (!worker) { worker = await ctx.waitForEvent('serviceworker'); }
+const extId = new URL(worker.url()).host;
+const base = `chrome-extension://${extId}/app.html`;
 const page = await ctx.newPage();
 const problems = [];
 page.on('console', (m) => { if (m.type() === 'error' && !m.text().startsWith('Failed to load resource')) { problems.push(`console: ${m.text()}`); } });
-// 設定が無いときの config.json の 404 は想定どおり。それ以外の 4xx・5xx は失敗にする
-page.on('response', (r) => { if (r.status() >= 400 && !r.url().endsWith('/config.json')) { problems.push(`http ${r.status()}: ${r.url()}`); } });
+page.on('response', (r) => { if (r.status() >= 400) { problems.push(`http ${r.status()}: ${r.url()}`); } });
 page.on('pageerror', (e) => problems.push(`pageerror: ${e.message}`));
 let step = 0;
 const ok = (what) => console.log(`ok ${++step} - ${what}`);
@@ -33,10 +40,18 @@ function expect(cond, msg) { if (!cond) { throw new Error(msg); } }
 try {
     await page.goto(base);
     await page.getByTestId('demo-link').waitFor();
-    ok('設定が無ければ、見本への案内が出る');
+    await page.getByTestId('url-input').fill('https://example.com/x');
+    await page.getByTestId('url-open').click();
+    await page.getByRole('alert').filter({ hasText: 'URL として読めません' }).waitFor();
+    await page.getByTestId('url-input').fill('https://drive.google.com/file/d/1AbCdEfGhIjKlMn/view?usp=sharing');
+    await page.getByTestId('url-open').click();
+    await page.getByTestId('no-config').waitFor();
+    expect(new URL(page.url()).searchParams.get('id') === '1AbCdEfGhIjKlMn', page.url());
+    ok('入口: 使い方と見本への案内。Drive の URL を貼ると開く（設定の無い開発用の作りでは、その旨を出す）');
 
     await page.goto(`${base}?demo=1`);
     await page.getByTestId('import').waitFor();
+    expect(!(await page.getByTestId('sign-out').count()), '見本にはサインアウトが無い');
     expect((await page.getByTestId('file-name').textContent()) === '2026年度 予算.xlsx', 'ファイル名');
     await shot('empty');
     ok('見本のファイルが開く（まだ記録がない）');
@@ -209,6 +224,35 @@ try {
     }
     ok('PowerPoint: スライドごとに、変えた・足した・消した・動かしたを出す');
 
+    // Drive の画面のボタン: 偽の Drive のページ（プレビューの URL・一覧で 1 つ選んだ状態）で出て、押すと拡張機能の画面が開く
+    await ctx.route('https://drive.google.com/**', (r) => r.fulfill({ contentType: 'text/html; charset=utf-8', body:
+        '<!doctype html><title>Drive</title><div role="grid"><div role="row" data-id="1RowSelectedId01" aria-selected="false">a.xlsx</div><div role="row" data-id="1RowOtherId00002" aria-selected="false">b.docx</div></div>' }));
+    await ctx.route('https://docs.google.com/**', (r) => r.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><title>Sheets</title><p>sheet</p>' }));
+    const dpage = await ctx.newPage();
+    dpage.on('pageerror', (e) => problems.push(`drive pageerror: ${e.message}`));
+    await dpage.goto('https://drive.google.com/drive/folders/1FolderIdXXXXXX');
+    await dpage.waitForTimeout(1500);
+    expect((await dpage.locator('[data-vereve]').count()) === 0, 'フォルダの一覧で何も選んでいなければボタンは出ない');
+    await dpage.evaluate(() => document.querySelector('[data-id="1RowSelectedId01"]').setAttribute('aria-selected', 'true'));
+    await dpage.locator('[data-vereve]').waitFor({ state: 'attached', timeout: 3000 });
+    // ボタンは閉じた Shadow DOM の中。見えている位置（右下）を押す
+    const vp = dpage.viewportSize();
+    const opened = ctx.waitForEvent('page');
+    await dpage.mouse.click(vp.width - 70, vp.height - 40);
+    const app = await opened;
+    await app.waitForLoadState();
+    expect(app.url() === `${base}?id=1RowSelectedId01`, app.url());
+    await app.getByTestId('no-config').waitFor();
+    await app.close();
+    await dpage.goto('https://docs.google.com/spreadsheets/d/1NativeSheetId0/edit');
+    await dpage.waitForTimeout(1500);
+    expect((await dpage.locator('[data-vereve]').count()) === 0, 'Google スプレッドシートそのものには出さない');
+    await dpage.goto('https://docs.google.com/spreadsheets/d/1OfficeXlsxId00/edit?rtpof=true&sd=true');
+    await dpage.locator('[data-vereve]').waitFor({ state: 'attached', timeout: 3000 });
+    await dpage.screenshot({ path: join(shots, '11-drive-button.png') });
+    await dpage.close();
+    ok('Drive の画面のボタン: 1 つ選んだとき・Office のファイルを開いたときだけ出て、押すとそのファイルで拡張機能の画面が開く');
+
     expect(problems.length === 0, problems.join('\n'));
     ok('console のエラー・CSP の違反が無い');
 } catch (e) {
@@ -217,6 +261,5 @@ try {
     if (problems.length) { console.error(problems.join('\n')); }
     process.exitCode = 1;
 } finally {
-    await browser.close();
-    server.close();
+    await ctx.close();
 }
