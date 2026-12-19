@@ -30,3 +30,7 @@ tempfile = "3.27.0"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+windows-sys = { version = "0.60", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Storage_FileSystem"] }

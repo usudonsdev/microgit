@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod tray;
 mod win;
 
 fn main() {
@@ -55,8 +56,19 @@ fn run() -> anyhow::Result<()> {
     }
     let rt = Runtime { port, token, pid: std::process::id() };
     engine::util::write_atomic(&ui::runtime_path(&dir), serde_json::to_string(&rt)?.as_bytes())?;
-    ui::serve(app, server);
-    Ok(())
+    // Windows: 画面の待ち受けは別のスレッドで回し、主スレッドでトレイを出す。トレイの「終了」でプロセスを終える
+    #[cfg(windows)]
+    {
+        let a = app.clone();
+        std::thread::spawn(move || ui::serve(a, server));
+        tray::run(app)?;
+        std::process::exit(0);
+    }
+    #[cfg(not(windows))]
+    {
+        ui::serve(app, server);
+        Ok(())
+    }
 }
 
 /// 動いている常駐のプロセスの、待ち受けの番号と合言葉。動いていなければ None
