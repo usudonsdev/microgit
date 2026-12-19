@@ -71,6 +71,10 @@ pub struct VersionView {
     /// 他の人が、この前の版を知らずに別に編集した版
     pub diverged: bool,
     pub is_current: bool,
+    /// この版を記録したときのファイルの名前(名前を変える前の版なら、古い名前)
+    pub path: String,
+    /// 削除の記録で、名前の変更だったときの新しい名前
+    pub renamed_to: Option<String>,
 }
 
 impl Engine {
@@ -253,6 +257,23 @@ impl Engine {
                 }
             }
         }
+        let r = self.push_record(&mut g, rel, kind, restored_from, None, bytes.len() as u64, sha, Content::Whole { chunks })?;
+        Ok(Some(r))
+    }
+
+    /// 記録を 1 つ作って書く(`inner` の錠を持って呼ぶ)
+    #[allow(clippy::too_many_arguments)]
+    fn push_record(
+        &self,
+        g: &mut Inner,
+        rel: &str,
+        kind: Kind,
+        restored_from: Option<String>,
+        renamed_to: Option<String>,
+        size: u64,
+        sha: String,
+        content: Content,
+    ) -> Result<Record> {
         let seq = g.state.next_seq;
         let parent = g.by_path.get(&path_key(rel)).and_then(|v| v.last()).map(|r| r.id.clone());
         let mut r = Record {
@@ -262,25 +283,119 @@ impl Engine {
             author: self.cfg.display_name.clone(),
             seq,
             path: rel.to_string(),
-            time: now_rfc3339(&g, rel),
+            time: now_rfc3339(g, rel),
             kind,
             restored_from,
             parent,
-            size: bytes.len() as u64,
+            renamed_to,
+            size,
             sha256: sha,
-            content: Content::Whole { chunks },
+            content,
         };
         r.id = r.compute_id();
         self.write_record(&r)?;
         g.state.next_seq = seq + 1;
         let st = State { next_seq: g.state.next_seq, published_upto: g.state.published_upto };
         self.save_state(&st)?;
-        insert(&mut g, r.clone());
-        Ok(Some(r))
+        insert(g, r.clone());
+        Ok(r)
+    }
+
+    /// ファイル(またはフォルダ)が無くなったことを記録する(監視から。実装メモ §6)。
+    /// フォルダなら、その中の、履歴のあるファイルをすべて扱う。
+    /// 同じ中身のファイルが、少し前に別の名前で現れていれば、削除ではなく名前の変更として記録する。
+    /// 共有フォルダそのものが見えないとき(ドライブが外れている、など)は、何も記録しない(全ファイルを削除と誤らないため)
+    pub fn record_gone(&self, abs: &Path) -> Result<Vec<Record>> {
+        if !self.shared().is_dir() || exists(abs) {
+            return Ok(Vec::new());
+        }
+        let Some(rel) = self.rel_of(abs) else { return Ok(Vec::new()) };
+        let key = path_key(&rel);
+        let prefix = format!("{key}/");
+        let mut g = self.inner.lock().unwrap();
+        let mut gone: Vec<Record> = g
+            .by_path
+            .iter()
+            .filter(|(k, _)| **k == key || k.starts_with(&prefix))
+            .filter_map(|(_, v)| v.last())
+            .filter(|l| l.kind != Kind::Delete && !exists(&abs_from_rel(self.shared(), &l.path)))
+            .cloned()
+            .collect();
+        gone.sort_by(|a, b| a.path.cmp(&b.path));
+        let now = chrono::Utc::now();
+        let mut claimed: Vec<String> = Vec::new();
+        let mut out = Vec::new();
+        for l in gone {
+            let to = self.rename_target(&g, &l, now, &claimed);
+            if let Some(t) = &to {
+                claimed.push(path_key(t));
+            }
+            let r = self.push_record(&mut g, &l.path, Kind::Delete, None, to, 0, String::new(), Content::Whole { chunks: Vec::new() })?;
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    /// 無くなったファイル `l` の行き先らしい、新しい名前を探す: この端末が少し前(2 分以内)に記録した「保存」で、
+    /// 中身が同じで、その名前で最初の版(または削除の後の最初の版)で、いまもあるもの
+    fn rename_target(&self, g: &Inner, l: &Record, now: chrono::DateTime<chrono::Utc>, claimed: &[String]) -> Option<String> {
+        let me = &self.cfg.device_id;
+        let lk = path_key(&l.path);
+        let mut best: Option<&Record> = None;
+        for (k, v) in &g.by_path {
+            if *k == lk || claimed.contains(k) {
+                continue;
+            }
+            let Some(r) = v.last() else { continue };
+            let fresh = v.len() == 1 || v[v.len() - 2].kind == Kind::Delete;
+            let recent = chrono::DateTime::parse_from_rfc3339(&r.time)
+                .map(|t| now.signed_duration_since(t.with_timezone(&chrono::Utc)) <= chrono::Duration::seconds(RENAME_WINDOW_SECS))
+                .unwrap_or(false);
+            if fresh && recent && &r.device == me && r.kind == Kind::Save && r.sha256 == l.sha256 && exists(&abs_from_rel(self.shared(), &r.path)) {
+                // 複数あるときは、いちばん新しいもの
+                if best.is_none_or(|b| r.time > b.time) {
+                    best = Some(r);
+                }
+            }
+        }
+        best.map(|r| r.path.clone())
+    }
+
+    /// そのファイルの版を、古い名前のときの版も含めて、古い順に並べる(名前の変更の記録をたどる)
+    fn lineage(g: &Inner, rel: &str) -> Vec<Record> {
+        let start = path_key(rel);
+        let mut out: Vec<Record> = g.by_path.get(&start).cloned().unwrap_or_default();
+        let mut seen = vec![start.clone()];
+        let mut queue = vec![start];
+        while let Some(k) = queue.pop() {
+            let froms: Vec<&Record> = g
+                .by_path
+                .values()
+                .flatten()
+                .filter(|r| r.kind == Kind::Delete && r.renamed_to.as_deref().map(path_key).as_ref() == Some(&k))
+                .collect();
+            for d in froms {
+                let dk = path_key(&d.path);
+                if seen.contains(&dk) {
+                    continue;
+                }
+                seen.push(dk.clone());
+                if let Some(v) = g.by_path.get(&dk) {
+                    out.extend(v.iter().filter(|r| r.time <= d.time).cloned());
+                }
+                queue.push(dk);
+            }
+        }
+        out.sort_by(|a, b| (a.time.as_str(), a.device.as_str(), a.seq).cmp(&(b.time.as_str(), b.device.as_str(), b.seq)));
+        out.dedup_by(|a, b| a.id == b.id);
+        out
     }
 
     /// 記録から、ファイルの中身を組み立てる。記録の SHA-256 と合わなければ失敗する
     pub fn materialize(&self, r: &Record) -> Result<Vec<u8>> {
+        if r.kind == Kind::Delete {
+            bail!("削除の記録には、中身がない");
+        }
         let bytes = match &r.content {
             Content::Whole { chunks } => self.local.get_concat(chunks)?,
             Content::Zip { skeleton, offsets, parts, preflate, format } => {
@@ -326,7 +441,7 @@ impl Engine {
                 .values()
                 .flatten()
                 .filter(|r| r.device == self.cfg.device_id && r.seq > g.state.published_upto)
-                .filter(|r| matches!(r.content, Content::Whole { .. }) && !skip.contains(&r.id))
+                .filter(|r| r.kind != Kind::Delete && matches!(r.content, Content::Whole { .. }) && !skip.contains(&r.id))
                 .cloned()
                 .collect()
         };
@@ -390,7 +505,8 @@ impl Engine {
     /// 版の一覧(新しい順)
     pub fn versions(&self, rel: &str) -> Vec<VersionView> {
         let g = self.inner.lock().unwrap();
-        let Some(v) = g.by_path.get(&path_key(rel)) else { return Vec::new() };
+        let v = Self::lineage(&g, rel);
+        let v = &v;
         // 「いまの内容」は、一覧の最後ではなく、ディスクのファイルの中身で決める(時計のずれや、同じ中身に戻したときも正しく出す)
         let disk = fs::read(abs_from_rel(self.shared(), rel)).ok().map(|b| sha256_hex(&b));
         let cur_idx = disk.as_ref().and_then(|d| v.iter().rposition(|r| &r.sha256 == d));
@@ -411,6 +527,8 @@ impl Engine {
                 mine: r.device == self.cfg.device_id,
                 kind: r.kind.clone(),
                 restored_from_time: r.restored_from.as_deref().and_then(|id| times.get(id).map(|s| s.to_string())),
+                path: r.path.clone(),
+                renamed_to: r.renamed_to.clone(),
                 size: r.size,
                 published: r.device != self.cfg.device_id || r.seq <= g.state.published_upto,
                 diverged,
@@ -429,8 +547,15 @@ impl Engine {
     /// 過去の版を、同じファイルに新しい版として重ねる(設計メモ §7.1)
     pub fn restore(&self, rel: &str, id: &str) -> Result<RestoreOutcome> {
         let target = self.get(id).ok_or_else(|| anyhow!("その版が見つからない"))?;
-        if path_key(&target.path) != path_key(rel) {
+        let in_lineage = {
+            let g = self.inner.lock().unwrap();
+            Self::lineage(&g, rel).iter().any(|r| r.id == target.id)
+        };
+        if !in_lineage {
             bail!("その版は、このファイルのものではない");
+        }
+        if target.kind == Kind::Delete {
+            bail!("削除の記録には戻せない");
         }
         let bytes = self.materialize(&target)?;
         let abs = abs_from_rel(self.shared(), rel);
@@ -444,6 +569,9 @@ impl Engine {
             if self.record_bytes(rel, &cur, Kind::Save, None)?.is_some() {
                 saved_current = true;
             }
+        }
+        if let Some(dir) = abs.parent() {
+            fs::create_dir_all(dir).context("フォルダを作れない")?; // 消したフォルダの中のファイルを戻すとき
         }
         // そのまま上書きする(一時名からの改名にしない)。Drive for desktop が同じファイルの新しい版として扱う見込みが高いため
         // (設計メモ §6 の検証 7 で確かめる)。開いているアプリが書き込みを拒んだら、置き換えない
@@ -501,13 +629,14 @@ impl Engine {
         let mut g = self.inner.lock().unwrap();
         let k = path_key(&r.path);
         let sha = r.sha256.clone();
+        let (kind, renamed_to) = (r.kind.clone(), r.renamed_to.clone());
         insert(&mut g, r);
         let upto = g.state.published_upto;
         let me = self.cfg.device_id.clone();
         let echoes: Vec<Record> = g
             .by_path
             .get(&k)
-            .map(|v| v.iter().filter(|x| x.device == me && x.seq > upto && x.kind == Kind::Save && x.sha256 == sha).cloned().collect())
+            .map(|v| v.iter().filter(|x| x.device == me && x.seq > upto && (x.kind == Kind::Save || x.kind == Kind::Delete) && x.kind == kind && x.sha256 == sha && x.renamed_to == renamed_to).cloned().collect())
             .unwrap_or_default();
         for x in &echoes {
             let _ = fs::remove_file(self.record_path(x));
@@ -562,6 +691,14 @@ fn now_rfc3339(g: &Inner, rel: &str) -> String {
         }
         _ => now,
     }
+}
+
+/// 名前の変更とみなす時間の幅(新しい名前の版を記録してから、古い名前が無くなったと分かるまで)
+const RENAME_WINDOW_SECS: i64 = 120;
+
+/// ファイルかフォルダがあるか(壊れたリンクも「ある」とみなす)
+fn exists(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
 }
 
 fn is_sharing_violation(e: &std::io::Error) -> bool {

@@ -8,7 +8,7 @@ use crate::engine::{Engine, RestoreOutcome, VersionView};
 use crate::model::Kind;
 use crate::service::{self, Status};
 use crate::share;
-use crate::util::{abs_from_rel, write_atomic};
+use crate::util::{abs_from_rel, path_key, write_atomic};
 use anyhow::Result;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use std::collections::HashMap;
@@ -218,10 +218,15 @@ fn home(app: &Arc<App>) -> Resp {
     for (rel, r) in files.iter().take(50) {
         let abs = abs_from_rel(e.shared(), rel);
         b.push_str(&format!(
-            "<tr><td><a href=\"/file?{}&path={}\">{}</a></td><td>{}</td><td>{}</td></tr>",
+            "<tr><td><a href=\"/file?{}&path={}\">{}</a>{}</td><td>{}</td><td>{}</td></tr>",
             app.t(),
             enc(&abs.display().to_string()),
             esc(rel),
+            match (&r.kind, &r.renamed_to) {
+                (Kind::Delete, Some(to)) => format!(" <span class=\"muted\">(「{}」に名前を変えました)</span>", esc(to)),
+                (Kind::Delete, None) => " <span class=\"muted\">(削除しました)</span>".into(),
+                _ => String::new(),
+            },
             esc(&local_time(&r.time)),
             esc(&who(&e, &r.device, &r.author))
         ));
@@ -374,6 +379,7 @@ fn file_page(app: &Arc<App>, q: &HashMap<String, String>) -> Resp {
     };
     // 版の画面を開いたときにも、チームの版を取り込む(設計メモ §4.1)。保存したばかりの変更もここで拾う
     let _ = e.record_file(&abs);
+    let _ = e.record_gone(&abs); // 止まっていた間に消されたファイルも、ここで記録する(無ければ何もしない)
     service::run_fetch(&e, &app.status);
     let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
     let vs = e.versions(&rel);
@@ -383,19 +389,24 @@ fn file_page(app: &Arc<App>, q: &HashMap<String, String>) -> Resp {
         b.push_str(&format!("<div class=\"card {cls}\">{}</div>", esc(m)));
     }
     pending_notice(app, &mut b);
+    if !abs.exists() && !vs.is_empty() {
+        b.push_str("<div class=\"card notice\">このファイルは、いまはありません(削除されたか、名前が変わりました)。「この版に戻す」を押すと、その版の内容でファイルを作り直します。</div>");
+    }
     b.push_str("<div class=\"card\"><table><tr><th>日時</th><th>だれ</th><th>内容</th><th>大きさ</th><th></th></tr>");
     if vs.is_empty() {
         b.push_str("<tr><td colspan=\"5\" class=\"muted\">まだ版はありません。ファイルを保存すると、ここに版が増えていきます。</td></tr>");
     }
     for v in &vs {
-        b.push_str(&version_row(app, &e, &abs, v));
+        b.push_str(&version_row(app, &e, &abs, &rel, v));
     }
     b.push_str("</table><p class=\"muted\">「この版に戻す」を押しても、いまの内容は消えません。ひとつ前の版として残り、いつでも戻せます。</p></div>");
     page(app, &name, &b)
 }
 
-fn version_row(app: &App, e: &Engine, abs: &Path, v: &VersionView) -> String {
+fn version_row(app: &App, e: &Engine, abs: &Path, rel: &str, v: &VersionView) -> String {
     let mut tags = String::new();
+    let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
+    let here = path_key(rel);
     if v.is_current {
         tags.push_str("<span class=\"tag cur\">いまの内容</span>");
     }
@@ -403,7 +414,15 @@ fn version_row(app: &App, e: &Engine, abs: &Path, v: &VersionView) -> String {
         (Kind::Restore, Some(t)) => format!("{} の版に戻しました", short_time(t)),
         (Kind::Restore, None) => "過去の版に戻しました".into(),
         (Kind::Save, _) => "保存".into(),
+        (Kind::Delete, _) => match &v.renamed_to {
+            Some(to) if path_key(to) == here => format!("「{}」から名前を変えました", base(&v.path)),
+            Some(to) => format!("「{}」に名前を変えました", base(to)),
+            None => "削除しました".into(),
+        },
     };
+    if v.kind != Kind::Delete && path_key(&v.path) != here {
+        tags.push_str(&format!("<span class=\"tag\">前の名前「{}」のときの版</span>", esc(&base(&v.path))));
+    }
     if !v.mine {
         tags.push_str("<span class=\"tag other\">チームの人の版</span>");
     }
@@ -414,6 +433,16 @@ fn version_row(app: &App, e: &Engine, abs: &Path, v: &VersionView) -> String {
         tags.push_str("<span class=\"tag\">まだチームに共有していません</span>");
     }
     let path_enc = enc(&abs.display().to_string());
+    if v.kind == Kind::Delete {
+        // 削除の記録は中身を持たないので、戻す・書き出すは出さない
+        return format!(
+            "<tr><td>{}</td><td>{}</td><td>{}<br>{}</td><td></td><td></td></tr>",
+            esc(&local_time(&v.time)),
+            esc(&who(e, if v.mine { &e.cfg.device_id } else { "" }, &v.author)),
+            esc(&what),
+            tags
+        );
+    }
     let restore = if v.is_current {
         String::new()
     } else {
@@ -455,7 +484,7 @@ fn restore_post(app: &Arc<App>, q: &HashMap<String, String>) -> Resp {
 fn download(app: &Arc<App>, q: &HashMap<String, String>) -> Resp {
     let Some(e) = app.engine() else { return redirect(&format!("/setup?{}", app.t())) };
     let id = q.get("id").cloned().unwrap_or_default();
-    let Some(r) = e.get(&id) else { return Response::from_string("その版が見つかりません").with_status_code(404) };
+    let Some(r) = e.get(&id).filter(|r| r.kind != Kind::Delete) else { return Response::from_string("その版が見つかりません").with_status_code(404) };
     match e.materialize(&r) {
         Ok(bytes) => {
             let name = r.path.rsplit('/').next().unwrap_or("file");

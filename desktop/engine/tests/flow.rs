@@ -422,3 +422,114 @@ fn bomb_zip(declared: u32) -> Vec<u8> {
     le16(&mut o, &[0]);
     o
 }
+
+#[test]
+fn delete_is_recorded_and_the_file_can_be_restored() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let f = v.shared.join("資料").join("議事録.txt");
+    write(&f, b"v1");
+    let r1 = a.record_file(&f).unwrap().unwrap();
+    // まだあるうちは、何も記録しない
+    assert!(a.record_gone(&f).unwrap().is_empty());
+    fs::remove_file(&f).unwrap();
+    let d = a.record_gone(&f).unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].kind, Kind::Delete);
+    assert!(d[0].renamed_to.is_none() && d[0].is_valid_delete());
+    assert!(a.record_gone(&f).unwrap().is_empty(), "2 回目は記録しない");
+    let vs = a.versions("資料/議事録.txt");
+    assert_eq!(vs.len(), 2);
+    assert_eq!(vs[0].kind, Kind::Delete);
+    assert!(vs.iter().all(|x| !x.is_current), "ファイルが無いので、いまの内容は無い");
+    assert!(a.materialize(&a.get(&d[0].id).unwrap()).is_err());
+    assert!(a.restore("資料/議事録.txt", &d[0].id).is_err(), "削除の記録には戻せない");
+    // フォルダごと消えていても、戻せば作り直す
+    fs::remove_dir(v.shared.join("資料")).unwrap();
+    assert!(matches!(a.restore("資料/議事録.txt", &r1.id).unwrap(), RestoreOutcome::Stacked { saved_current: false, .. }));
+    assert_eq!(fs::read(&f).unwrap(), b"v1");
+    assert_eq!(a.versions("資料/議事録.txt")[0].kind, Kind::Restore);
+}
+
+#[test]
+fn rename_keeps_the_history_under_the_new_name() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let old = v.shared.join("見積.txt");
+    let new = v.shared.join("見積_確定.txt");
+    write(&old, b"v1");
+    let r1 = a.record_file(&old).unwrap().unwrap();
+    write(&old, b"v2");
+    a.record_file(&old).unwrap().unwrap();
+    fs::rename(&old, &new).unwrap();
+    // 監視は、ある方(新しい名前)を先に、無くなった方を後に扱う
+    a.record_file(&new).unwrap().unwrap();
+    let d = a.record_gone(&old).unwrap();
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].renamed_to.as_deref(), Some("見積_確定.txt"));
+    let vs = a.versions("見積_確定.txt");
+    assert_eq!(vs.len(), 4, "古い名前の 2 版 + 新しい名前の 1 版 + 名前の変更");
+    assert!(vs.iter().any(|x| x.path == "見積.txt" && x.kind == Kind::Save));
+    assert_eq!(vs.iter().filter(|x| x.is_current).count(), 1);
+    // 古い名前のときの版に、新しい名前のファイルを戻せる
+    a.restore("見積_確定.txt", &r1.id).unwrap();
+    assert_eq!(fs::read(&new).unwrap(), b"v1");
+    assert!(!old.exists());
+    // 古い名前の一覧は、名前の変更で終わる
+    let olds = a.versions("見積.txt");
+    assert_eq!(olds[0].renamed_to.as_deref(), Some("見積_確定.txt"));
+    // 関係のないファイルの版には戻せない
+    let other = v.shared.join("別.txt");
+    write(&other, b"x");
+    let ro = a.record_file(&other).unwrap().unwrap();
+    assert!(a.restore("見積_確定.txt", &ro.id).is_err());
+}
+
+#[test]
+fn deleting_a_folder_records_each_file_and_a_missing_shared_folder_records_nothing() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let dir = v.shared.join("2026年度");
+    for n in ["a.txt", "sub/b.txt"] {
+        write(&dir.join(n), n.as_bytes());
+        a.record_file(&dir.join(n)).unwrap().unwrap();
+    }
+    let keep = v.shared.join("2026年度以外.txt");
+    write(&keep, b"k");
+    a.record_file(&keep).unwrap().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    let d = a.record_gone(&dir).unwrap();
+    assert_eq!(d.len(), 2, "フォルダの中の 2 つだけ。名前が似ている隣のファイルは含めない");
+    // 共有フォルダそのものが見えないときは、何も記録しない(ドライブが外れた、など)
+    let gone_root = v.shared.with_file_name("外れたドライブ");
+    fs::rename(&v.shared, &gone_root).unwrap();
+    assert!(a.record_gone(&keep).unwrap().is_empty());
+}
+
+#[test]
+fn delete_and_rename_are_shared_and_echoes_are_dropped() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let b = Engine::open(cfg(&v.shared, "鈴木", "bbbb", "team1"), &v.b_dir).unwrap();
+    let old = v.shared.join("計画.txt");
+    let new = v.shared.join("計画_v2.txt");
+    write(&old, b"plan");
+    a.record_file(&old).unwrap().unwrap();
+    share::publish(&a).unwrap();
+    share::fetch(&b).unwrap();
+    // A が名前を変える。同じフォルダを見ている B の監視も、同じ変化を拾う(Drive が名前の変更を届けた)
+    fs::rename(&old, &new).unwrap();
+    a.record_file(&new).unwrap().unwrap();
+    a.record_gone(&old).unwrap();
+    b.record_file(&new).unwrap().unwrap();
+    let bd = b.record_gone(&old).unwrap();
+    assert_eq!(bd[0].renamed_to.as_deref(), Some("計画_v2.txt"));
+    share::publish(&a).unwrap();
+    let got = share::fetch(&b).unwrap();
+    assert_eq!((got.imported, got.rejected), (2, 0));
+    // B の写しは消えて、A の版だけが残る
+    assert_eq!(b.unpublished_count(), 0);
+    let vs = b.versions("計画_v2.txt");
+    assert_eq!(vs.len(), 3);
+    assert!(vs.iter().all(|x| x.author == "佐藤"));
+}

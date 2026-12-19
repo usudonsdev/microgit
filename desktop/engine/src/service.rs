@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 pub const QUIET: Duration = Duration::from_millis(1500);
 pub const FETCH_EVERY: Duration = Duration::from_secs(180);
 pub const CONVERT_AFTER: Duration = Duration::from_secs(5);
+/// 無くなったパスは、もう少し待ってから扱う。名前の変更では、新しい名前の側を先に記録しておき、古い名前の削除と結び付けるため
+pub const QUIET_GONE: Duration = Duration::from_millis(3000);
 
 /// 画面に出す状態
 #[derive(Default)]
@@ -48,10 +50,16 @@ pub fn run_fetch(e: &Engine, st: &Status) {
     st.last_fetch_unix.store(now_unix(), Ordering::Relaxed);
 }
 
-/// 共有フォルダの全ファイルを記録する(起動時)
+/// 共有フォルダの全ファイルを記録する(起動時)。
+/// 起動時には削除を記録しない(ドライブがまだつながっていないときに、全ファイルを削除と誤らないため。実装メモ §6)
 pub fn scan_all(e: &Engine) -> usize {
+    scan_dir(e, e.shared())
+}
+
+/// フォルダの中を記録する(起動時の全体と、監視で現れたフォルダ。フォルダの名前の変更や移動では、中のファイルの通知が来ないため)
+pub fn scan_dir(e: &Engine, dir: &Path) -> usize {
     let mut n = 0;
-    let mut stack = vec![e.shared().to_path_buf()];
+    let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for f in rd.flatten() {
@@ -124,15 +132,30 @@ pub fn run_loop(e: Arc<Engine>, st: Arc<Status>) -> anyhow::Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("監視が止まりました"),
         }
         let now = Instant::now();
-        let ready: Vec<PathBuf> = dirty.iter().filter(|(_, t)| now.duration_since(**t) >= QUIET).map(|(p, _)| p.clone()).collect();
-        for p in ready {
+        // ある(ファイル・フォルダ)ものを先に、無くなったものを後に扱う(名前の変更を見分けるため)
+        let mut ready: Vec<(bool, PathBuf)> = dirty
+            .iter()
+            .filter_map(|(p, t)| {
+                let here = std::fs::symlink_metadata(p).is_ok();
+                (now.duration_since(*t) >= if here { QUIET } else { QUIET_GONE }).then(|| (!here, p.clone()))
+            })
+            .collect();
+        ready.sort();
+        for (gone, p) in ready {
             dirty.remove(&p);
-            match e.record_file(&p) {
-                Ok(Some(_)) => {
+            let res = if gone {
+                e.record_gone(&p).map(|v| v.len())
+            } else if p.is_dir() {
+                Ok(if e.rel_of(&p).is_some() { scan_dir(&e, &p) } else { 0 })
+            } else {
+                e.record_file(&p).map(|r| r.is_some() as usize)
+            };
+            match res {
+                Ok(0) => {}
+                Ok(_) => {
                     last_save = Instant::now();
                     need_convert = true;
                 }
-                Ok(None) => {}
                 Err(err) => *st.last_error.lock().unwrap() = Some(format!("{}: {err:#}", p.display())),
             }
         }

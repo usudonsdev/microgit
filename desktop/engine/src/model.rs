@@ -14,6 +14,9 @@ pub enum Kind {
     Save,
     /// 過去の版を同じファイルに重ねたもの(設計メモ §7.1)
     Restore,
+    /// ファイルが無くなった(削除、または名前の変更の元)。中身は持たない(チャンクは空、size 0、sha256 は空文字)。
+    /// 名前の変更なら `renamed_to` に新しい名前を入れる。新しい名前の側の一覧は、これをたどって古い名前の版も出す(実装メモ §6)
+    Delete,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,6 +61,9 @@ pub struct Record {
     /// この端末が記録したときに知っていた、同じファイルの最新の版。分岐の見分けに使う(設計メモ §7.3)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// `kind == Delete` で、名前の変更だったときの新しいパス(共有フォルダからの相対、区切りは `/`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_to: Option<String>,
     pub size: u64,
     /// ファイル全体の SHA-256。戻すときに必ず照らす(preflate メモ §4 の 6)
     pub sha256: String,
@@ -67,12 +73,26 @@ pub struct Record {
 impl Record {
     /// `id` を決める値。中身の持ち方は含めない
     pub fn compute_id(&self) -> String {
-        let key = serde_json::json!({
+        let mut key = serde_json::json!({
             "format": self.format, "device": self.device, "seq": self.seq, "path": self.path,
             "time": self.time, "kind": self.kind, "restored_from": self.restored_from,
             "parent": self.parent, "size": self.size, "sha256": self.sha256,
         });
+        // 後から足した項目は、値があるときだけ含める(足す前の記録の id を変えないため)
+        if let Some(t) = &self.renamed_to {
+            key["renamed_to"] = serde_json::json!(t);
+        }
         crate::util::sha256_hex(key.to_string().as_bytes())
+    }
+
+    /// 削除の記録として形が正しいか(中身を持たない)。Fetch で、他の端末の記録を確かめるのに使う
+    pub fn is_valid_delete(&self) -> bool {
+        self.kind == Kind::Delete
+            && self.size == 0
+            && self.sha256.is_empty()
+            && self.restored_from.is_none()
+            && matches!(&self.content, Content::Whole { chunks } if chunks.is_empty())
+            && self.renamed_to.as_deref().is_none_or(crate::util::is_safe_rel)
     }
 
     pub fn chunk_ids(&self) -> Vec<String> {
