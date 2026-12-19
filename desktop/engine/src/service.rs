@@ -18,6 +18,9 @@ pub const QUIET: Duration = Duration::from_millis(1500);
 pub const FETCH_EVERY: Duration = Duration::from_secs(180);
 pub const CONVERT_AFTER: Duration = Duration::from_secs(5);
 /// 無くなったパスは、もう少し待ってから扱う。名前の変更では、新しい名前の側を先に記録しておき、古い名前の削除と結び付けるため
+/// 古いチャンクの整理: 起動して最初の裏の分割の後と、それから 6 時間おき。更新から 10 分たったものだけを消す
+pub const GC_EVERY: Duration = Duration::from_secs(6 * 3600);
+pub const GC_MIN_AGE: Duration = Duration::from_secs(600);
 pub const QUIET_GONE: Duration = Duration::from_millis(3000);
 
 /// 画面に出す状態
@@ -118,6 +121,7 @@ pub fn run_loop(e: Arc<Engine>, st: Arc<Status>) -> anyhow::Result<()> {
     let mut last_fetch = Instant::now();
     let mut last_save = Instant::now();
     let mut need_convert = true;
+    let mut last_gc: Option<Instant> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(300)) {
             Ok(p) => {
@@ -174,6 +178,12 @@ pub fn run_loop(e: Arc<Engine>, st: Arc<Status>) -> anyhow::Result<()> {
             need_convert = false;
             if let Err(err) = e.convert_pending() {
                 *st.last_error.lock().unwrap() = Some(format!("裏での整理に失敗: {err:#}"));
+            }
+        }
+        if !need_convert && dirty.is_empty() && last_gc.is_none_or(|t| now.duration_since(t) >= GC_EVERY) {
+            last_gc = Some(Instant::now());
+            if let Err(err) = e.gc_local(GC_MIN_AGE) {
+                eprintln!("古いチャンクの整理をしなかった: {err:#}"); // 画面には出さない(利用者にできることが無く、履歴は失われていない)
             }
         }
     }

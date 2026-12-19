@@ -533,3 +533,41 @@ fn delete_and_rename_are_shared_and_echoes_are_dropped() {
     assert_eq!(vs.len(), 3);
     assert!(vs.iter().all(|x| x.author == "佐藤"));
 }
+
+#[test]
+fn local_gc_removes_only_chunks_no_record_uses() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let f = v.shared.join("見積.xlsx");
+    write(&f, &fixture("sample.xlsx"));
+    let r = a.record_file(&f).unwrap().unwrap();
+    let whole = r.chunk_ids();
+    assert_eq!(a.convert_pending().unwrap(), 1);
+    let split = a.get(&r.id).unwrap().chunk_ids();
+    let dead: Vec<_> = whole.iter().filter(|c| !split.contains(c)).cloned().collect();
+    assert!(!dead.is_empty(), "分けた後は、全体の形のチャンクが使われなくなる");
+    // 新しすぎるものは消さない
+    assert_eq!(a.gc_local(std::time::Duration::from_secs(600)).unwrap().removed, 0);
+    let s = a.gc_local(std::time::Duration::ZERO).unwrap();
+    assert_eq!(s.removed, dead.len());
+    assert!(dead.iter().all(|c| !a.local.has(c)));
+    assert_eq!(a.materialize(&a.get(&r.id).unwrap()).unwrap(), fixture("sample.xlsx"));
+    // 共有フォルダのチャンクは触らない
+    share::publish(&a).unwrap();
+    let remote = engine::store::ChunkStore::new(v.shared.join(HISTORY_DIR).join("chunks"));
+    let n_remote = remote.list_files().len();
+    a.gc_local(std::time::Duration::ZERO).unwrap();
+    assert_eq!(remote.list_files().len(), n_remote);
+    // この版で読めない記録(新しい版のアプリが書いた、など)のチャンクも残す
+    let extra = a.local.put(b"future-chunk").unwrap();
+    let dir = v.a_dir.join("stores");
+    let rec_dir = fs::read_dir(&dir).unwrap().flatten().next().unwrap().path().join("records").join("aaaa");
+    fs::write(rec_dir.join(format!("{:08}-{}.json", 999, "f".repeat(64))), format!("{{\"kind\":\"future\",\"blob\":[\"{extra}\"]}}")).unwrap();
+    a.gc_local(std::time::Duration::ZERO).unwrap();
+    assert!(a.local.has(&extra));
+    // JSON として読めない記録があれば、何も消さない
+    let orphan = a.local.put(b"orphan").unwrap();
+    fs::write(rec_dir.join("broken.json"), "{not json").unwrap();
+    assert!(a.gc_local(std::time::Duration::ZERO).is_err());
+    assert!(a.local.has(&orphan));
+}

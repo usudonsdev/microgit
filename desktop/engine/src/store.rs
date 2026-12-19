@@ -73,6 +73,34 @@ impl ChunkStore {
     }
 }
 
+impl ChunkStore {
+    /// 置き場の中のファイルを、(名前, パス, 更新時刻, 大きさ) で並べる。チャンクの名前の形でないもの(書きかけの一時ファイルなど)も含める
+    pub fn list_files(&self) -> Vec<(String, PathBuf, std::time::SystemTime, u64)> {
+        let mut out = Vec::new();
+        let Ok(top) = fs::read_dir(&self.root) else { return out };
+        for d in top.flatten() {
+            if !d.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Ok(rd) = fs::read_dir(d.path()) else { continue };
+            for f in rd.flatten() {
+                let Ok(m) = f.metadata() else { continue };
+                if !m.is_file() {
+                    continue;
+                }
+                let t = m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                out.push((f.file_name().to_string_lossy().to_string(), f.path(), t, m.len()));
+            }
+        }
+        out
+    }
+}
+
+/// チャンクの名前の形か(小文字の 16 進 64 桁)
+pub fn is_chunk_name(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 pub fn decode_verify(id: &str, raw: &[u8]) -> Result<Vec<u8>> {
     let d = zstd::decode_all(raw).map_err(|e| anyhow!("チャンク {id} を展開できない: {e}"))?;
     if sha256_hex(&d) != id {

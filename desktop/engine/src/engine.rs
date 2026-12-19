@@ -42,6 +42,9 @@ pub struct Engine {
     pub(crate) op: Mutex<()>,
     /// 分けられない(ZIP でない、分けても一致しない、読めない)と分かった記録。毎回読み直さないため(レビュー #5)
     no_convert: Mutex<std::collections::HashSet<String>>,
+    /// チャンクを入れてから記録を書くまでの間は read で持つ。古いチャンクの整理(gc_local)は write で持つ。
+    /// 整理が、入れたばかりでまだ記録に載っていないチャンク(または、すでにあったので入れ直さなかったチャンク)を消さないため
+    chunk_use: std::sync::RwLock<()>,
     pub dir: PathBuf,
     pub local: ChunkStore,
     records_dir: PathBuf,
@@ -93,6 +96,7 @@ impl Engine {
             team: Mutex::new(cfg.team_id.clone()),
             op: Mutex::new(()),
             no_convert: Mutex::new(Default::default()),
+            chunk_use: std::sync::RwLock::new(()),
             cfg,
             dir: dir.to_path_buf(),
             local,
@@ -247,6 +251,7 @@ impl Engine {
                 }
             }
         }
+        let _use = self.chunk_use.read().unwrap();
         let chunks = self.local.put_chunked(bytes)?;
         let mut g = self.inner.lock().unwrap();
         // ロックを取り直した後で、もう一度だけ確かめる(監視と復元が同時に来たとき)
@@ -690,6 +695,66 @@ fn now_rfc3339(g: &Inner, rel: &str) -> String {
             (t + chrono::Duration::milliseconds(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
         }
         _ => now,
+    }
+}
+
+/// 古いチャンクの整理の結果
+#[derive(Debug, Default, PartialEq)]
+pub struct GcSummary {
+    pub removed: usize,
+    pub bytes: u64,
+}
+
+impl Engine {
+    /// 手元の置き場から、どの記録も使っていないチャンクを消す(実装メモ §6)。
+    /// 使っていないチャンクができるのは、裏で ZIP を分けた形に置き換えたとき(元の全体の形のチャンク)、写しの記録を消したとき、
+    /// 取り込みで確かめて捨てた記録のチャンク、など。
+    /// - 共有フォルダの履歴フォルダのチャンクは、決して消さない(チームの人の記録が使う。Drive のゴミ箱にも入るため)。
+    /// - 使っているかは、記録のファイルをディスクから読み直し、中の 64 桁の 16 進の文字列をすべて「使っている」とみなす。
+    ///   この版のアプリが読めない記録(新しい版のアプリが書いたもの、など)のチャンクも消さないため。JSON として読めない記録が 1 つでもあれば、何も消さない。
+    /// - 更新から `min_age` たっていないファイルは消さない(念のため)。
+    pub fn gc_local(&self, min_age: std::time::Duration) -> Result<GcSummary> {
+        let _op = self.op.lock().unwrap();
+        let _use = self.chunk_use.write().unwrap();
+        let mut used = std::collections::HashSet::new();
+        for dev in fs::read_dir(&self.records_dir)? {
+            let dev = dev?;
+            if !dev.file_type()?.is_dir() {
+                continue;
+            }
+            for f in fs::read_dir(dev.path())? {
+                let f = f?;
+                let name = f.file_name().to_string_lossy().to_string();
+                if !name.ends_with(".json") {
+                    continue;
+                }
+                let s = fs::read_to_string(f.path())?;
+                let v: serde_json::Value = serde_json::from_str(&s).with_context(|| format!("記録 {} が JSON として読めないので、整理しない", f.path().display()))?;
+                collect_hex64(&v, &mut used);
+            }
+        }
+        let now = std::time::SystemTime::now();
+        let mut sum = GcSummary::default();
+        for (name, path, mtime, len) in self.local.list_files() {
+            let old = now.duration_since(mtime).map(|d| d >= min_age).unwrap_or(false);
+            let garbage = if crate::store::is_chunk_name(&name) { !used.contains(&name) } else { name.starts_with(".tmp-") };
+            if old && garbage && fs::remove_file(&path).is_ok() {
+                sum.removed += 1;
+                sum.bytes += len;
+            }
+        }
+        Ok(sum)
+    }
+}
+
+fn collect_hex64(v: &serde_json::Value, out: &mut std::collections::HashSet<String>) {
+    match v {
+        serde_json::Value::String(s) if crate::store::is_chunk_name(s) => {
+            out.insert(s.clone());
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_hex64(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| collect_hex64(x, out)),
+        _ => {}
     }
 }
 
