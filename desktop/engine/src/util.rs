@@ -96,6 +96,26 @@ pub fn is_safe_rel(rel: &str) -> bool {
         && !is_ignored_rel(rel)
 }
 
+/// オンライン専用(クラウドにだけあって、読むとダウンロードが始まる)ファイルか。
+/// Windows のファイル属性 OFFLINE・RECALL_ON_OPEN・RECALL_ON_DATA_ACCESS で見る。
+/// 【未検証】Drive for desktop のストリーミングが、これらの属性を付けるかは実機で確かめていない(設計メモ §6 の検証 3)。
+/// 付けない場合は、ここは常に false になり、起動時の確認が中身を読む(=ダウンロードさせる)ことがある
+pub fn is_online_only(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_OPEN: u32 = 0x0004_0000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        meta.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 pub fn abs_from_rel(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
     for s in rel.split('/') {

@@ -198,6 +198,10 @@ fn home(app: &Arc<App>) -> Resp {
         b.push_str(&format!("<div class=\"card err\">うまくいかなかったことがあります: {}</div>", esc(&err)));
     }
     pending_notice(app, &mut b);
+    let (_, online) = online_only_count(e.shared());
+    if online > 0 {
+        b.push_str(&format!("<div class=\"card notice\">このフォルダには、パソコンに保存されていない(オンライン専用の)ファイルが {online} 個以上あります。オンライン専用のファイルは、保存しても過去のバージョンが残りません。Google ドライブの設定で、このフォルダを「オフラインで使用可能」にしてください。</div>"));
+    }
     let n = e.unpublished_count();
     b.push_str("<div class=\"card\">");
     if n == 0 {
@@ -281,6 +285,32 @@ pub fn setup_checks() -> Vec<(bool, String)> {
         None => v.push((false, "このパソコンでは、Google ドライブの有無を確かめられません。".into())),
     }
     v
+}
+
+/// 共有フォルダの中に、オンライン専用のファイルがあるか(先頭から最大 200 個を見る)。設計メモ §9.2 の確認 4
+pub fn online_only_count(folder: &Path) -> (usize, usize) {
+    let (mut seen, mut online) = (0, 0);
+    let mut stack = vec![folder.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for f in rd.flatten() {
+            if seen >= 200 {
+                return (seen, online);
+            }
+            let Ok(m) = f.metadata() else { continue };
+            if m.is_dir() {
+                if f.file_name() != share::HISTORY_DIR {
+                    stack.push(f.path());
+                }
+            } else {
+                seen += 1;
+                if crate::util::is_online_only(&m) {
+                    online += 1;
+                }
+            }
+        }
+    }
+    (seen, online)
 }
 
 /// 選んだフォルダを確かめて、設定を作る(設計メモ §9.2 の確認 3・5、§3.1 の目印)

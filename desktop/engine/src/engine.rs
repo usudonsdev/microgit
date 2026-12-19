@@ -221,7 +221,12 @@ impl Engine {
     /// 最新の版が他の人のもので、中身が同じなら、Drive が届けた本文なので記録しない(設計メモ §4 の表)。
     pub fn record_file(&self, abs: &Path) -> Result<Option<Record>> {
         let Some(rel) = self.rel_of(abs) else { return Ok(None) };
-        if !abs.is_file() {
+        let Ok(meta) = fs::metadata(abs) else { return Ok(None) };
+        if !meta.is_file() {
+            return Ok(None);
+        }
+        // オンライン専用のファイルは読まない(読むとダウンロードが始まる。手元にあるのは他の人の変更なので、取り込みで足りる)
+        if crate::util::is_online_only(&meta) {
             return Ok(None);
         }
         let bytes = Self::read_file(abs)?;

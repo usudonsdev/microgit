@@ -65,6 +65,9 @@ pub fn scan_all(e: &Engine) -> usize {
                     stack.push(p);
                 }
             } else if ft.is_file() {
+                if unchanged_since_last_record(e, &p) {
+                    continue; // 中身を読まずに済ませる(起動のたびに全ファイルを読まない)
+                }
                 if let Ok(Some(_)) = e.record_file(&p) {
                     n += 1;
                 }
@@ -72,6 +75,16 @@ pub fn scan_all(e: &Engine) -> usize {
         }
     }
     n
+}
+
+/// 大きさが最新の版と同じで、更新時刻が最新の版の記録より前なら、変わっていないとみなす(起動時の確認だけで使う)
+fn unchanged_since_last_record(e: &Engine, p: &Path) -> bool {
+    let (Some(rel), Ok(meta)) = (e.rel_of(p), std::fs::metadata(p)) else { return false };
+    let Some(last) = e.latest(&rel) else { return false };
+    let Ok(mtime) = meta.modified() else { return false };
+    let Ok(t) = chrono::DateTime::parse_from_rfc3339(&last.time) else { return false };
+    let mtime: chrono::DateTime<chrono::Utc> = mtime.into();
+    meta.len() == last.size && mtime <= t.with_timezone(&chrono::Utc)
 }
 
 /// 監視と自動の Fetch を、呼び出したスレッドで回し続ける
