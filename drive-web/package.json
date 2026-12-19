@@ -1,6 +1,6 @@
 {
   "name": "vereve-drive-web",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "verEve の Drive 版（Chrome 拡張）。Google ドライブの画面から、ファイルの版を層で残し、ブランチを図で見て、前の版にさかのぼる",
   "license": "SEE LICENSE IN ../LICENCE.md",
