@@ -4,7 +4,7 @@
     "description": "Extension name"
   },
   "extDescription": {
-    "message": "Versions and branches for Google Drive™ files, no renaming. See changes per Excel cell, Word paragraph, slide and audio second.",
+    "message": "Versions and branches for Google Drive™ files, no renaming. See changes per Excel cell, Word paragraph, slide, audio/video second.",
     "description": "Extension description (max 132 chars)"
   },
   "actionTitle": {
