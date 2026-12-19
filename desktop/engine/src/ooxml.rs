@@ -10,6 +10,14 @@ use preflate_rs::{preflate_whole_deflate_stream, recreate_whole_deflate_stream, 
 pub const FORMAT_VERSION: u32 = 1;
 pub const PREFLATE_VERSION: &str = "0.7.6";
 
+/// 上限(ZIP 爆弾の対策。実装メモ §4 の「他」)。これを超える文書は分けずに全体で持つ(戻せることは変わらない)。
+/// 1 つの部品の展開後の大きさ。preflate はこれを超えると中断する
+pub const MAX_PART_PLAIN: usize = 64 << 20;
+/// 全部品の展開後の合計(中央ディレクトリの申告値と、実際に展開した量の両方で見る)
+pub const MAX_TOTAL_PLAIN: u64 = 256 << 20;
+/// 分けるのを試みるファイルの大きさ
+pub const MAX_FILE: usize = 200 << 20;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartData {
     /// 展開した中身 + 補正データ。中身は内容で分割して重複を省ける
@@ -38,6 +46,7 @@ fn u32le(b: &[u8], o: usize) -> Option<u32> { b.get(o..o + 4).map(|s| u32::from_
 
 /// 中央ディレクトリから、(名前, 方式, 圧縮データの開始, 長さ) を読む。ZIP64・暗号化・分割 ZIP は扱わない(None)
 fn entries(b: &[u8]) -> Option<Vec<(String, u16, usize, usize)>> {
+    let mut declared: u64 = 0;
     let min = b.len().saturating_sub(22 + 65535);
     let eocd = (min..=b.len().checked_sub(22)?).rev().find(|&i| u32le(b, i) == Some(0x0605_4b50))?;
     let n = u16le(b, eocd + 10)? as usize;
@@ -49,6 +58,8 @@ fn entries(b: &[u8]) -> Option<Vec<(String, u16, usize, usize)>> {
         let flags = u16le(b, p + 8)?;
         let method = u16le(b, p + 10)?;
         let csize = u32le(b, p + 20)?;
+        declared += u32le(b, p + 24)? as u64;
+        if declared > MAX_TOTAL_PLAIN { return None; }
         let (nl, el, cl) = (u16le(b, p + 28)? as usize, u16le(b, p + 30)? as usize, u16le(b, p + 32)? as usize);
         let lho = u32le(b, p + 42)?;
         if flags & 1 != 0 || csize == 0xFFFF_FFFF || lho == 0xFFFF_FFFF { return None; }
@@ -73,7 +84,9 @@ fn split_part(method: u16, raw: &[u8]) -> PartData {
         8 => {
             // 不正な入力で中が panic しても、その部品だけ Raw に落とす
             let r = std::panic::catch_unwind(|| {
-                let (res, plain) = preflate_whole_deflate_stream(raw, &PreflateConfig::default()).ok()?;
+                let cfg = PreflateConfig { plain_text_limit: MAX_PART_PLAIN, ..PreflateConfig::default() };
+                let (res, plain) = preflate_whole_deflate_stream(raw, &cfg).ok()?;
+                if plain.text().len() > MAX_PART_PLAIN { return None; }
                 if res.compressed_size != raw.len() { return None; }
                 let plain = plain.text().to_vec();
                 let re = recreate_whole_deflate_stream(&plain, &res.corrections).ok()?;
@@ -87,7 +100,9 @@ fn split_part(method: u16, raw: &[u8]) -> PartData {
 
 pub fn split(b: &[u8]) -> Split {
     let whole = || Split::Whole { bytes: b.to_vec() };
+    if b.len() > MAX_FILE { return whole(); }
     let Some(es) = entries(b) else { return whole() };
+    let mut total: u64 = 0;
     let mut skeleton = Vec::new();
     let mut offsets = Vec::new();
     let mut parts = Vec::new();
@@ -95,7 +110,13 @@ pub fn split(b: &[u8]) -> Split {
     for (name, method, start, len) in es {
         skeleton.extend_from_slice(&b[last..start]);
         offsets.push(skeleton.len() as u64);
-        parts.push(Part { name, data: split_part(method, &b[start..start + len]) });
+        let data = split_part(method, &b[start..start + len]);
+        total += match &data {
+            PartData::Preflate { plain, .. } | PartData::Stored { plain } => plain.len() as u64,
+            PartData::Raw { compressed } => compressed.len() as u64,
+        };
+        if total > MAX_TOTAL_PLAIN { return whole(); }
+        parts.push(Part { name, data });
         last = start + len;
     }
     skeleton.extend_from_slice(&b[last..]);

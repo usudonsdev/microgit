@@ -382,3 +382,43 @@ fn records_pointing_into_history_folder_are_rejected() {
     assert!(engine::util::is_safe_rel("営業部/見積.xlsx"));
     assert_eq!(share::fetch(&b).unwrap().imported, 1);
 }
+
+#[test]
+fn zip_bomb_is_kept_whole_and_still_restores() {
+    // 展開後の大きさを 300 MB と申告する部品を 1 つ持つ ZIP。上限を超えるので、分けずに全体で持つ
+    let bytes = bomb_zip(300 << 20);
+    match engine::ooxml::split(&bytes) {
+        engine::ooxml::Split::Whole { bytes: b } => assert_eq!(b, bytes),
+        _ => panic!("上限を超える文書は分けない"),
+    }
+    // 申告が小さければ分ける(この ZIP 自体は正しい形であることの確認)
+    assert!(matches!(engine::ooxml::split(&bomb_zip(0)), engine::ooxml::Split::Zip { .. }));
+}
+
+/// 部品 1 つ(中身は空の deflate)で、展開後の大きさだけを `declared` と申告する ZIP
+fn bomb_zip(declared: u32) -> Vec<u8> {
+    let name = b"xl/sharedStrings.xml";
+    let comp: [u8; 2] = [0x03, 0x00]; // 空の deflate(固定ハフマンの終端だけ)
+    let mut o: Vec<u8> = Vec::new();
+    let le16 = |o: &mut Vec<u8>, v: &[u16]| v.iter().for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
+    let le32 = |o: &mut Vec<u8>, v: &[u32]| v.iter().for_each(|x| o.extend_from_slice(&x.to_le_bytes()));
+    le32(&mut o, &[0x04034b50]);
+    le16(&mut o, &[20, 0, 8, 0, 0x21]);
+    le32(&mut o, &[0, comp.len() as u32, declared]);
+    le16(&mut o, &[name.len() as u16, 0]);
+    o.extend_from_slice(name);
+    o.extend_from_slice(&comp);
+    let cd = o.len() as u32;
+    le32(&mut o, &[0x02014b50]);
+    le16(&mut o, &[20, 20, 0, 8, 0, 0x21]);
+    le32(&mut o, &[0, comp.len() as u32, declared]);
+    le16(&mut o, &[name.len() as u16, 0, 0, 0, 0]);
+    le32(&mut o, &[0, 0]);
+    o.extend_from_slice(name);
+    let cd_len = o.len() as u32 - cd;
+    le32(&mut o, &[0x06054b50]);
+    le16(&mut o, &[0, 0, 1, 1]);
+    le32(&mut o, &[cd_len, cd]);
+    le16(&mut o, &[0]);
+    o
+}
