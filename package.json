@@ -1,6 +1,6 @@
 {
   "name": "vereve",
-  "displayName": "verEve",
+  "displayName": "verEve — Local History on every save",
   "version": "6.0.0",
   "publisher": "usudonsdev",
   "description": "Local history on every save: snapshots your workspace each time you save, kept apart from your Git commits. Jump back to any point in one click. / 保存のたびに自動で履歴を残し、好きな時点にワンクリックで戻せます",

@@ -21,7 +21,7 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - **巻き戻し・ジャンプで、未保存の編集があるファイルを書き換えない**（診断 S-15 の続き。設計方針 §2.1.1 の B）。以前は、ディスクを書き換えたうえでエディタを読み直さないだけだったため、保存すると巻き戻しの結果が消えた。除外したファイルは通知と verEve Output で知らせる。保存すると、その内容が新しい記録になる
 
 ### Added
-- **ストアのページ（Marketplace・Open VSX）向けの掲載情報**（2026-12-19）：ストア用のアイコン `media/vereve.png`（256×256。元は `assets/vereve-icon.svg`）、英語を先にした短い説明、検索用の `keywords`（`local history` など 12 個）、ストアの説明文（`README-marketplace.md`）の英語版（日本語の説明の前に置いた）。拡張機能の動きは変わらない。理由は [docs/release.md](docs/release.md) §9
+- **ストアのページ（Marketplace・Open VSX）向けの掲載情報**（2026-12-19）：ストア用のアイコン `media/vereve.png`（256×256。元は `assets/vereve-icon.svg`）、英語を先にした短い説明、検索用の `keywords`（`local history` など 12 個）、ストアの説明文（`README-marketplace.md`）の英語版（日本語の説明の前に置いた）。表示名を `verEve — Local History on every save` にした（検索語を後ろに足した。設定の見出しやコマンドの接頭辞は `verEve` のまま）。拡張機能の動きは変わらない。理由は [docs/release.md](docs/release.md) §9
 - **旧設定の引き継ぎ**：初回の起動で、旧 `microgit.*` の設定（グローバル・ワークスペース）を、同じ範囲の未設定の `vereve.*` へコピーし、一度だけ知らせる。旧キーは消さず、新キーの既存の値は上書きしない
 - **旧 MicroGit との共存対策**：旧 `usudonsdev.microgit` が有効だと、同じ shadow リポジトリへ二重に記録して競合するため、verEve は記録を始めず「旧 MicroGit が有効です。旧拡張を無効化またはアンインストールしてから再読み込みしてください」と警告する
 - `package.json` の contributes と、コード中のコマンド・設定・ビューの文字列が一致することを確かめる単体テスト

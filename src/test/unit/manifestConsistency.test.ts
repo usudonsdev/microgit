@@ -45,9 +45,10 @@ const contributedCommands: string[] = contributes.commands.map((c: { command: st
 const settingKeys: string[] = Object.keys(contributes.configuration.properties);
 
 describe('package.json とソースの一致（改名後の名称）', () => {
-    test('拡張 ID は usudonsdev.vereve、表示名は verEve', () => {
+    // 表示名はストアの検索語を後ろに足している（2026-12-19、docs/release.md §9.3）。名前の部分は verEve のまま
+    test('拡張 ID は usudonsdev.vereve、表示名は verEve で始まる', () => {
         assert.strictEqual(`${pkg.publisher}.${pkg.name}`, 'usudonsdev.vereve');
-        assert.strictEqual(pkg.displayName, 'verEve');
+        assert.strictEqual(pkg.displayName, 'verEve — Local History on every save');
         assert.strictEqual(contributes.configuration.title, 'verEve');
     });
 

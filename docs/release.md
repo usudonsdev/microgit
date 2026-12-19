@@ -263,4 +263,12 @@ verEve では：
 | 説明文（`README-marketplace.md`） | 冒頭に英語版を足し、その後に「日本語」の見出しで従来の日本語の説明 | 英語の内容は日本語の説明の要約（「困ったとき」の表などは省いた）。日本語の説明を直したら英語版も合わせる |
 | VSIX の確認（`scripts/package-vsix.mjs`） | 入ってよいものの一覧に `extension/media/*.png` を足した | 足さないと PNG が「一覧に無い」として止まる |
 
-**まだしていないこと（次の候補）**：表示名に検索語を入れる（例：`verEve — Local History on every save`。表示名は検索の順位に強く効くが、名前の見え方の判断なので運営者に任せる）、README・Zenn・Qiita の記事に Marketplace と Open VSX へのリンクを「VS Code はこちら／Cursor はこちら」で分けて置く（2026-12-19 時点でどこにも無い）、Marketplace の認証を Entra ID に移して 6.0.0 を公開する（§3.1）。
+**まだしていないこと（次の候補）**：README・Zenn・Qiita の記事に Marketplace と Open VSX へのリンクを「VS Code はこちら／Cursor はこちら」で分けて置く（2026-12-19 時点でどこにも無い）、Marketplace の認証を Entra ID に移して 6.0.0 を公開する（§3.1）。
+
+### 9.3 表示名に検索語を足した（2026-12-19、運営者の決定）
+
+`displayName` を `verEve` → `verEve — Local History on every save` にした。表示名は Marketplace の検索の順位と一覧の見出しに強く効き、「verEve」だけでは何をするものか伝わらないため。
+
+- 変えたのは `displayName` だけ。設定の見出し（`contributes.configuration.title`）、コマンドの接頭辞（`verEve: `）、ステータスバー、アクティビティバーの名前は `verEve` のまま（エディタの中では短い名前のほうが読みやすい）。拡張機能の一覧（サイドバー）では長い表示名が出る。
+- 単体テスト `src/test/unit/manifestConsistency.test.ts` の期待値も合わせた。
+- 却下した案：`verEve (Local History)`（検索語として「on every save」が既存の「Local History」との違いを言えない）、表示名を変えず `keywords` だけに頼る（`keywords` は表示名ほど順位に効かない、と理解している。未確認）。
