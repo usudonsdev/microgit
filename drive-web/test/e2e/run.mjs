@@ -1,5 +1,5 @@
 // 拡張機能（dist/）を本物の Chromium に読み込んで通す: 見本（?demo=）で 取り込み → 差分 → ブランチ → 上げる → 採用 → 戻す → 取り出す、
-// Word・PowerPoint の差分、Drive の画面のボタン（drive.google.com はネットにつながず、Playwright の route で偽のページを返す）。
+// Word・PowerPoint・音声・動画の差分、Drive の画面のボタン（drive.google.com はネットにつながず、Playwright の route で偽のページを返す）。
 // 画面写真は .e2e-shots/（git に入れない）。console のエラー・CSP の違反があれば失敗にする。
 import { chromium } from 'playwright';
 import { mkdirSync, readFileSync, rmSync } from 'node:fs';
@@ -257,6 +257,40 @@ try {
         await page.getByTestId('audio-diff').screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-audio.png') });
     }
     ok('音声: 波形を並べ、足した・消した・音量だけ変えた区間を秒で出し、タグの違いも出す');
+
+    // 動画: 見本の 4 版（D を挟む・B を E に差し替える・頭の 1 秒を切る。同梱の webm）を取り込み、場面の区間と見本の絵、音の区間を出す
+    await page.goto(`${base}?demo=video`);
+    await page.getByTestId('import').click();
+    await waitIdle();
+    await page.getByTestId('nav-commits').click();
+    const videoDone = page.locator('[data-testid="video-diff"]:not([aria-busy])');
+    const sceneOf = async (nth) => {
+        await page.getByTestId('nav-commits').click();
+        // 一覧は新しい順: 0 頭を切った / 1 差し替えた / 2 挟んだ / 3 最初
+        await page.getByTestId('commit-row').nth(nth).locator('.commit-title').click();
+        await videoDone.waitFor({ timeout: 30000 });
+        return page.getByTestId('video-region').allTextContents();
+    };
+    regions = await sceneOf(2);
+    expect(regions.length === 1 && regions[0].includes('足した') && regions[0].includes('0:03.0') && regions[0].includes('3.0 秒'), regions.join(' | '));
+    expect(await page.getByTestId('band-before').isVisible() && await page.getByTestId('band-after').isVisible(), '時間の帯が 2 つ');
+    expect(await page.locator('[data-testid="video-region"] img.video-thumb').count() === 1, '足した場面の見本の絵が 1 枚（前の版の側は無い）');
+    const audioOfVideo = await page.getByTestId('video-audio-region').allTextContents();
+    expect(audioOfVideo.length === 1 && audioOfVideo[0].includes('足した'), `動画の音の区間: ${audioOfVideo.join(' | ')}`);
+    // 見比べのボタンで、欄の中の動画が出る
+    await page.getByTestId('play-after').first().click();
+    await page.getByTestId('video-player').waitFor();
+    regions = await sceneOf(1);
+    expect(regions.length === 1 && regions[0].includes('変えた') && regions[0].includes('0:06.0'), regions.join(' | '));
+    expect(await page.locator('[data-testid="video-region"] img.video-thumb').count() === 2, '差し替えた場面の見本の絵が前後 2 枚');
+    regions = await sceneOf(0);
+    expect(regions.length === 1 && regions[0].includes('消した') && regions[0].includes('0:00.0') && regions[0].includes('1.0 秒'), regions.join(' | '));
+    await shot('video');
+    if (process.env.SHOT_DIR) {
+        regions = await sceneOf(1);
+        await page.getByTestId('video-diff').screenshot({ path: join(process.env.SHOT_DIR, 'drive-web-video.png') });
+    }
+    ok('動画: 場面ごとに足した・差し替えた・消したを秒で出し、見本の絵と音の区間も出す');
 
     // Drive の画面のボタン: 偽の Drive のページ（プレビューの URL・一覧で 1 つ選んだ状態）で出て、押すと拡張機能の画面が開く
     await ctx.route('https://drive.google.com/**', (r) => r.fulfill({ contentType: 'text/html; charset=utf-8', body:

@@ -305,5 +305,14 @@ a.chip:hover { text-decoration: none; filter: brightness(.97); }
 .wave-changed { fill: var(--orange); }
 .audio-region { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); }
 .audio-region:last-child { border-bottom: 0; }
+.video-band { height: 24px; }
+.video-thumbs { display: inline-flex; gap: 6px; align-items: center; flex: none; }
+.video-thumb { width: 120px; height: auto; border-radius: 4px; border: 1px solid var(--line-soft); background: #000; display: block; }
+.video-thumb-none { display: inline-flex; width: 120px; height: 68px; align-items: center; justify-content: center; background: var(--subtle); }
+.video-player[hidden], .video-thumb[hidden] { display: none; }
+.video-player { display: block; width: 100%; max-width: 640px; margin: 10px 0 4px; border-radius: 6px; background: #000; }
+.video-audio { margin-top: 10px; }
+.video-audio h3 { margin: 6px 0; }
+@media (max-width: 720px) { .video-region { flex-wrap: wrap; } }
 .tag-table { margin: 10px 0; }
 @media (max-width: 720px) { .wave-row { grid-template-columns: minmax(0, 1fr); } }

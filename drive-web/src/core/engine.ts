@@ -28,6 +28,7 @@ import { parseDocument } from './docx.ts';
 import { diffSlides, parseSlide, slideTitle, type Slide, type SlideChange } from './pptx.ts';
 import { blockDiff, type BlockChange } from './textdiff.ts';
 import { diffAudio, isAudioFile, type AudioDecoder, type AudioDiff } from './audio.ts';
+import { diffVideo, isVideoFile, type VideoDiff, type VideoOpener } from './video.ts';
 import { diffSheet, parseSheet, parseSharedStrings, type CellChange } from './xlsx.ts';
 
 export interface ByteCache {
@@ -138,6 +139,7 @@ export class Session {
     private readonly manifests = new Map<string, Promise<Manifest>>();
     /** 音声の差分（デコードと対応付けに 1 秒近くかかるので、同じ組は覚える） */
     private readonly audioDiffs = new Map<string, Promise<AudioDiff>>();
+    private readonly videoDiffs = new Map<string, Promise<VideoDiff>>();
     /** 最後の保存で、同じ名前のブランチが食い違って別の名前に移したもの（画面で知らせる） */
     lastRenamed: MergeResult['renamed'] = [];
     /** 最後に読んだとき、読めなかった図の情報のファイル */
@@ -717,6 +719,31 @@ export class Session {
             p = (async () => diffAudio(await this.materialize(b), await this.materialize(c.id), decode))();
             p.catch(() => this.audioDiffs.delete(key));
             this.audioDiffs.set(key, p);
+        }
+        return p;
+    }
+
+    /** 動画のファイルか（名前の拡張子か MIME の型。音声の MIME の .webm は音声として扱う） */
+    isVideo(): boolean {
+        return !this.isAudio() && isVideoFile(this.file.name, this.file.mimeType);
+    }
+
+    /**
+     * 動画の差分（設計 §5.4）。動画のファイルでなければ・同じ中身なら null。コマの取り出しは画面が渡す（<video> と canvas）。
+     * 開けない形（その Chrome が読めないコーデック）は投げる。onProgress は最初に作るときだけ呼ばれる。
+     */
+    async videoDiff(id: string, base: string | undefined, open: VideoOpener, decodeAudio?: AudioDecoder,
+        onProgress?: (done: number, total: number) => void): Promise<VideoDiff | null> {
+        if (!this.isVideo()) { return null; }
+        const c = this.commit(id);
+        const b = base ?? c.parents[0];
+        if (!b || this.commit(b).sha256 === c.sha256) { return null; }
+        const key = `${b}:${c.id}`;
+        let p = this.videoDiffs.get(key);
+        if (!p) {
+            p = (async () => diffVideo(await this.materialize(b), await this.materialize(c.id), this.file.mimeType, open, decodeAudio, onProgress))();
+            p.catch(() => this.videoDiffs.delete(key));
+            this.videoDiffs.set(key, p);
         }
         return p;
     }

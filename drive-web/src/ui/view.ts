@@ -21,6 +21,7 @@ import { branchLabel, KIND_LABEL, renderGraph } from './graph.ts';
 import { avatar, clear, confirmDialog, dropdown, formatBytes, formatTime, formDialog, h, s as svg, timeAgo } from './dom.ts';
 import { PEAK_COLUMNS, type AudioDecoder, type AudioDiff, type AudioRegion, type AudioSide } from '../core/audio.ts';
 import { WHOLE_NAME } from '../core/layers.ts';
+import type { VideoDiff, VideoOpener, VideoRegion } from '../core/video.ts';
 import { icon } from './icons.ts';
 
 export interface ViewOptions {
@@ -32,6 +33,8 @@ export interface ViewOptions {
     signOut?: () => Promise<void>;
     /** 音声を読む口（Web Audio。platform/audiodecode.ts）。無ければ音声の差分を出さない */
     decodeAudio?: AudioDecoder;
+    /** 動画を開く口（<video> と canvas。platform/videoframes.ts）。無ければ動画の差分を出さない */
+    openVideo?: VideoOpener;
 }
 
 const STATE_LABEL: Record<DiffRow['state'], string> = { added: '増えた', removed: '消えた', changed: '変わった', same: '同じ' };
@@ -47,6 +50,13 @@ function clock(t: number): string {
     return `${m}:${sec.toFixed(1).padStart(4, '0')}`;
 }
 const secs = (t: number) => `${t.toFixed(1)} 秒`;
+/** 音の区間を文にする（音声のファイルと、動画の音で使う） */
+function regionText(r: AudioRegion): string {
+    if (r.state === 'added') { return `${clock(r.after[0])} に ${secs(r.after[1] - r.after[0])}を足した`; }
+    if (r.state === 'removed') { return `前の版の ${clock(r.before[0])}〜${clock(r.before[1])}（${secs(r.before[1] - r.before[0])}）を消した`; }
+    if (r.gainDb !== undefined) { return `${clock(r.after[0])}〜${clock(r.after[1])} の音量だけを ${r.gainDb > 0 ? '+' : ''}${r.gainDb.toFixed(1)} dB`; }
+    return `前の版の ${clock(r.before[0])}〜${clock(r.before[1])} を、${clock(r.after[0])}〜${clock(r.after[1])}（${secs(r.after[1] - r.after[0])}）に変えた`;
+}
 /** 文字の差分を出す部品（ここが変わったときは、上の本文・スライドの差分を見てもらう） */
 const DOC_PART = /^(word\/document\.xml|ppt\/slides\/[^/]+\.xml|ppt\/notesSlides\/[^/]+\.xml|ppt\/presentation\.xml)$/;
 const BLOCK_LIMIT = 200;
@@ -88,6 +98,8 @@ export class HistoryView {
     private renderSeq = 0;
     /** 聞き比べに使う音（版の ID ごと）。ページを描き直すときに止めて、URL を返す */
     private players = new Map<string, { audio: HTMLAudioElement; url: string }>();
+    /** 見比べに使う動画の URL（版の ID ごと）。ページを描き直すときに返す */
+    private videoUrls = new Map<string, string>();
 
     constructor(session: Session, opts: ViewOptions = {}) {
         this.s = session;
@@ -380,7 +392,7 @@ export class HistoryView {
         const d = await this.s.diff(c.id, base);
         const sheets = d.base ? await this.s.cellDiff(c.id, base).catch(() => [] as SheetDiff[]) : [];
         const doc = d.base ? await this.s.documentDiff(c.id, base).catch(() => null) : null;
-        const audio = d.base ? await this.audioSection(c.id, d.base.id) : null;
+        const audio = d.base ? await this.audioSection(c.id, d.base.id) ?? this.videoSection(c.id, d.base.id) : null;
         const stack = await this.s.layerStack(c.id);
         const layers = h('details', { class: 'card layer-stack', 'data-testid': 'layer-stack' },
             h('summary', {}, icon('layers'), ` 層の重なり: ${stack.length} 枚の層から組み立てる`),
@@ -431,8 +443,9 @@ export class HistoryView {
                     h('span', { class: 'num muted' }, `${r.before !== undefined ? formatBytes(r.before) : '—'} → ${r.after !== undefined ? formatBytes(r.after) : '—'}`)),
                 cells.has(r.name) ? this.cellTable(cells.get(r.name)!) : h('div', { class: 'diff-file-body muted small' }, h('code', {}, r.name),
                     r.state === 'changed' ? (docShown && r.name === WHOLE_NAME && this.s.isAudio() ? ' の中身が変わりました。音の違いは上の波形に出ています。'
+                        : docShown && r.name === WHOLE_NAME && this.s.isVideo() ? ' の中身が変わりました。場面の違いは上に出ています。'
                         : docShown && DOC_PART.test(r.name) ? ' の中身が変わりました。文字の違いは上の差分に出ています。'
-                            : ' の中身が変わりました。中身の違いを出すのは、Excel のセル、Word の本文・PowerPoint のスライドの文字と、音声です。') : r.state === 'added' ? ' が増えました。' : r.state === 'removed' ? ' が消えました。' : ''))));
+                            : ' の中身が変わりました。中身の違いを出すのは、Excel のセル、Word の本文・PowerPoint のスライドの文字と、音声・動画です。') : r.state === 'added' ? ' が増えました。' : r.state === 'removed' ? ' が消えました。' : ''))));
         if (hasBase && changed.length === 0) { files.append(h('p', { class: 'muted' }, '中身は同じです。')); }
         const wrap = h('div', { class: 'diff' }, summary, h('div', { class: 'diff-layout' }, treeNav, files));
         if (same.length) {
@@ -489,12 +502,6 @@ export class HistoryView {
             type: 'button', class: 'btn btn-sm', 'data-testid': `play-${which}`, title: `${which === 'before' ? '前' : '後'}の版を ${clock(at)} の少し前から聞く`,
             onclick: () => { void this.play(which === 'before' ? beforeId : afterId, at); },
         }, which === 'before' ? '▶ 前' : '▶ 後');
-        const regionText = (r: AudioRegion): string => {
-            if (r.state === 'added') { return `${clock(r.after[0])} に ${secs(r.after[1] - r.after[0])}を足した`; }
-            if (r.state === 'removed') { return `前の版の ${clock(r.before[0])}〜${clock(r.before[1])}（${secs(r.before[1] - r.before[0])}）を消した`; }
-            if (r.gainDb !== undefined) { return `${clock(r.after[0])}〜${clock(r.after[1])} の音量だけを ${r.gainDb > 0 ? '+' : ''}${r.gainDb.toFixed(1)} dB`; }
-            return `前の版の ${clock(r.before[0])}〜${clock(r.before[1])} を、${clock(r.after[0])}〜${clock(r.after[1])}（${secs(r.after[1] - r.after[0])}）に変えた`;
-        };
         return h('section', { class: 'card doc-diff audio-diff', 'data-testid': 'audio-diff' },
             h('h2', { class: 'doc-diff-title' }, icon('file'), ' 音の差分',
                 h('span', { class: 'muted small' }, ` 足した ${counts.added} · 消した ${counts.removed} · 変えた ${counts.changed}（${clock(d.before.duration)} → ${clock(d.after.duration)}）`)),
@@ -511,6 +518,116 @@ export class HistoryView {
                 r.state !== 'removed' ? play('after', r.after[0]) : null)))
                 : h('p', { class: 'muted small' }, d.tags.length ? '音は同じです（タグだけが変わりました）。' : '聞こえ方は同じです（書き出し直しなど、ファイルの作りだけが変わりました）。'),
             h('p', { class: 'muted small' }, '比べているのは音の聞こえ方（0.05 秒ごとの、帯域ごとの強さ）です。書き出し直し・形式の違い（mp3 と WAV など）の小さな揺れは同じとみなします。'));
+    }
+
+    // ---- 動画（設計 §5.4） ----
+
+    /**
+     * 動画の差分の欄。動画でない・開く口が無いなら null。コマの取り出しは長い動画で数十秒かかるので、
+     * 欄だけ先に返し、出来たら中身を入れ替える（その間も下の部品の差分は見られる）。
+     */
+    private videoSection(id: string, base: string): HTMLElement | null {
+        const open = this.opts.openVideo;
+        if (!open || !this.s.isVideo() || this.s.commit(base).sha256 === this.s.commit(id).sha256) { return null; }
+        const seq = this.renderSeq;
+        const status = h('p', { class: 'muted small', 'data-testid': 'video-progress' }, 'コマを取り出しています…');
+        const card = h('section', { class: 'card doc-diff video-diff', 'data-testid': 'video-diff', 'aria-busy': 'true' },
+            h('h2', { class: 'doc-diff-title' }, icon('file'), ' 場面の差分'), status);
+        // 入れ物ごと差し替える（描き終わる前に結果が出ても、まだ画面に無い欄の replaceWith は効かないため）
+        const slot = h('div', { class: 'video-slot' }, card);
+        let last = 0;
+        void this.s.videoDiff(id, base, open, this.opts.decodeAudio, (done, total) => {
+            const now = Date.now();
+            if (now - last > 100 || done === total) { last = now; status.textContent = `コマを取り出しています… ${done} / ${total}`; }
+        }).then((d) => {
+            if (seq !== this.renderSeq) { return; }
+            slot.replaceChildren(...(d ? [this.videoView(d, base, id)] : []));
+        }, () => {
+            if (seq !== this.renderSeq) { return; }
+            card.removeAttribute('aria-busy');
+            status.replaceWith(h('p', { class: 'muted small', 'data-testid': 'video-unreadable' },
+                'この形の動画は、このブラウザでは読めませんでした（部品ごとの差分だけを出します）。Chrome は H.264（mp4）・VP8/VP9・AV1（webm）を読めます。HEVC（H.265）・ProRes は、PC によって読めません。'));
+        });
+        return slot;
+    }
+
+    private videoView(d: VideoDiff, beforeId: string, afterId: string): HTMLElement {
+        const counts = { added: 0, removed: 0, changed: 0 };
+        for (const r of d.regions) { counts[r.state]++; }
+        const W = 800;
+        const H = 24;
+        const total = Math.max(d.before.duration, d.after.duration, 0.001);
+        // 2 つの版を同じ時間の物差しで描く（長さの違いが見て分かる）
+        const scale = (t: number) => (t / total) * W;
+        const band = (which: 'before' | 'after', id: string) => {
+            const side = d[which];
+            const marks = d.regions.map((r) => {
+                const [a, b] = r[which];
+                const x = scale(a);
+                return svg('rect', { class: `wave-region wave-${r.state}`, x, y: 0, width: Math.max(2, scale(b) - x), height: H });
+            });
+            return h('div', { class: 'wave-row' },
+                h('div', { class: 'wave-label' }, h('strong', {}, which === 'before' ? '前' : '後'), ' ', h('code', {}, id.slice(0, 8)),
+                    h('span', { class: 'muted small' }, ` ${clock(side.duration)} · ${side.width}×${side.height}`)),
+                svg('svg', { class: 'wave video-band', viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: 'none', role: 'img', 'aria-label': `${which === 'before' ? '前' : '後'}の版の時間の帯`, 'data-testid': `band-${which}` },
+                    svg('rect', { class: 'wave-bg', x: 0, y: 0, width: scale(side.duration), height: H }), ...marks));
+        };
+        const player = h('video', { class: 'video-player', controls: true, muted: false, preload: 'metadata', 'data-testid': 'video-player', hidden: true });
+        const playing = h('p', { class: 'muted small', 'data-testid': 'video-playing', hidden: true });
+        const play = (which: 'before' | 'after', at: number) => h('button', {
+            type: 'button', class: 'btn btn-sm', 'data-testid': `play-${which}`, title: `${which === 'before' ? '前' : '後'}の版を ${clock(at)} の少し前から見る`,
+            onclick: () => { void this.playVideo(player, playing, which, which === 'before' ? beforeId : afterId, at); },
+        }, which === 'before' ? '▶ 前' : '▶ 後');
+        const thumb = (src: string | undefined, label: string) => src
+            ? h('img', { class: 'video-thumb', src, alt: label, title: label, width: 120 })
+            : h('span', { class: 'video-thumb video-thumb-none muted small' }, '—');
+        const sceneText = (r: VideoRegion): string => {
+            if (r.state === 'added') { return `${clock(r.after[0])} に ${secs(r.after[1] - r.after[0])}の場面を足した`; }
+            if (r.state === 'removed') { return `前の版の ${clock(r.before[0])}〜${clock(r.before[1])}（${secs(r.before[1] - r.before[0])}）の場面を消した`; }
+            return `前の版の ${clock(r.before[0])}〜${clock(r.before[1])} を、${clock(r.after[0])}〜${clock(r.after[1])}（${secs(r.after[1] - r.after[0])}）に変えた`;
+        };
+        return h('section', { class: 'card doc-diff video-diff', 'data-testid': 'video-diff' },
+            h('h2', { class: 'doc-diff-title' }, icon('file'), ' 場面の差分',
+                h('span', { class: 'muted small' }, ` 足した ${counts.added} · 消した ${counts.removed} · 変えた ${counts.changed}（${clock(d.before.duration)} → ${clock(d.after.duration)}）`)),
+            band('before', beforeId),
+            band('after', afterId),
+            d.regions.length ? h('ol', { class: 'block-list' }, ...d.regions.map((r) => h('li', { class: `audio-region video-region st-${r.state}`, 'data-testid': 'video-region' },
+                h('span', { class: `badge badge-slide-${r.state}` }, AUDIO_LABEL[r.state]),
+                h('span', { class: 'video-thumbs' }, thumb(r.beforeThumb, '前の版のこの場面'), h('span', { class: 'muted' }, '→'), thumb(r.afterThumb, '後の版のこの場面')),
+                h('span', { class: 'audio-region-text' }, sceneText(r)),
+                h('span', { class: 'spacer' }),
+                r.state !== 'added' ? play('before', r.before[0]) : null,
+                r.state !== 'removed' ? play('after', r.after[0]) : null)))
+                : h('p', { class: 'muted small' }, '見え方は同じです（書き出し直しなど、ファイルの作りだけが変わりました）。'),
+            player, playing,
+            d.audio ? h('div', { class: 'video-audio', 'data-testid': 'video-audio' },
+                h('h3', { class: 'small' }, `音の違い ${d.audio.length} か所`),
+                d.audio.length ? h('ul', { class: 'block-list' }, ...d.audio.map((r) => h('li', { class: `audio-region st-${r.state}`, 'data-testid': 'video-audio-region' },
+                    h('span', { class: `badge badge-slide-${r.state}` }, r.gainDb !== undefined ? '音量' : AUDIO_LABEL[r.state]),
+                    h('span', { class: 'audio-region-text' }, regionText(r)))))
+                    : h('p', { class: 'muted small' }, '音は同じです。'))
+                : d.audioOnly ? h('p', { class: 'muted small', 'data-testid': 'video-audio' }, d.audioOnly === 'before' ? '前の版にだけ音があります（後の版で音を消しました）。' : '後の版にだけ音があります（後の版で音を入れました）。') : null,
+            h('p', { class: 'muted small' }, `比べているのは見え方（${d.hop.toFixed(2)} 秒ごとのコマを 16×9 に縮めた絵）${d.audio ? 'と音の聞こえ方' : ''}です。書き出し直し・画質・大きさの違いの小さな揺れは同じとみなします。`));
+    }
+
+    /** 版の動画を、at 秒の少し前から欄の中で再生する（前と後を同じ所から見比べるため） */
+    private async playVideo(player: HTMLVideoElement, label: HTMLElement, which: 'before' | 'after', id: string, at: number): Promise<void> {
+        let url = this.videoUrls.get(id);
+        if (!url) {
+            const bytes = await this.s.materialize(id);
+            url = URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>], { type: this.s.file.mimeType || 'video/mp4' }));
+            this.videoUrls.set(id, url);
+        }
+        player.hidden = false;
+        label.hidden = false;
+        label.textContent = `${which === 'before' ? '前' : '後'}の版（${id.slice(0, 8)}）を ${clock(Math.max(0, at - 0.5))} から再生中`;
+        if (player.src !== url) {
+            const ready = new Promise((r) => player.addEventListener('loadedmetadata', r, { once: true }));
+            player.src = url;
+            await ready;
+        }
+        player.currentTime = Math.max(0, at - 0.5);
+        await player.play().catch(() => undefined);
     }
 
     /** 版の音を、at 秒の少し前から鳴らす（ほかに鳴っている音は止める。前と後を同じ所から聞き比べるため） */
@@ -530,6 +647,8 @@ export class HistoryView {
     private stopPlayers(): void {
         for (const p of this.players.values()) { p.audio.pause(); URL.revokeObjectURL(p.url); }
         this.players.clear();
+        for (const u of this.videoUrls.values()) { URL.revokeObjectURL(u); }
+        this.videoUrls.clear();
     }
 
     /** Word の本文・PowerPoint のスライドの文字の差分（段落・表の行・画像ごと。変わった段落の中は文字の単位で色を付ける） */
@@ -674,7 +793,7 @@ export class HistoryView {
         const d = await this.s.diff(b, a);
         const sheets = await this.s.cellDiff(b, a).catch(() => [] as SheetDiff[]);
         const doc = await this.s.documentDiff(b, a).catch(() => null);
-        const audio = await this.audioSection(b, a);
+        const audio = await this.audioSection(b, a) ?? this.videoSection(b, a);
         out.append(
             h('h2', { class: 'section-title' }, `コミット ${only.length} 件`),
             only.length ? h('ul', { class: 'card card-flush commit-list' }, ...only.map((c) => this.commitRow(c))) : h('p', { class: 'muted' }, '先にだけある版はありません。'),
