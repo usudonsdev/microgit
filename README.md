@@ -97,9 +97,9 @@ OverlayFS は Linux カーネルの機能なので、Linux 以外では、同梱
 
 ## Drive 版（試作）
 
-Google ドライブの画面で扱う Word・Excel・PowerPoint・動画・音声などのファイルを、名前に v1・v2 を付けずに版で残し、Git Graph のような図でブランチを見て、前の版にさかのぼるための Web のページを [drive-web/](drive-web/) で作っています（0.1.0・試作。Google につなぐ設定と置き場所はまだ）。この VS Code 拡張機能とは別の部品で、VSIX には入りません。
+Google ドライブの画面で扱う Word・Excel・PowerPoint・動画・音声などのファイルを、名前に v1・v2 を付けずに版で残し、Git Graph のような図でブランチを見て、前の版にさかのぼるための Chrome 拡張「verEve ファイル履歴」を [drive-web/](drive-web/) で作っています（0.1.0・未公開。Chrome ウェブストアで公開する準備中。サーバーは持たず、処理はすべてブラウザの中）。この VS Code 拡張機能とは別の部品で、VSIX には入りません。
 
-- 設計: [docs/drive-web-versioning-design.md](docs/drive-web-versioning-design.md)、運営者の準備: [docs/drive-web-setup.md](docs/drive-web-setup.md)
+- 設計: [docs/drive-web-versioning-design.md](docs/drive-web-versioning-design.md)、公開の準備: [docs/drive-web-setup.md](docs/drive-web-setup.md)
 - 開発者向け（試し方・試験）: [drive-web/README.md](drive-web/README.md)
 
 ## 免責事項
