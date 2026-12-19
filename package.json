@@ -3,7 +3,22 @@
   "displayName": "verEve",
   "version": "6.0.0",
   "publisher": "usudonsdev",
-  "description": "個人開発向け。ブランチ専属マイクロ履歴・メインコミット区間 UI・Overlay checkout・refs/microgit 共有",
+  "description": "Local history on every save: snapshots your workspace each time you save, kept apart from your Git commits. Jump back to any point in one click. / 保存のたびに自動で履歴を残し、好きな時点にワンクリックで戻せます",
+  "icon": "media/vereve.png",
+  "keywords": [
+    "local history",
+    "history",
+    "snapshot",
+    "auto save",
+    "undo",
+    "restore",
+    "backup",
+    "time machine",
+    "version control",
+    "git",
+    "ローカル履歴",
+    "履歴"
+  ],
   "license": "SEE LICENSE IN LICENCE.md",
   "repository": {
     "type": "git",
