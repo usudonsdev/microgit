@@ -45,6 +45,12 @@ pub struct Engine {
     /// チャンクを入れてから記録を書くまでの間は read で持つ。古いチャンクの整理(gc_local)は write で持つ。
     /// 整理が、入れたばかりでまだ記録に載っていないチャンク(または、すでにあったので入れ直さなかったチャンク)を消さないため
     chunk_use: std::sync::RwLock<()>,
+    /// 戻すときの、利用者のファイルへの書き込みの間だけ持つ。トレイの「終了」は、これを待ってから終わる(書きかけで切らないため)
+    writing: Mutex<()>,
+    /// ファイルを読んだときに見た (更新時刻, 大きさ)。起動時などの確認で、両方が同じなら読まない(レビュー 2026-12-19 #2)
+    seen: Mutex<HashMap<String, (i128, u64)>>,
+    seen_dirty: std::sync::atomic::AtomicBool,
+    seen_path: PathBuf,
     pub dir: PathBuf,
     pub local: ChunkStore,
     records_dir: PathBuf,
@@ -97,6 +103,10 @@ impl Engine {
             op: Mutex::new(()),
             no_convert: Mutex::new(Default::default()),
             chunk_use: std::sync::RwLock::new(()),
+            writing: Mutex::new(()),
+            seen: Mutex::new(fs::read_to_string(sd.join("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()),
+            seen_dirty: Default::default(),
+            seen_path: sd.join("seen.json"),
             cfg,
             dir: dir.to_path_buf(),
             local,
@@ -237,8 +247,38 @@ impl Engine {
         if crate::util::is_online_only(&meta) {
             return Ok(None);
         }
+        // 読む前に見る(読んでいる間に変わったら、更新時刻が変わるので、次の確認で読み直す)
+        let stamp = file_stamp(&meta);
         let bytes = Self::read_file(abs)?;
-        self.record_bytes(&rel, &bytes, Kind::Save, None)
+        let r = self.record_bytes(&rel, &bytes, Kind::Save, None)?;
+        if let Some(st) = stamp {
+            self.seen.lock().unwrap().insert(path_key(&rel), st);
+            self.seen_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(r)
+    }
+
+    /// 前に読んだときから、更新時刻も大きさも変わっていないか(変わっていなければ読まなくてよい)
+    pub fn unchanged_since_seen(&self, abs: &Path) -> bool {
+        let (Some(rel), Ok(meta)) = (self.rel_of(abs), fs::metadata(abs)) else { return false };
+        let Some(st) = file_stamp(&meta) else { return false };
+        self.seen.lock().unwrap().get(&path_key(&rel)) == Some(&st) && self.latest(&rel).is_some_and(|l| l.kind != Kind::Delete)
+    }
+
+    /// 見た (更新時刻, 大きさ) を書き出す(変わっていれば)
+    pub fn flush_seen(&self) {
+        if self.seen_dirty.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let s = serde_json::to_vec(&*self.seen.lock().unwrap()).unwrap_or_default();
+            let _ = write_atomic(&self.seen_path, &s);
+        }
+    }
+
+    /// 終了の前に呼ぶ: 戻しの書き込みと、Publish・Fetch・分割・整理が終わるのを待ち、その後は始めさせない
+    pub fn quiesce(&self) -> (std::sync::MutexGuard<'_, ()>, std::sync::MutexGuard<'_, ()>) {
+        let w = self.writing.lock().unwrap();
+        let o = self.op.lock().unwrap();
+        self.flush_seen();
+        (w, o)
     }
 
     fn record_bytes(&self, rel: &str, bytes: &[u8], kind: Kind, restored_from: Option<String>) -> Result<Option<Record>> {
@@ -331,7 +371,9 @@ impl Engine {
         let mut claimed: Vec<String> = Vec::new();
         let mut out = Vec::new();
         for l in gone {
-            let to = self.rename_target(&g, &l, now, &claimed);
+            // 消えたフォルダより後ろの部分(ファイルそのものが消えたときは、ファイル名)
+            let suffix = if path_key(&l.path) == key { l.path.rsplit('/').next().unwrap_or(&l.path).to_string() } else { l.path[rel.len() + 1..].to_string() };
+            let to = self.rename_target(&g, &l, &suffix, now, &claimed);
             if let Some(t) = &to {
                 claimed.push(path_key(t));
             }
@@ -343,10 +385,12 @@ impl Engine {
 
     /// 無くなったファイル `l` の行き先らしい、新しい名前を探す: この端末が少し前(2 分以内)に記録した「保存」で、
     /// 中身が同じで、その名前で最初の版(または削除の後の最初の版)で、いまもあるもの
-    fn rename_target(&self, g: &Inner, l: &Record, now: chrono::DateTime<chrono::Utc>, claimed: &[String]) -> Option<String> {
+    /// 候補が複数あるときは、消えたフォルダより後ろの部分が同じもの、次にファイル名が同じものを選ぶ。それでも決まらなければ、名前の変更とみなさない
+    /// (同じ中身のファイルが複数あるフォルダの名前の変更で、対応が入れ替わらないように。レビュー 2026-12-19 #4)
+    fn rename_target(&self, g: &Inner, l: &Record, suffix: &str, now: chrono::DateTime<chrono::Utc>, claimed: &[String]) -> Option<String> {
         let me = &self.cfg.device_id;
         let lk = path_key(&l.path);
-        let mut best: Option<&Record> = None;
+        let mut cands: Vec<&Record> = Vec::new();
         for (k, v) in &g.by_path {
             if *k == lk || claimed.contains(k) {
                 continue;
@@ -357,38 +401,49 @@ impl Engine {
                 .map(|t| now.signed_duration_since(t.with_timezone(&chrono::Utc)) <= chrono::Duration::seconds(RENAME_WINDOW_SECS))
                 .unwrap_or(false);
             if fresh && recent && &r.device == me && r.kind == Kind::Save && r.sha256 == l.sha256 && exists(&abs_from_rel(self.shared(), &r.path)) {
-                // 複数あるときは、いちばん新しいもの
-                if best.is_none_or(|b| r.time > b.time) {
-                    best = Some(r);
-                }
+                cands.push(r);
             }
         }
-        best.map(|r| r.path.clone())
+        if cands.len() == 1 {
+            return Some(cands[0].path.clone());
+        }
+        let sk = path_key(suffix);
+        let by_suffix: Vec<_> = cands.iter().filter(|r| { let k = path_key(&r.path); k == sk || k.ends_with(&format!("/{sk}")) }).collect();
+        if by_suffix.len() == 1 {
+            return Some(by_suffix[0].path.clone());
+        }
+        let name = path_key(l.path.rsplit('/').next().unwrap_or(&l.path));
+        let by_name: Vec<_> = cands.iter().filter(|r| path_key(r.path.rsplit('/').next().unwrap_or(&r.path)) == name).collect();
+        (by_name.len() == 1).then(|| by_name[0].path.clone())
     }
 
-    /// そのファイルの版を、古い名前のときの版も含めて、古い順に並べる(名前の変更の記録をたどる)
+    /// そのファイルの版を、古い名前のときの版も含めて、古い順に並べる(名前の変更の記録をたどる)。
+    /// 古い名前の版は、その名前の「その回」の分だけ: 名前の変更の削除の記録より前で、その名前の直前の削除より後のもの。
+    /// たどった先でも、その時間の幅の中の名前の変更だけをたどる(同じ名前を使い直したとき、別のファイルの版を混ぜないため。レビュー 2026-12-19 #3)
     fn lineage(g: &Inner, rel: &str) -> Vec<Record> {
         let start = path_key(rel);
         let mut out: Vec<Record> = g.by_path.get(&start).cloned().unwrap_or_default();
-        let mut seen = vec![start.clone()];
-        let mut queue = vec![start];
-        while let Some(k) = queue.pop() {
+        let mut seen_deletes: Vec<String> = Vec::new();
+        // (名前, 幅の下限(これより後), 幅の上限(これ以下))
+        let mut queue: Vec<(String, Option<String>, Option<String>)> = vec![(start, None, None)];
+        while let Some((k, lo, hi)) = queue.pop() {
+            let in_window = |t: &str| lo.as_deref().is_none_or(|l| t > l) && hi.as_deref().is_none_or(|h| t <= h);
             let froms: Vec<&Record> = g
                 .by_path
                 .values()
                 .flatten()
-                .filter(|r| r.kind == Kind::Delete && r.renamed_to.as_deref().map(path_key).as_ref() == Some(&k))
+                .filter(|r| r.kind == Kind::Delete && r.renamed_to.as_deref().map(path_key).as_ref() == Some(&k) && in_window(&r.time))
                 .collect();
             for d in froms {
-                let dk = path_key(&d.path);
-                if seen.contains(&dk) {
+                if seen_deletes.contains(&d.id) {
                     continue;
                 }
-                seen.push(dk.clone());
-                if let Some(v) = g.by_path.get(&dk) {
-                    out.extend(v.iter().filter(|r| r.time <= d.time).cloned());
-                }
-                queue.push(dk);
+                seen_deletes.push(d.id.clone());
+                let dk = path_key(&d.path);
+                let Some(v) = g.by_path.get(&dk) else { continue };
+                let prev_delete = v.iter().filter(|r| r.kind == Kind::Delete && r.id != d.id && r.time < d.time).map(|r| r.time.clone()).max();
+                out.extend(v.iter().filter(|r| prev_delete.as_deref().is_none_or(|p| r.time.as_str() > p) && r.time <= d.time).cloned());
+                queue.push((dk, prev_delete, Some(d.time.clone())));
             }
         }
         out.sort_by(|a, b| (a.time.as_str(), a.device.as_str(), a.seq).cmp(&(b.time.as_str(), b.device.as_str(), b.seq)));
@@ -401,6 +456,8 @@ impl Engine {
         if r.kind == Kind::Delete {
             bail!("削除の記録には、中身がない");
         }
+        // 組み立てている間に、整理がチャンクを消さないように(レビュー 2026-12-19 #9)
+        let _use = self.chunk_use.read().unwrap();
         let bytes = match &r.content {
             Content::Whole { chunks } => self.local.get_concat(chunks)?,
             Content::Zip { skeleton, offsets, parts, preflate, format } => {
@@ -513,7 +570,10 @@ impl Engine {
         let v = Self::lineage(&g, rel);
         let v = &v;
         // 「いまの内容」は、一覧の最後ではなく、ディスクのファイルの中身で決める(時計のずれや、同じ中身に戻したときも正しく出す)
-        let disk = fs::read(abs_from_rel(self.shared(), rel)).ok().map(|b| sha256_hex(&b));
+        let abs = abs_from_rel(self.shared(), rel);
+        // オンライン専用のファイルは読まない(読むとダウンロードが始まる)。そのときは「いまの内容」を出さない
+        let online_only = fs::metadata(&abs).map(|m| crate::util::is_online_only(&m)).unwrap_or(false);
+        let disk = if online_only { None } else { fs::read(&abs).ok().map(|b| sha256_hex(&b)) };
         let cur_idx = disk.as_ref().and_then(|d| v.iter().rposition(|r| &r.sha256 == d));
         let times: HashMap<&str, &str> = v.iter().map(|r| (r.id.as_str(), r.time.as_str())).collect();
         let mut out = Vec::new();
@@ -575,6 +635,7 @@ impl Engine {
                 saved_current = true;
             }
         }
+        let _w = self.writing.lock().unwrap();
         if let Some(dir) = abs.parent() {
             fs::create_dir_all(dir).context("フォルダを作れない")?; // 消したフォルダの中のファイルを戻すとき
         }
@@ -634,14 +695,19 @@ impl Engine {
         let mut g = self.inner.lock().unwrap();
         let k = path_key(&r.path);
         let sha = r.sha256.clone();
-        let (kind, renamed_to) = (r.kind.clone(), r.renamed_to.clone());
+        let (kind, renamed_to, parent) = (r.kind.clone(), r.renamed_to.clone(), r.parent.clone());
         insert(&mut g, r);
         let upto = g.state.published_upto;
         let me = self.cfg.device_id.clone();
         let echoes: Vec<Record> = g
             .by_path
             .get(&k)
-            .map(|v| v.iter().filter(|x| x.device == me && x.seq > upto && (x.kind == Kind::Save || x.kind == Kind::Delete) && x.kind == kind && x.sha256 == sha && x.renamed_to == renamed_to).cloned().collect())
+            .map(|v| v.iter().filter(|x| x.device == me && x.seq > upto && x.kind == kind && x.sha256 == sha && match kind {
+                Kind::Save => true,
+                // 削除の写しは、同じ版を消したものだけ(作り直して、また消したものは写しではない。レビュー 2026-12-19 #6)
+                Kind::Delete => x.renamed_to == renamed_to && x.parent == parent,
+                Kind::Restore => false,
+            }).cloned().collect())
             .unwrap_or_default();
         for x in &echoes {
             let _ = fs::remove_file(self.record_path(x));
@@ -725,10 +791,23 @@ impl Engine {
             for f in fs::read_dir(dev.path())? {
                 let f = f?;
                 let name = f.file_name().to_string_lossy().to_string();
-                if !name.ends_with(".json") {
+                if name.starts_with(".tmp-") {
+                    // 書きかけで残った一時ファイル(改名されていないので、記録として読まれたことはない)
+                    let old = f.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d >= min_age);
+                    if old {
+                        let _ = fs::remove_file(f.path());
+                    }
                     continue;
                 }
-                let s = fs::read_to_string(f.path())?;
+                // 記録の名前の形のものだけを読む(load_records と同じ。レビュー 2026-12-19 #1)
+                if !crate::model::is_record_file_name(&name) {
+                    continue;
+                }
+                let s = match fs::read_to_string(f.path()) {
+                    Ok(s) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue, // 写しとして消された
+                    Err(e) => return Err(e.into()),
+                };
                 let v: serde_json::Value = serde_json::from_str(&s).with_context(|| format!("記録 {} が JSON として読めないので、整理しない", f.path().display()))?;
                 collect_hex64(&v, &mut used);
             }
@@ -761,9 +840,16 @@ fn collect_hex64(v: &serde_json::Value, out: &mut std::collections::HashSet<Stri
 /// 名前の変更とみなす時間の幅(新しい名前の版を記録してから、古い名前が無くなったと分かるまで)
 const RENAME_WINDOW_SECS: i64 = 120;
 
-/// ファイルかフォルダがあるか(壊れたリンクも「ある」とみなす)
-fn exists(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok()
+use crate::util::exists;
+
+/// ファイルの (更新時刻(ナノ秒), 大きさ)
+fn file_stamp(m: &fs::Metadata) -> Option<(i128, u64)> {
+    let t = m.modified().ok()?;
+    let ns = match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Some((ns, m.len()))
 }
 
 fn is_sharing_violation(e: &std::io::Error) -> bool {

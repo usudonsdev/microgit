@@ -96,6 +96,12 @@ pub fn is_safe_rel(rel: &str) -> bool {
         && !is_ignored_rel(rel)
 }
 
+/// ファイルかフォルダがあるか。「無い」とみなすのは NotFound のときだけ(Drive の一時的なエラーなどで、削除と誤らないため。レビュー 2026-12-19 #5)。
+/// 壊れたリンクも「ある」とみなす
+pub fn exists(p: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// オンライン専用(クラウドにだけあって、読むとダウンロードが始まる)ファイルか。
 /// Windows のファイル属性 OFFLINE・RECALL_ON_OPEN・RECALL_ON_DATA_ACCESS で見る。
 /// 【未検証】Drive for desktop のストリーミングが、これらの属性を付けるかは実機で確かめていない(設計メモ §6 の検証 3)。

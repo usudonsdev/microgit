@@ -59,9 +59,21 @@ pub fn scan_all(e: &Engine) -> usize {
     scan_dir(e, e.shared())
 }
 
-/// フォルダの中を記録する(起動時の全体と、監視で現れたフォルダ。フォルダの名前の変更や移動では、中のファイルの通知が来ないため)
+/// フォルダの中を記録する(起動時の全体)。前に読んだときから更新時刻も大きさも変わっていないファイルは読まない
 pub fn scan_dir(e: &Engine, dir: &Path) -> usize {
     let mut n = 0;
+    for p in changed_files_under(e, dir) {
+        if let Ok(Some(_)) = e.record_file(&p) {
+            n += 1;
+        }
+    }
+    e.flush_seen();
+    n
+}
+
+/// フォルダの中の、前に読んだときから変わったかもしれないファイル(履歴フォルダとリンクは見ない)
+pub fn changed_files_under(e: &Engine, dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -75,27 +87,12 @@ pub fn scan_dir(e: &Engine, dir: &Path) -> usize {
                 if f.file_name() != HISTORY_DIR {
                     stack.push(p);
                 }
-            } else if ft.is_file() {
-                if unchanged_since_last_record(e, &p) {
-                    continue; // 中身を読まずに済ませる(起動のたびに全ファイルを読まない)
-                }
-                if let Ok(Some(_)) = e.record_file(&p) {
-                    n += 1;
-                }
+            } else if ft.is_file() && !e.unchanged_since_seen(&p) {
+                out.push(p);
             }
         }
     }
-    n
-}
-
-/// 大きさが最新の版と同じで、更新時刻が最新の版の記録より前なら、変わっていないとみなす(起動時の確認だけで使う)
-fn unchanged_since_last_record(e: &Engine, p: &Path) -> bool {
-    let (Some(rel), Ok(meta)) = (e.rel_of(p), std::fs::metadata(p)) else { return false };
-    let Some(last) = e.latest(&rel) else { return false };
-    let Ok(mtime) = meta.modified() else { return false };
-    let Ok(t) = chrono::DateTime::parse_from_rfc3339(&last.time) else { return false };
-    let mtime: chrono::DateTime<chrono::Utc> = mtime.into();
-    meta.len() == last.size && mtime <= t.with_timezone(&chrono::Utc)
+    out
 }
 
 /// 監視と自動の Fetch を、呼び出したスレッドで回し続ける
@@ -140,17 +137,23 @@ pub fn run_loop(e: Arc<Engine>, st: Arc<Status>) -> anyhow::Result<()> {
         let mut ready: Vec<(bool, PathBuf)> = dirty
             .iter()
             .filter_map(|(p, t)| {
-                let here = std::fs::symlink_metadata(p).is_ok();
+                let here = crate::util::exists(p);
                 (now.duration_since(*t) >= if here { QUIET } else { QUIET_GONE }).then(|| (!here, p.clone()))
             })
             .collect();
         ready.sort();
+        let mut found: Vec<PathBuf> = Vec::new();
         for (gone, p) in ready {
             dirty.remove(&p);
             let res = if gone {
                 e.record_gone(&p).map(|v| v.len())
             } else if p.is_dir() {
-                Ok(if e.rel_of(&p).is_some() { scan_dir(&e, &p) } else { 0 })
+                // 現れた(名前を変えた・移した)フォルダの中のファイルは、その場で読まず、ほかと同じ待ち時間を通す
+                // (コピーの途中のファイルを版にしないため。レビュー 2026-12-19 #7)
+                if e.rel_of(&p).is_some() {
+                    found.extend(changed_files_under(&e, &p));
+                }
+                Ok(0)
             } else {
                 e.record_file(&p).map(|r| r.is_some() as usize)
             };
@@ -163,6 +166,10 @@ pub fn run_loop(e: Arc<Engine>, st: Arc<Status>) -> anyhow::Result<()> {
                 Err(err) => *st.last_error.lock().unwrap() = Some(format!("{}: {err:#}", p.display())),
             }
         }
+        for p in found {
+            dirty.entry(p).or_insert(now);
+        }
+        e.flush_seen();
         if let Some(t) = log_changed {
             if now.duration_since(t) >= Duration::from_secs(2) {
                 log_changed = None;

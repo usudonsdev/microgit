@@ -567,7 +567,115 @@ fn local_gc_removes_only_chunks_no_record_uses() {
     assert!(a.local.has(&extra));
     // JSON として読めない記録があれば、何も消さない
     let orphan = a.local.put(b"orphan").unwrap();
-    fs::write(rec_dir.join("broken.json"), "{not json").unwrap();
+    fs::write(rec_dir.join(format!("{:08}-{}.json", 998, "e".repeat(64))), "{not json").unwrap();
     assert!(a.gc_local(std::time::Duration::ZERO).is_err());
     assert!(a.local.has(&orphan));
+}
+
+// ---- 2026-12-19 のレビューの指摘の再発防止 ----
+
+#[test]
+fn leftover_temp_record_does_not_block_gc() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let f = v.shared.join("x.txt");
+    write(&f, b"one");
+    let r = a.record_file(&f).unwrap().unwrap();
+    let recdir = engine::config::store_dir(&v.a_dir, &v.shared).join("records").join("aaaa");
+    let tmp = recdir.join(format!(".tmp-abcdef-{}", r.file_name()));
+    fs::write(&tmp, b"{\"form").unwrap(); // 記録を書いている途中で落ちた
+    a.gc_local(std::time::Duration::ZERO).unwrap();
+    assert!(!tmp.exists(), "古い一時ファイルは消す");
+}
+
+#[test]
+fn same_size_change_with_old_mtime_is_still_recorded() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let f = v.shared.join("x.txt");
+    write(&f, b"AAAA");
+    let old_m = fs::metadata(&f).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    a.record_file(&f).unwrap().unwrap();
+    assert_eq!(engine::service::scan_all(&a), 0, "変わっていなければ記録しない");
+    // 止まっている間に、更新時刻を保ったまま、同じ大きさの別の中身で上書きされた
+    write(&f, b"BBBB");
+    let fh = fs::OpenOptions::new().write(true).open(&f).unwrap();
+    fh.set_modified(old_m - std::time::Duration::from_secs(3600)).unwrap(); // コピー元の(記録より前の)更新時刻
+    drop(fh);
+    drop(a);
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    assert_eq!(engine::service::scan_all(&a), 1);
+}
+
+#[test]
+fn reused_name_does_not_mix_another_files_history() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let (pa, pb, pc) = (v.shared.join("a.txt"), v.shared.join("b.txt"), v.shared.join("c.txt"));
+    write(&pa, b"orig-a-v1");
+    let r1 = a.record_file(&pa).unwrap().unwrap();
+    fs::rename(&pa, &pb).unwrap();
+    a.record_file(&pb).unwrap().unwrap();
+    a.record_gone(&pa).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    write(&pa, b"second-a");
+    let r2 = a.record_file(&pa).unwrap().unwrap();
+    fs::rename(&pa, &pc).unwrap();
+    a.record_file(&pc).unwrap().unwrap();
+    a.record_gone(&pa).unwrap();
+    let vs = a.versions("c.txt");
+    assert!(vs.iter().any(|x| x.id == r2.id), "c の元の a の版は出る");
+    assert!(!vs.iter().any(|x| x.id == r1.id), "b になった a の版は出ない");
+    assert!(a.restore("c.txt", &r1.id).is_err());
+    assert!(a.versions("b.txt").iter().any(|x| x.id == r1.id));
+}
+
+#[test]
+fn folder_rename_with_identical_contents_maps_by_name() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let d1 = v.shared.join("d1");
+    write(&d1.join("x.txt"), b"x-old");
+    let rx = a.record_file(&d1.join("x.txt")).unwrap().unwrap();
+    write(&d1.join("x.txt"), b"same");
+    a.record_file(&d1.join("x.txt")).unwrap().unwrap();
+    write(&d1.join("y.txt"), b"same");
+    a.record_file(&d1.join("y.txt")).unwrap().unwrap();
+    let d2 = v.shared.join("d2");
+    fs::rename(&d1, &d2).unwrap();
+    a.record_file(&d2.join("x.txt")).unwrap().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    a.record_file(&d2.join("y.txt")).unwrap().unwrap();
+    let g = a.record_gone(&d1).unwrap();
+    for r in &g {
+        let name = r.path.rsplit('/').next().unwrap();
+        assert_eq!(r.renamed_to.as_deref(), Some(format!("d2/{name}").as_str()));
+    }
+    assert!(a.versions("d2/x.txt").iter().any(|x| x.id == rx.id));
+    assert!(!a.versions("d2/y.txt").iter().any(|x| x.id == rx.id));
+}
+
+#[test]
+fn a_later_delete_is_not_dropped_as_an_echo() {
+    let v = env();
+    let a = Engine::open(cfg(&v.shared, "佐藤", "aaaa", "team1"), &v.a_dir).unwrap();
+    let b = Engine::open(cfg(&v.shared, "鈴木", "bbbb", "team1"), &v.b_dir).unwrap();
+    let f = v.shared.join("x.txt");
+    write(&f, b"v1");
+    a.record_file(&f).unwrap().unwrap();
+    share::publish(&a).unwrap();
+    share::fetch(&b).unwrap();
+    fs::remove_file(&f).unwrap();
+    a.record_gone(&f).unwrap();
+    share::publish(&a).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // A の削除が届く前に、B が作り直して保存し、また消した
+    write(&f, b"v2-by-b");
+    b.record_file(&f).unwrap().unwrap();
+    fs::remove_file(&f).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert_eq!(b.record_gone(&f).unwrap().len(), 1);
+    share::fetch(&b).unwrap();
+    assert_eq!(b.latest("x.txt").unwrap().kind, Kind::Delete);
 }

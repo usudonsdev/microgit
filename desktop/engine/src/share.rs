@@ -207,7 +207,7 @@ pub fn fetch(e: &Engine) -> Result<FetchSummary> {
                 continue;
             }
             // 中身が本当に組み立て直せるかを、取り込む前に確かめる(削除の記録は中身を持たないので、形だけを確かめる)
-            let valid = if r.kind == crate::model::Kind::Delete { r.is_valid_delete() } else { e.materialize(&r).is_ok() };
+            let valid = if r.kind == crate::model::Kind::Delete { r.is_valid_delete() } else { r.renamed_to.is_none() && e.materialize(&r).is_ok() };
             if !valid {
                 sum.rejected += 1;
                 continue;

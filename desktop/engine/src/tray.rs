@@ -105,6 +105,11 @@ pub fn run(app: Arc<App>) -> anyhow::Result<()> {
         }
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == *quit.id() {
+                // 戻しの書き込みや Publish の途中で切らないよう、終わるのを待ってから終わる
+                if let Some(e) = app.engine() {
+                    let _g = e.quiesce();
+                    std::process::exit(0);
+                }
                 return Ok(());
             }
             if ev.id == *open.id() || ev.id == *share.id() {

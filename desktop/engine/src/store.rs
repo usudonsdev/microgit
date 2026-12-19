@@ -7,6 +7,8 @@ use anyhow::{anyhow, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// 1 つのチャンクの展開後の大きさの上限
+pub const MAX_CHUNK_PLAIN: u64 = 96 << 20;
 pub const AVG_CHUNK: usize = 8192; // 計測メモ §3.3: 8 KB 前後がよい
 
 #[derive(Clone, Debug)]
@@ -102,7 +104,15 @@ pub fn is_chunk_name(s: &str) -> bool {
 }
 
 pub fn decode_verify(id: &str, raw: &[u8]) -> Result<Vec<u8>> {
-    let d = zstd::decode_all(raw).map_err(|e| anyhow!("チャンク {id} を展開できない: {e}"))?;
+    // 展開の上限: 小さな圧縮データが巨大に膨らむもの(他の端末から来たチャンク)でメモリを使い切らないため。
+    // 普通のチャンクは 64 KB 以下、補正データは 1 つのチャンクなので、部品の上限(64 MB)に余裕を足した値にする
+    use std::io::Read;
+    let mut d = Vec::new();
+    let mut dec = zstd::Decoder::new(raw).map_err(|e| anyhow!("チャンク {id} を展開できない: {e}"))?;
+    (&mut dec).take(MAX_CHUNK_PLAIN + 1).read_to_end(&mut d).map_err(|e| anyhow!("チャンク {id} を展開できない: {e}"))?;
+    if d.len() as u64 > MAX_CHUNK_PLAIN {
+        return Err(anyhow!("チャンク {id} が大きすぎる"));
+    }
     if sha256_hex(&d) != id {
         return Err(anyhow!("チャンク {id} の中身がハッシュと合わない"));
     }
