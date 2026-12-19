@@ -26,7 +26,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20 # 拡張機能がサポートするNode.jsのバージョン
+          node-version: 22 # VS Code 1.105 以降の拡張ホストと同じ系列（@types/node も 22。20 は 2026-04 にサポート終了）
           cache: 'npm'
 
       # 3. 依存パッケージのインストール
@@ -93,7 +93,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - name: Kernel version
         run: uname -r
       - name: Re-record on this kernel and compare
