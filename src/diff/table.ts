@@ -76,12 +76,12 @@ export interface RewriteOptions {
 
 /** 参照の候補（シート名の付いたもの・付かないもの）。y：その位置からだけ試す */
 const RE_REF = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(.!\u0080-\uffff])/y;
-/** セルの範囲の後ろの端（A1:B10 の :B10。シート名は付かない） */
-const RE_RANGE_END = /:(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(.!\u0080-\uffff])/y;
-/** 列全体の参照（B:D、$A:$A、Sheet2!C:C） */
-const RE_COLS = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(.!:\u0080-\uffff])/y;
-/** 行全体の参照（3:5、$1:$1、Sheet2!2:2） */
-const RE_ROWS = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)(\d{1,7}):(\$?)(\d{1,7})(?![A-Za-z0-9_(.!:\u0080-\uffff])/y;
+/** セルの範囲の後ろの端（A1:B10 の :B10。両端にシート名を書いた Sheet1!A1:Sheet1!B10 の :Sheet1!B10 も） */
+const RE_RANGE_END = /:(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(.!\u0080-\uffff])/y;
+/** 列全体の参照（B:D、$A:$A、Sheet2!C:C、Sheet2!C:Sheet2!D） */
+const RE_COLS = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3}):(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(.!:\u0080-\uffff])/y;
+/** 行全体の参照（3:5、$1:$1、Sheet2!2:2、Sheet2!2:Sheet2!5） */
+const RE_ROWS = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)(\d{1,7}):(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)(\d{1,7})(?![A-Za-z0-9_(.!:\u0080-\uffff])/y;
 /** Excel の上限 */
 const MAX_SHEET_COLS = 16_384;
 const MAX_SHEET_ROWS = 1_048_576;
@@ -119,6 +119,12 @@ export function rewriteRefs(
         }
         const isQuote = ch === "'";
         if (isQuote || /[A-Za-z0-9_.$\u0080-\uffff]/.test(ch)) {
+            /** シート名（引用を外したもの）。付いていなければ undefined */
+            const sheetOf = (qual: string | undefined): string | undefined =>
+                qual ? (qual.startsWith("'") ? qual.slice(1, -1).replace(/''/g, "'") : qual) : undefined;
+            /** 範囲の後ろの端のシート名が、前の端と同じシートを指すか（後ろに付いていなければ同じ）。違えば範囲として扱わない */
+            const sameSheet = (q1: string | undefined, q2: string | undefined): boolean =>
+                q2 === undefined || (q1 !== undefined && sheetOf(q1)!.toLowerCase() === sheetOf(q2)!.toLowerCase());
             /** シート名の付き方から、書き換える対象か・前に付けるシート名を決める */
             const qualifierOf = (qual: string | undefined): { own: boolean; q: string } => {
                 const qualName = qual ? (qual.startsWith("'") ? qual.slice(1, -1).replace(/''/g, "'") : qual) : undefined;
@@ -133,20 +139,24 @@ export function rewriteRefs(
                 // セルの範囲（A1:B10）。mapCol・mapRow があれば、両端を列・行ごとに移し、端が消えたら内側へ縮める
                 // （Excel は範囲の端の行・列を消すと範囲を縮める。全部消えたときだけ #REF!）
                 RE_RANGE_END.lastIndex = RE_REF.lastIndex;
-                const e = opt.mapCol && opt.mapRow ? RE_RANGE_END.exec(formula) : null;
+                const e0 = opt.mapCol && opt.mapRow ? RE_RANGE_END.exec(formula) : null;
+                // 両端にシート名を書いた範囲（Sheet1!A1:Sheet1!B10）は、同じシートのときだけ範囲として扱う
+                const e = e0 && sameSheet(m[1], e0[1]) ? e0 : null;
                 if (e) {
+                    // 後ろの端のシート名（付いていれば、前の端と同じ規則で名前を変える・外す）
+                    const q2 = e[1] ? qualifierOf(e[1]).q : '';
                     if (own) {
                         const r1 = parseInt(m[5], 10);
                         const c1 = colIndex(m[3]);
-                        const r2 = parseInt(e[4], 10);
-                        const c2 = colIndex(e[2]);
+                        const r2 = parseInt(e[5], 10);
+                        const c2 = colIndex(e[3]);
                         const lo = (a: number, b: number) => Math.min(a, b);
                         const hi = (a: number, b: number) => Math.max(a, b);
                         // 端を左上・右下にそろえてから移す（B10:A1 のような書き方でも縮める向きを取り違えない）
-                        const nr1 = opt.mapRow!(lo(r1, r2), (r1 <= r2 ? m[4] : e[3]) === '$', false, hi(r1, r2));
-                        const nr2raw = opt.mapRow!(hi(r1, r2), (r1 <= r2 ? e[3] : m[4]) === '$', true, lo(r1, r2));
-                        const nc1 = opt.mapCol!(lo(c1, c2), (c1 <= c2 ? m[2] : e[1]) === '$', false, hi(c1, c2));
-                        const nc2raw = opt.mapCol!(hi(c1, c2), (c1 <= c2 ? e[1] : m[2]) === '$', true, lo(c1, c2));
+                        const nr1 = opt.mapRow!(lo(r1, r2), (r1 <= r2 ? m[4] : e[4]) === '$', false, hi(r1, r2));
+                        const nr2raw = opt.mapRow!(hi(r1, r2), (r1 <= r2 ? e[4] : m[4]) === '$', true, lo(r1, r2));
+                        const nc1 = opt.mapCol!(lo(c1, c2), (c1 <= c2 ? m[2] : e[2]) === '$', false, hi(c1, c2));
+                        const nc2raw = opt.mapCol!(hi(c1, c2), (c1 <= c2 ? e[2] : m[2]) === '$', true, lo(c1, c2));
                         const nr2 = nr2raw === undefined ? undefined : Math.min(MAX_SHEET_ROWS, nr2raw);
                         const nc2 = nc2raw === undefined ? undefined : Math.min(MAX_SHEET_COLS, nc2raw);
                         const ok = nr1 !== undefined && nr2 !== undefined && nc1 !== undefined && nc2 !== undefined && nr1 <= nr2 && nc1 <= nc2;
@@ -156,7 +166,7 @@ export function rewriteRefs(
                             // 書き方の向き（A1:B10 か B10:A1 か）は保つ
                             const first = { r: r1 <= r2 ? nr1 : nr2, c: c1 <= c2 ? nc1 : nc2 };
                             const second = { r: r1 <= r2 ? nr2 : nr1, c: c1 <= c2 ? nc2 : nc1 };
-                            out += q + `${m[2]}${colName(first.c)}${m[4]}${first.r}:${e[1]}${colName(second.c)}${e[3]}${second.r}`;
+                            out += q + `${m[2]}${colName(first.c)}${m[4]}${first.r}:${q2}${e[2]}${colName(second.c)}${e[4]}${second.r}`;
                         }
                     } else {
                         out += m[0] + e[0];
@@ -183,16 +193,19 @@ export function rewriteRefs(
                 re.lastIndex = i;
                 const am = re.exec(formula);
                 if (!am) { continue; }
+                // 添字：1 前の端のシート名、2・3 前の端の $ と番号、4 後ろの端のシート名、5・6 後ろの端の $ と番号
                 const a = parse(am[3]);
-                const b = parse(am[5]);
+                const b = parse(am[6]);
                 if (!(a >= 1 && b >= 1 && a <= max && b <= max)) { continue; } // 範囲の外（ZZZ:ZZZ など）は参照ではない
+                if (!sameSheet(am[1], am[4])) { continue; } // 別々のシートを指す両端は範囲ではない
                 const { own, q } = qualifierOf(am[1]);
+                const q2 = am[4] ? qualifierOf(am[4]).q : '';
                 if (own && map) {
                     const na = map(a, am[2] === '$', false, b);
-                    const nbRaw = map(b, am[4] === '$', true, a);
+                    const nbRaw = map(b, am[5] === '$', true, a);
                     // 終わりはシートの端を超えない（A:XFD は、使っている範囲が広がっても A:XFD のまま）
                     const nb = nbRaw === undefined ? undefined : Math.min(max, nbRaw);
-                    out += q + (na !== undefined && nb !== undefined && na <= nb && na <= max ? `${am[2]}${show(na)}:${am[4]}${show(nb)}` : '#REF!');
+                    out += q + (na !== undefined && nb !== undefined && na <= nb && na <= max ? `${am[2]}${show(na)}:${q2}${am[5]}${show(nb)}` : '#REF!');
                 } else {
                     out += am[0];
                 }

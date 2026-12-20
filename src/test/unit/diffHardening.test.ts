@@ -108,6 +108,25 @@ describe('列全体・行全体の参照（レビュー #7 の残り）', () => 
         assert.equal(rewriteRefs('SUM(A1:C5)+SUM(C1:E1)+Sheet2!A1:C5', mapRefC, { ...optC, sheetName: 'S' }), 'SUM(A1:B5)+SUM(C1:D1)+Sheet2!A1:C5');
         // mapCol・mapRow が無ければ、両端を 1 つずつ（今までどおり）
         assert.equal(rewriteRefs('SUM(D2:D4)', mapRef), 'SUM(D2:#REF!)');
+        // 両端にシート名を書いた範囲も縮める（自分のシート S。引用つきの名前も、大文字小文字の違いも同じシート）
+        assert.equal(rewriteRefs('SUM(S!D2:S!D4)+SUM(\'S\'!D4:s!D6)', mapRef, { ...opt, sheetName: 'S' }), 'SUM(S!D2:S!D3)+SUM(\'S\'!D4:s!D5)');
+        // 別々のシートを指す両端は範囲として扱わず、両端を 1 つずつ（他のシートの端は触らない）
+        assert.equal(rewriteRefs('SUM(S!D2:T!D4)', mapRef, { ...opt, sheetName: 'S' }), 'SUM(S!D2:T!D4)');
+        // 他のシートの範囲は触らない
+        assert.equal(rewriteRefs('SUM(T!D2:T!D4)', mapRef, { ...opt, sheetName: 'S' }), 'SUM(T!D2:T!D4)');
+        // シートの名前を変えたら、両端のシート名を新しい名前にする
+        assert.equal(rewriteRefs('SUM(Old!D2:Old!D4)', mapRef, { ...opt, sheetName: 'Old', renameSheet: 'New Sheet' }), "SUM('New Sheet'!D2:'New Sheet'!D3)");
+    });
+    it('両端にシート名を書いた列全体・行全体の参照も縮める', () => {
+        const delCol = (c: number) => (c === 4 ? undefined : c > 4 ? c - 1 : c);
+        const shrink = (c: number, _a: boolean, isEnd: boolean, other: number) => {
+            const v = delCol(c);
+            if (v !== undefined) { return v; }
+            for (let k = isEnd ? c - 1 : c + 1; isEnd ? k >= other : k <= other; k += isEnd ? -1 : 1) { const x = delCol(k); if (x !== undefined) { return x; } }
+            return undefined;
+        };
+        const opt = { sheetName: 'S', mapCol: shrink, mapRow: (r: number) => r + 1 };
+        assert.equal(rewriteRefs('SUM(S!B:S!D)+SUM(S!3:S!5)+SUM(S!B:T!D)', (r, c) => ({ r, c }), opt), 'SUM(S!B:S!C)+SUM(S!4:S!6)+SUM(S!B:T!D)');
     });
     it('範囲の外の名前（ZZZ:ZZZ）は参照として扱わない', () => {
         assert.equal(rewriteRefs('ZZZ:ZZZ', (r, c) => ({ r, c }), plus), 'ZZZ:ZZZ');
