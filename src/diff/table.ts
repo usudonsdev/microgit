@@ -76,6 +76,8 @@ export interface RewriteOptions {
 
 /** 参照の候補（シート名の付いたもの・付かないもの）。y：その位置からだけ試す */
 const RE_REF = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(.!\u0080-\uffff])/y;
+/** セルの範囲の後ろの端（A1:B10 の :B10。シート名は付かない） */
+const RE_RANGE_END = /:(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(.!\u0080-\uffff])/y;
 /** 列全体の参照（B:D、$A:$A、Sheet2!C:C） */
 const RE_COLS = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(.!:\u0080-\uffff])/y;
 /** 行全体の参照（3:5、$1:$1、Sheet2!2:2） */
@@ -95,7 +97,8 @@ function sheetQualifier(name: string): string {
  * 文字列の中（"..."）は触らない。関数名（LOG10( など）・名前の定義は参照として扱わない。
  * mapRef が undefined を返したら #REF! にする。
  * 線形の時間で読む：参照を試すのは語の並びの先頭だけで、だめなら並びごと読み飛ばす（細工した式で時間を使い切らないため。レビュー #1）。
- * 列全体・行全体の参照（B:D、3:5）は、options.mapCol・mapRow があれば書き換える（レビュー #7）
+ * 列全体・行全体の参照（B:D、3:5）とセルの範囲（A1:B10）は、options.mapCol・mapRow があれば端ごとに書き換え、
+ * 端が消えたら内側へ縮める（Excel と同じ。レビュー #7）。無ければセルの範囲は両端を mapRef で 1 つずつ書き換える
  */
 export function rewriteRefs(
     formula: string,
@@ -127,6 +130,40 @@ export function rewriteRefs(
             const m = RE_REF.exec(formula);
             if (m) {
                 const { own, q } = qualifierOf(m[1]);
+                // セルの範囲（A1:B10）。mapCol・mapRow があれば、両端を列・行ごとに移し、端が消えたら内側へ縮める
+                // （Excel は範囲の端の行・列を消すと範囲を縮める。全部消えたときだけ #REF!）
+                RE_RANGE_END.lastIndex = RE_REF.lastIndex;
+                const e = opt.mapCol && opt.mapRow ? RE_RANGE_END.exec(formula) : null;
+                if (e) {
+                    if (own) {
+                        const r1 = parseInt(m[5], 10);
+                        const c1 = colIndex(m[3]);
+                        const r2 = parseInt(e[4], 10);
+                        const c2 = colIndex(e[2]);
+                        const lo = (a: number, b: number) => Math.min(a, b);
+                        const hi = (a: number, b: number) => Math.max(a, b);
+                        // 端を左上・右下にそろえてから移す（B10:A1 のような書き方でも縮める向きを取り違えない）
+                        const nr1 = opt.mapRow!(lo(r1, r2), (r1 <= r2 ? m[4] : e[3]) === '$', false, hi(r1, r2));
+                        const nr2raw = opt.mapRow!(hi(r1, r2), (r1 <= r2 ? e[3] : m[4]) === '$', true, lo(r1, r2));
+                        const nc1 = opt.mapCol!(lo(c1, c2), (c1 <= c2 ? m[2] : e[1]) === '$', false, hi(c1, c2));
+                        const nc2raw = opt.mapCol!(hi(c1, c2), (c1 <= c2 ? e[1] : m[2]) === '$', true, lo(c1, c2));
+                        const nr2 = nr2raw === undefined ? undefined : Math.min(MAX_SHEET_ROWS, nr2raw);
+                        const nc2 = nc2raw === undefined ? undefined : Math.min(MAX_SHEET_COLS, nc2raw);
+                        const ok = nr1 !== undefined && nr2 !== undefined && nc1 !== undefined && nc2 !== undefined && nr1 <= nr2 && nc1 <= nc2;
+                        if (!ok) {
+                            out += q + '#REF!';
+                        } else {
+                            // 書き方の向き（A1:B10 か B10:A1 か）は保つ
+                            const first = { r: r1 <= r2 ? nr1 : nr2, c: c1 <= c2 ? nc1 : nc2 };
+                            const second = { r: r1 <= r2 ? nr2 : nr1, c: c1 <= c2 ? nc2 : nc1 };
+                            out += q + `${m[2]}${colName(first.c)}${m[4]}${first.r}:${e[1]}${colName(second.c)}${e[3]}${second.r}`;
+                        }
+                    } else {
+                        out += m[0] + e[0];
+                    }
+                    i = RE_RANGE_END.lastIndex;
+                    continue;
+                }
                 if (own) {
                     const mapped = mapRef(parseInt(m[5], 10), colIndex(m[3]), m[4] === '$', m[2] === '$');
                     out += q + (mapped ? `${m[2]}${colName(mapped.c)}${m[4]}${mapped.r}` : '#REF!');

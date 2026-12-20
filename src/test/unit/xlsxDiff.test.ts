@@ -178,6 +178,22 @@ describe('xlsx：行・列の挿入と削除', () => {
         assert.deepEqual(edits, ['D4:computed']);
         assert.equal(s.cells.filter((c) => c.change === 'removed').length, 4);
     });
+    it('範囲の端の行を消すと Excel が範囲を縮める（SUM(D2:D4) → SUM(D2:D3)）。式の変更にしない', async () => {
+        // ぶどう（4 行目。合計の範囲の最後の行）を消した
+        const after: SheetSpec = {
+            name: 'Sheet1',
+            cells: {
+                A1: '品名', B1: '数量', C1: '単価', D1: '金額',
+                A2: 'りんご', B2: 3, C2: 100, D2: { f: 'B2*C2', v: 300 },
+                A3: 'みかん', B3: 5, C3: 80, D3: { f: 'B3*C3', v: 400 },
+                A4: '合計', D4: { f: 'SUM(D2:D3)', v: 700 },
+            },
+        };
+        const d = await diffXlsx(makeXlsx([base]), makeXlsx([after]));
+        const s = d.sheets[0];
+        assert.deepEqual(s.rowOps, [{ type: 'delete', at: 4, count: 1 }]);
+        assert.deepEqual(s.cells.filter((c) => c.change !== 'removed').map((c) => `${c.newRef}:${c.change}`), ['D4:computed']);
+    });
     it('列の挿入', async () => {
         const after: SheetSpec = {
             name: 'Sheet1',

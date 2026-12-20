@@ -87,6 +87,28 @@ describe('列全体・行全体の参照（レビュー #7 の残り）', () => 
         assert.equal(rewriteRefs('SUM(B:D)+SUM(D:F)+SUM(D:D)', (r, c) => ({ r, c }), opt), 'SUM(B:C)+SUM(D:E)+SUM(#REF!)');
         assert.equal(rewriteRefs('SUM(A:XFD)', (r, c) => ({ r, c }), { mapCol: (c) => c + 1 }), 'SUM(B:XFD)');
     });
+    it('セルの範囲（A1:B10）も、端が消えたら内側へ縮め、全部消えたら #REF!。1 つのセルの参照は #REF!', () => {
+        // 旧の 4 行目を消した（1〜3 はそのまま、5 以降は 1 つ上へ）
+        const delRow = (r: number) => (r === 4 ? undefined : r > 4 ? r - 1 : r);
+        const shrinkWith = (del: (v: number) => number | undefined) => (v: number, _a: boolean, isEnd: boolean, other: number) => {
+            const x = del(v);
+            if (x !== undefined) { return x; }
+            for (let k = isEnd ? v - 1 : v + 1; isEnd ? k >= other : k <= other; k += isEnd ? -1 : 1) { const y = del(k); if (y !== undefined) { return y; } }
+            return undefined;
+        };
+        const opt = { mapRow: shrinkWith(delRow), mapCol: (c: number) => c };
+        const mapRef = (r: number, c: number) => { const nr = delRow(r); return nr === undefined ? undefined : { r: nr, c }; };
+        assert.equal(rewriteRefs('SUM(D2:D4)+SUM(D4:D6)+SUM(D4:D4)+D4+D5', mapRef, opt), 'SUM(D2:D3)+SUM(D4:D5)+SUM(#REF!)+#REF!+D4');
+        // 書き方の向きと $ は保つ
+        assert.equal(rewriteRefs('SUM($D$6:D4)', mapRef, opt), 'SUM($D$5:D4)');
+        // 列も同じ（旧の C 列を消した）
+        const delCol = (c: number) => (c === 3 ? undefined : c > 3 ? c - 1 : c);
+        const optC = { mapRow: (r: number) => r, mapCol: shrinkWith(delCol) };
+        const mapRefC = (r: number, c: number) => { const nc = delCol(c); return nc === undefined ? undefined : { r, c: nc }; };
+        assert.equal(rewriteRefs('SUM(A1:C5)+SUM(C1:E1)+Sheet2!A1:C5', mapRefC, { ...optC, sheetName: 'S' }), 'SUM(A1:B5)+SUM(C1:D1)+Sheet2!A1:C5');
+        // mapCol・mapRow が無ければ、両端を 1 つずつ（今までどおり）
+        assert.equal(rewriteRefs('SUM(D2:D4)', mapRef), 'SUM(D2:#REF!)');
+    });
     it('範囲の外の名前（ZZZ:ZZZ）は参照として扱わない', () => {
         assert.equal(rewriteRefs('ZZZ:ZZZ', (r, c) => ({ r, c }), plus), 'ZZZ:ZZZ');
     });
