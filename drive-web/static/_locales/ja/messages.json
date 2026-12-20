@@ -1,5 +1,5 @@
 {
   "extName": { "message": "verEve ファイル履歴", "description": "拡張機能の名前" },
-  "extDescription": { "message": "Google ドライブ™ のファイルに、名前を変えずに版とブランチを残します。Excel はセル、Word は段落、PowerPoint はスライド、音声は波形と秒で違いを見られます。", "description": "拡張機能の説明（132 文字以内）" },
+  "extDescription": { "message": "Google ドライブ™ のファイルに、名前を変えずに版とブランチを残します。Excel はセル、Word は段落、PowerPoint はスライド、音声と動画は秒で違いを見られます。", "description": "拡張機能の説明（132 文字以内）" },
   "actionTitle": { "message": "このファイルの履歴を verEve で開く", "description": "ツールバーのアイコンの説明" }
 }

@@ -22,7 +22,7 @@ await build({ ...common, entryPoints: [join(root, 'src/app.ts')], format: 'esm',
 await build({ ...common, entryPoints: [join(root, 'src/background.ts')], format: 'iife', outfile: join(out, 'background.js') });
 await build({ ...common, entryPoints: [join(root, 'src/content.ts')], format: 'iife', outfile: join(out, 'content.js') });
 
-for (const f of ['app.html', 'style.css', 'icons', '_locales']) { cpSync(join(root, 'static', f), join(out, f), { recursive: true }); }
+for (const f of ['app.html', 'style.css', 'icons', '_locales', 'demo']) { cpSync(join(root, 'static', f), join(out, f), { recursive: true }); }
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 const manifest = JSON.parse(readFileSync(join(root, 'static/manifest.json'), 'utf8'));

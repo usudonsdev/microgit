@@ -13,6 +13,7 @@
  */
 
 import { diffAudioTags, readAudioTags, type TagChange } from './audiotags.ts';
+import { alignSeqs, timeRegions, type Measure, type RegionState } from './timealign.ts';
 
 /** 比べるときの音の速さ（Hz）。人の声・楽器の音の高さが分かる 5 kHz までを見る */
 export const AUDIO_RATE = 11025;
@@ -251,85 +252,15 @@ function dist(a: Features, i: number, b: Features, j: number, shift = 0): number
     return n ? s / n : 0;
 }
 
-// ---- 対応付け ----
+// ---- 対応付けと区間（timealign.ts を共有する。動画も同じ） ----
 
-/** 対応の 1 歩: '=' は対応（同じ音）、'~' は対応（違う音）、'-' は前にだけある、'+' は後にだけある */
-type Op = '=' | '~' | '-' | '+';
-interface Step { op: Op; i: number; j: number }
-
-function align(a: Features, b: Features, maxCells: number): Step[] {
-    const steps: Step[] = [];
-    let pre = 0;
-    while (pre < a.n && pre < b.n && dist(a, pre, b, pre) <= SAME_DB) { pre++; }
-    let suf = 0;
-    while (suf < a.n - pre && suf < b.n - pre && dist(a, a.n - 1 - suf, b, b.n - 1 - suf) <= SAME_DB) { suf++; }
-    for (let k = 0; k < pre; k++) { steps.push({ op: '=', i: k, j: k }); }
-    const n = a.n - pre - suf;
-    const m = b.n - pre - suf;
-    if (n === 0 || m === 0) {
-        for (let i = 0; i < n; i++) { steps.push({ op: '-', i: pre + i, j: pre }); }
-        for (let j = 0; j < m; j++) { steps.push({ op: '+', i: pre, j: pre + j }); }
-    } else {
-        // 真ん中が大きすぎれば、k コマずつまとめて並べ、結果を元の細かさに戻す
-        const k = n * m > maxCells ? Math.ceil(Math.sqrt((n * m) / maxCells)) : 1;
-        const A = coarsen(slice(a, pre, a.n - suf), k);
-        const B = coarsen(slice(b, pre, b.n - suf), k);
-        for (const s of needleman(A, B)) {
-            for (let t = 0; t < k; t++) {
-                const i = pre + s.i * k + t;
-                const j = pre + s.j * k + t;
-                if (s.op === '-' ) { if (i < a.n - suf) { steps.push({ op: '-', i, j: pre + s.j * k }); } }
-                else if (s.op === '+') { if (j < b.n - suf) { steps.push({ op: '+', i: pre + s.i * k, j }); } }
-                else if (i < a.n - suf && j < b.n - suf) { steps.push({ op: dist(a, i, b, j) <= SAME_DB ? '=' : '~', i, j }); }
-            }
-        }
-    }
-    for (let k = suf; k > 0; k--) { steps.push({ op: '=', i: a.n - k, j: b.n - k }); }
-    return steps;
-}
+const MEASURE: Measure<Features> = { dist: (a, i, b, j) => dist(a, i, b, j), same: SAME_DB, gap: GAP, slice, coarsen };
 
 function slice(f: Features, from: number, to: number): Features {
     return { n: to - from, hop: f.hop, bands: f.bands.subarray(from * BANDS, to * BANDS), level: f.level.subarray(from, to) };
 }
 
-/** Needleman–Wunsch（違いの和が最も小さい対応）。表は 1 バイト × n × m */
-function needleman(a: Features, b: Features): Step[] {
-    const n = a.n;
-    const m = b.n;
-    const dir = new Uint8Array(n * m); // 0: 斜め 1: 上（前にだけ） 2: 左（後にだけ）
-    let prev = new Float64Array(m + 1);
-    let cur = new Float64Array(m + 1);
-    for (let j = 0; j <= m; j++) { prev[j] = j * GAP; }
-    for (let i = 1; i <= n; i++) {
-        cur[0] = i * GAP;
-        for (let j = 1; j <= m; j++) {
-            const d = prev[j - 1] + dist(a, i - 1, b, j - 1);
-            const u = prev[j] + GAP;
-            const l = cur[j - 1] + GAP;
-            let best = d;
-            let w = 0;
-            if (u < best) { best = u; w = 1; }
-            if (l < best) { best = l; w = 2; }
-            cur[j] = best;
-            dir[(i - 1) * m + (j - 1)] = w;
-        }
-        [prev, cur] = [cur, prev];
-    }
-    const out: Step[] = [];
-    let i = n;
-    let j = m;
-    while (i > 0 || j > 0) {
-        const w = i > 0 && j > 0 ? dir[(i - 1) * m + (j - 1)] : i > 0 ? 1 : 2;
-        if (w === 0) { i--; j--; out.push({ op: dist(a, i, b, j) <= SAME_DB ? '=' : '~', i, j }); }
-        else if (w === 1) { i--; out.push({ op: '-', i, j }); }
-        else { j--; out.push({ op: '+', i, j }); }
-    }
-    return out.reverse();
-}
-
-// ---- 区間 ----
-
-export type AudioRegionState = 'changed' | 'added' | 'removed';
+export type AudioRegionState = RegionState;
 
 export interface AudioRegion {
     state: AudioRegionState;
@@ -340,48 +271,13 @@ export interface AudioRegion {
     gainDb?: number;
 }
 
-/** 対応の列を区間にまとめる */
-function toRegions(steps: Step[], a: Features, b: Features): AudioRegion[] {
-    const hop = a.hop;
-    const ops = steps.map((s) => s.op);
-    // 短い「違う音」だけの塊は揺れとみなして「同じ」に戻す
-    const minC = Math.max(1, Math.round(MIN_CHANGE / hop));
-    for (let k = 0; k < ops.length;) {
-        if (ops[k] === '=') { k++; continue; }
-        let e = k;
-        while (e < ops.length && ops[e] !== '=') { e++; }
-        if (e - k < minC && ops.slice(k, e).every((o) => o === '~')) { for (let t = k; t < e; t++) { ops[t] = '='; } }
-        k = e;
-    }
-    // 違うところの塊を作り、短い「同じ」をはさむ塊はつなぐ
-    const runs: [number, number][] = [];
-    const joinN = Math.round(JOIN / hop);
-    for (let k = 0; k < ops.length;) {
-        if (ops[k] === '=') { k++; continue; }
-        let e = k;
-        while (e < ops.length && ops[e] !== '=') { e++; }
-        const last = runs[runs.length - 1];
-        if (last && k - last[1] <= joinN) { last[1] = e; } else { runs.push([k, e]); }
-        k = e;
-    }
-    const out: AudioRegion[] = [];
-    for (const [k, e] of runs) {
-        const part = steps.slice(k, e).map((s, t) => ({ ...s, op: ops[k + t] }));
-        const has = (o: Op) => part.some((s) => s.op === o);
-        const is = part.filter((s) => s.op !== '+').map((s) => s.i);
-        const js = part.filter((s) => s.op !== '-').map((s) => s.j);
-        const at = steps[k];
-        const before: [number, number] = is.length ? [Math.min(...is) * hop, (Math.max(...is) + 1) * hop] : [at.i * hop, at.i * hop];
-        const after: [number, number] = js.length ? [Math.min(...js) * hop, (Math.max(...js) + 1) * hop] : [at.j * hop, at.j * hop];
-        let state: AudioRegionState = !has('+') && !has('~') ? 'removed' : !has('-') && !has('~') ? 'added' : 'changed';
-        // 境目の 1〜2 コマの揺れで「変えた」になったものを、足した・消したに戻す
-        // （3 分の曲の 80 秒に 5 秒を挟むと、前の版の 0.05 秒が巻き込まれて「変えた」になった。dev-log）
-        const lb = before[1] - before[0];
-        const la = after[1] - after[0];
-        if (state === 'changed' && lb < MIN_CHANGE && la >= 4 * Math.max(lb, hop)) { state = 'added'; before[1] = before[0]; }
-        else if (state === 'changed' && la < MIN_CHANGE && lb >= 4 * Math.max(la, hop)) { state = 'removed'; after[1] = after[0]; }
-        const r: AudioRegion = { state, before, after };
-        if (state === 'changed' && !has('+') && !has('-')) {
+/** 2 つの音の、変わった区間（秒）。同じなら空。maxCells は試験で粗くする道を通すため */
+export function audioRegions(before: Float32Array, after: Float32Array, maxCells = MAX_CELLS): AudioRegion[] {
+    const a = features(before);
+    const b = features(after);
+    return timeRegions(alignSeqs(a, b, MEASURE, maxCells), a.hop, MIN_CHANGE, JOIN).map(({ state, before: bf, after: af, steps: part }) => {
+        const r: AudioRegion = { state, before: bf, after: af };
+        if (state === 'changed' && part.every((s) => s.op !== '+' && s.op !== '-')) {
             // 対応したまま違う音: 音量をそろえると同じなら「音量だけ」
             let g = 0;
             for (const s of part) { g += b.level[s.j] - a.level[s.i]; }
@@ -390,16 +286,8 @@ function toRegions(steps: Step[], a: Features, b: Features): AudioRegion[] {
             for (const s of part) { d += dist(a, s.i, b, s.j, g); }
             if (d / part.length <= SAME_DB && Math.abs(g) >= 1) { r.gainDb = Math.round(g * 10) / 10; }
         }
-        out.push(r);
-    }
-    return out;
-}
-
-/** 2 つの音の、変わった区間（秒）。同じなら空。maxCells は試験で粗くする道を通すため */
-export function audioRegions(before: Float32Array, after: Float32Array, maxCells = MAX_CELLS): AudioRegion[] {
-    const a = features(before);
-    const b = features(after);
-    return toRegions(align(a, b, maxCells), a, b);
+        return r;
+    });
 }
 
 /** 波形の絵の列の数（画面の幅に足りる数。版ごとに 2 × この数の数を持つ） */

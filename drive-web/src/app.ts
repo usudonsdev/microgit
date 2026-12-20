@@ -1,6 +1,6 @@
 /**
  * 拡張機能の画面（app.html）の入口。3 つの始まり方がある:
- *   ?demo=1            見本（メモリの上の Drive。Google につながない）。?demo=docx は Word、?demo=pptx は PowerPoint、?demo=audio は音声の見本
+ *   ?demo=1            見本（メモリの上の Drive。Google につながない）。?demo=docx は Word、?demo=pptx は PowerPoint、?demo=audio は音声、?demo=video は動画の見本
  *   ?id=<ファイルの ID> Drive の画面のボタン・ツールバーのアイコンから来た
  *   それ以外           使い方の案内と、Drive のファイルの URL を貼る欄・見本へ
  */
@@ -10,6 +10,8 @@ import { seedDemo, demoEdit } from './demo/seed.ts';
 import { deckDemoEdit, planDemoEdit, seedDeckDemo, seedPlanDemo } from './demo/office.ts';
 import { seedSongDemo, songDemoEdit } from './demo/audio.ts';
 import { webAudioDecoder } from './platform/audiodecode.ts';
+import { loadVideoClips, seedVideoDemo, videoDemoEdit } from './demo/video.ts';
+import { htmlVideoOpener } from './platform/videoframes.ts';
 import { GoogleDrive } from './platform/gdrive.ts';
 import { IdbCache } from './platform/idbcache.ts';
 import { loadConfig, rememberAccount, signOut, tokenSource, type ExtensionConfig } from './platform/chromeauth.ts';
@@ -55,12 +57,14 @@ async function openSession(s: Session, opts: ConstructorParameters<typeof Histor
 
 async function demo(): Promise<void> {
     const kind = new URLSearchParams(location.search).get('demo');
-    const pick = kind === 'docx' ? { d: seedPlanDemo(), demoEdit: planDemoEdit, demoMessage: (n: number) => `案 ${n}: 目的を書き直す` }
+    const clips = kind === 'video' ? await loadVideoClips() : [];
+    const pick = kind === 'video' ? { d: seedVideoDemo(clips), demoEdit: videoDemoEdit(clips), demoMessage: (n: number) => `案 ${n}: 別の版の動画に差し替える` }
+        : kind === 'docx' ? { d: seedPlanDemo(), demoEdit: planDemoEdit, demoMessage: (n: number) => `案 ${n}: 目的を書き直す` }
         : kind === 'pptx' ? { d: seedDeckDemo(), demoEdit: deckDemoEdit, demoMessage: (n: number) => `案 ${n}: まとめの言葉を変える` }
             : kind === 'audio' ? { d: seedSongDemo(), demoEdit: songDemoEdit, demoMessage: (n: number) => `案 ${n}: 終わりに 1 音足す` }
                 : { d: seedDemo(), demoEdit };
     const s = await Session.open(pick.d.drive, new MemoryCache(), pick.d.fileId);
-    await openSession(s, { demoEdit: pick.demoEdit, demoMessage: pick.demoMessage, decodeAudio: webAudioDecoder });
+    await openSession(s, { demoEdit: pick.demoEdit, demoMessage: pick.demoMessage, decodeAudio: webAudioDecoder, openVideo: htmlVideoOpener });
 }
 
 async function real(cfg: ExtensionConfig | null, id: string | null): Promise<void> {
@@ -87,7 +91,7 @@ async function real(cfg: ExtensionConfig | null, id: string | null): Promise<voi
     const drive = new GoogleDrive(tokenSource(cfg));
     const s = await Session.open(drive, new IdbCache(), id, { writer: writerKey() });
     void drive.emailAddress().then(rememberAccount).catch(() => undefined);
-    await openSession(s, { signOut: async () => { await signOut(); location.reload(); }, decodeAudio: webAudioDecoder });
+    await openSession(s, { signOut: async () => { await signOut(); location.reload(); }, decodeAudio: webAudioDecoder, openVideo: htmlVideoOpener });
 }
 
 function demoLinks(lead: string): HTMLElement {
@@ -95,7 +99,8 @@ function demoLinks(lead: string): HTMLElement {
         h('a', { href: '?demo=1', 'data-testid': 'demo-link' }, 'Excel'), ' · ',
         h('a', { href: '?demo=docx', 'data-testid': 'demo-link-docx' }, 'Word'), ' · ',
         h('a', { href: '?demo=pptx', 'data-testid': 'demo-link-pptx' }, 'PowerPoint'), ' · ',
-        h('a', { href: '?demo=audio', 'data-testid': 'demo-link-audio' }, '音声'));
+        h('a', { href: '?demo=audio', 'data-testid': 'demo-link-audio' }, '音声'), ' · ',
+        h('a', { href: '?demo=video', 'data-testid': 'demo-link-video' }, '動画'));
 }
 
 async function main(): Promise<void> {
