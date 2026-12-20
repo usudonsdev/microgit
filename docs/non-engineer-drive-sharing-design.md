@@ -2,6 +2,8 @@
 
 2026-10-18。調査の根拠は [non-engineer-history-storage-survey.md](./non-engineer-history-storage-survey.md)。非エンジニア版の全体計画は `origin/docs/release-5.1.0` の `docs/non-engineer-oss-plan.md`(このブランチには無い)。ここに書くのは**案**であり、未実装・未検証の前提を含む。実装の正本にはしない。
 
+> **2026-12-18 追記**: 非エンジニア版の形は、運営者の要件の確認で [drive-web-versioning-design.md](./drive-web-versioning-design.md) に置き換えた（Google ドライブの画面から使う Chrome 拡張。同日に Web のページの案から変えた。Drive for desktop・ローカルのフォルダの見張りは使わない）。この文書は経緯の記録として残す。2026-12-15 に作った Chrome 拡張（この設計の実装）はブランチ `claude/drive-extension-prototype` にある。
+
 ## 1. 前提(利用者が確定させたもの)
 
 - 相手に Git を入れさせない。

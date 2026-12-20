@@ -1,0 +1,26 @@
+{
+  "name": "vereve-drive-web",
+  "version": "0.4.0",
+  "private": true,
+  "description": "verEve の Drive 版（Chrome 拡張）。Google ドライブの画面から、ファイルの版を層で残し、ブランチを図で見て、前の版にさかのぼる",
+  "license": "SEE LICENSE IN ../LICENCE.md",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "npm run typecheck && node scripts/static-checks.mjs",
+    "test": "node --test \"test/unit/*.test.ts\"",
+    "e2e": "npm run build && node test/e2e/run.mjs",
+    "package": "node scripts/build.mjs --store && node scripts/package.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^22.20.0",
+    "esbuild": "0.28.2",
+    "playwright": "1.63.0",
+    "typescript": "^5.9.3"
+  }
+}

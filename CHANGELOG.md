@@ -19,9 +19,13 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 
 ### Changed
 - **巻き戻し・ジャンプで、未保存の編集があるファイルを書き換えない**（診断 S-15 の続き。設計方針 §2.1.1 の B）。以前は、ディスクを書き換えたうえでエディタを読み直さないだけだったため、保存すると巻き戻しの結果が消えた。除外したファイルは通知と verEve Output で知らせる。保存すると、その内容が新しい記録になる
+- **README・ストアの説明文・設定の説明の、プラットフォームごとの説明を書き直した**（Linux は `unshare -Urm` でホストのカーネルの OverlayFS を使い VM なし、Windows x64 は同梱の QEMU で Linux VM（WHPX が無ければ TCG）、Apple silicon Mac は Virtualization.framework で Linux VM、それ以外は Node.js 版。Node.js 版に切り替わる条件と理由、計測値の測り方、方式の確かめ方と選び方）。`package.json` の `description` を、何をする拡張かが一文で分かる文にした。動作は変えていない
+
+### Performance
+- **Node.js 版でファイルを写すとき、Linux でファイルシステムが対応していれば、中身を写さずにクローン（reflink）で済ませるよう明示した**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`。過去のビューづくり・merge への層の重ね合わせ・ハードリンクできないときの複写・作業ツリーへの書き戻し）。実際の効果は小さい：btrfs では通常の複写（`copy_file_range`）がもともとクローンになっていた（実測）。macOS と Windows では libuv がこのフラグを使わないので変わらない。結果はどの環境でもふつうの複写と同じ。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)
 
 ### Added
-- **ストアのページ（Marketplace・Open VSX）向けの掲載情報**（2026-12-19）：ストア用のアイコン `media/vereve.png`（256×256。元は `assets/vereve-icon.svg`）、英語を先にした短い説明、検索用の `keywords`（`local history` など 12 個）、ストアの説明文（`README-marketplace.md`）の英語版（日本語の説明の前に置いた）。表示名を `verEve — Local History on every save` にした（検索語を後ろに足した。設定の見出しやコマンドの接頭辞は `verEve` のまま）。拡張機能の動きは変わらない。理由は [docs/release.md](docs/release.md) §9
+- **ストアのページ（Marketplace・Open VSX）向けの掲載情報**（2026-12-19）：ストア用のアイコン `media/vereve.png`（256×256。元は `assets/vereve-icon.svg`）、英語を先にした短い説明、検索用の `keywords`（`local history` など 12 個）、ストアの説明文（`README-marketplace.md`）の英語版（日本語の説明の前に置いた）。表示名を `verEve — Local History on every save` にした（検索語を後ろに足した。設定の見出しやコマンドの接頭辞は `verEve` のまま）。拡張機能の動きは変わらない。理由は [docs/release.md](docs/release.md) §10
 - **旧設定の引き継ぎ**：初回の起動で、旧 `microgit.*` の設定（グローバル・ワークスペース）を、同じ範囲の未設定の `vereve.*` へコピーし、一度だけ知らせる。旧キーは消さず、新キーの既存の値は上書きしない
 - **旧 MicroGit との共存対策**：旧 `usudonsdev.microgit` が有効だと、同じ shadow リポジトリへ二重に記録して競合するため、verEve は記録を始めず「旧 MicroGit が有効です。旧拡張を無効化またはアンインストールしてから再読み込みしてください」と警告する
 - `package.json` の contributes と、コード中のコマンド・設定・ビューの文字列が一致することを確かめる単体テスト
@@ -29,6 +33,22 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 ### Security（5.2.0 のあとに入れて未公開だった分）
 - Webview（サイドバーとグラフ）に Content-Security-Policy（nonce 方式）を付けた。
 - 「Publish Micro History」は、origin へ送る前に確認ダイアログ（origin の URL と、全ブランチの `refs/microgit/*` を送ること）を出すようにした。
+
+### Fixed（総合レビュー 2026-12 の 5.12。データが消える 3 件）
+- **エディタを通らない変更（ターミナルの AI エージェント・`git pull`・整形ツール）が消えないようにした**（Blocker）。以前は、そのあと別のファイルを以前と同じ中身に戻して保存すると、HEAD が過去へ戻り、ワークスペースの全ファイルが過去の中身で書き直されて、その変更が履歴のどこにも無いまま消えた。保存を記録する前と、過去へ戻る前に、記録と中身が違うファイルを先に 1 つの記録（`micro: recorded changes made outside the editor …`）として残す。記録できないときは、その保存の記録・ジャンプをやめて知らせる。設計方針 §2.1.2
+- **過去へ戻ったあとの保存が、戻る前の他のファイルの中身を記録していた**のを直した（High）。戻るときに隠しリポジトリの index も戻った先に合わせる（同じ中身に戻した保存で、Overlay がワークスペースを書き直したときも）
+- **同じ時点へ 2 回戻ると、そのあいだに同じバイト数で書き換えたファイルが戻らなかった**のを直した（High。Node.js 版の同期のキャッシュが、ワークスペース側の大きさしか見ていなかった）
+
+### Fixed（総合レビュー 2026-12 の 5.12。git worktree・サブモジュール）
+- **git worktree の作業ツリーとサブモジュールで、保存のたびに記録が失敗していたのを直した。** 隠しリポジトリの実体の置き場を `<フォルダ>/.git/microgit/repos/` と決め打ちしていたため、`.git` がファイル（gitfile）だと置き場が作れなかった。置き場は `git rev-parse --git-common-dir` と同じ場所（ふつうのリポジトリでは今までどおり `.git/microgit/repos/`、worktree では本体の `.git/microgit/repos/`、サブモジュールでは `.git/modules/<名前>/microgit/repos/`）にし、親への共有・取り込みもそこへ送るようにした。同じブランチの履歴は worktree の間で 1 つを共有し、worktree を消しても残る。理由は [docs/design-policy.md](docs/design-policy.md) §2.6
+- 隠しリポジトリの作業ツリーの設定（`core.worktree`）が、もう無いフォルダ（消した worktree・移動したリポジトリの元の場所）を指していると、指し直せずに記録が止まっていたのを直した
+
+### Changed（総合レビュー 2026-12 の 5.12）
+- **親リポジトリの無視の対象（`.gitignore` など。`.env` など）を、既定で記録しない。** 以前は記録し、`Publish Micro History` で origin へ送っていた。過去へ戻るときも、そのファイルは書き換えない。新しい設定 `vereve.recordIgnoredFiles`（既定 false）を true にすると前と同じく記録する。README に、記録したものが Publish で origin に載ることを書いた。設計方針 §2.4.1
+- **`.microgit/` を親リポジトリの `info/exclude` に自動で足す**（`git add -A` で普段のコミットに混ざらないように。git worktree では共通の Git ディレクトリの下の `info/exclude`）。設計方針 §2.4
+
+### その他
+- VSIX に `drive-web/`（Drive 版の Web のページ。別の部品で、版と変更履歴は [drive-web/CHANGELOG.md](drive-web/CHANGELOG.md)）を入れないよう `.vscodeignore` に足した
 
 ### 変えていないもの（互換のため旧名のまま）
 - 履歴の ref の名前空間 `refs/microgit/*`（とその一時 ref `refs/microgit-remote/*`）、保存場所 `.microgit/`・`.git/microgit/repos/`・`microgit-journal`、同梱の部品のファイル名（`microgit-agent`、`microgit-vm`、ゲストイメージ）、コミットの作者名。既存の履歴を読めなくしないため、また Mac で実機のビルドと検証ができないため

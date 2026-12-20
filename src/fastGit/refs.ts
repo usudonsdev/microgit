@@ -17,6 +17,19 @@ export function resolveGitDir(workTree: string): string {
     return path.resolve(workTree, m[1]);
 }
 
+/**
+ * Git のディレクトリから、共通のディレクトリ（refs・objects・config の置き場。`git rev-parse --git-common-dir` と同じ）を求める。
+ * linked worktree（`git worktree add`）の gitdir（`<共通>/worktrees/<名前>`）には `commondir` のファイルがあり、
+ * 共通のディレクトリへの（ふつうは相対の）パスが書いてある。無ければ gitDir 自身が共通のディレクトリ（ふつうのリポジトリ・サブモジュール）。
+ */
+export function resolveCommonDir(gitDir: string): string {
+    const file = path.join(gitDir, 'commondir');
+    if (!fs.existsSync(file)) { return gitDir; }
+    const rel = fs.readFileSync(file, 'utf8').trim();
+    if (!rel) { return gitDir; }
+    return path.resolve(gitDir, rel);
+}
+
 /** packed-refs を「ref の名前 → コミット」の Map にして返す。ファイルが無ければ空。peeled の行（^ で始まる行）は読み飛ばす */
 function readPackedRefs(gitDir: string): Map<string, string> {
     const map = new Map<string, string>();

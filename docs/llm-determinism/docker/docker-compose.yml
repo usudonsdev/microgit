@@ -1,0 +1,78 @@
+# LLM 決定性実験: 2コンテナ構成
+#   CPU 経路 (llama.cpp):   docker compose --profile cpu up -d          -> :8101 (A), :8102 (B)
+#   GPU 1コンテナ (vLLM):    docker compose --profile gpu1 up -d         -> :8001 (A)
+#   GPU 2コンテナ同一GPU:    docker compose --profile gpu2 up -d         -> :8001 (A), :8002 (B)
+# イメージは digest で固定（latest / タグ指定は使わない）。
+
+x-llama: &llama
+  image: ghcr.io/ggml-org/llama.cpp@sha256:bb30a85b3f1963cb1b731c0dc989a6762a5e9cfbb19005796aa0ee9cd8e01ba1
+  volumes:
+    - ../models:/models:ro
+  command:
+    - -m
+    - /models/gguf/qwen2.5-0.5b-instruct-fp16.gguf
+    - --host
+    - 0.0.0.0
+    - --port
+    - "8080"
+    - --threads
+    - "4"
+    - --threads-batch
+    - "4"
+    - --parallel
+    - "1"
+    - --ctx-size
+    - "4096"
+    - --seed
+    - "0"
+  profiles: [cpu]
+
+x-vllm: &vllm
+  image: vllm/vllm-openai@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56  # v0.35.0
+  volumes:
+    - ../models:/models:ro
+  ipc: host
+  environment:
+    VLLM_BATCH_INVARIANT: ${VLLM_BATCH_INVARIANT:-0}
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            device_ids: ["0"]
+            capabilities: [gpu]
+  command: >
+    --model /models/Qwen2.5-0.5B-Instruct
+    --served-model-name qwen2.5-0.5b-instruct
+    --host 0.0.0.0 --port 8000
+    --dtype bfloat16
+    --seed 0
+    --max-num-seqs ${MAX_NUM_SEQS:-1}
+    --max-model-len 2048
+    --gpu-memory-utilization ${GPU_UTIL:-0.3}
+    --disable-prefix-caching
+    --generation-config vllm
+    ${VLLM_EXTRA:-}
+
+services:
+  llama-a:
+    <<: *llama
+    container_name: det-llama-a
+    cpuset: "0-3"
+    ports: ["8101:8080"]
+  llama-b:
+    <<: *llama
+    container_name: det-llama-b
+    cpuset: "4-7"
+    ports: ["8102:8080"]
+
+  vllm-a:
+    <<: *vllm
+    container_name: det-vllm-a
+    ports: ["8001:8000"]
+    profiles: [gpu1, gpu2]
+  vllm-b:
+    <<: *vllm
+    container_name: det-vllm-b
+    ports: ["8002:8000"]
+    profiles: [gpu2]

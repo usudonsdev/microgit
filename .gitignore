@@ -18,3 +18,7 @@ windows/qemu/.cache/
 resources/kernel/
 .cache/
 qiita/out/
+
+# 記事のデータを展開した置き場所（docs/llm-determinism/README.md）
+docs/llm-determinism/results/
+docs/llm-determinism/models/

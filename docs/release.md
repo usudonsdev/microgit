@@ -40,7 +40,7 @@
 | ubuntu-22.04 | linux-x64 | kernel | 同梱の agent が実行ビット付きで入り、`unshare -Urm` で動く |
 | ubuntu-24.04 | linux-x64 | nodejs | 非特権のユーザー名前空間が止められた環境で、公開版でも Node.js 版になる（NFR-5、補足 S-3） |
 | ubuntu-24.04-arm | linux-arm64 | kernel | arm64 の agent（止めている設定を外して試す） |
-| macos-14 | darwin-arm64 | nodejs | GitHub-hosted runner は Apple silicon でも Virtualization.framework を使えないため、同梱物・インストール・3 MiBの保存と復元・Node.js版への安全なフォールバックを確認 |
+| macos-15（2026-12-15 まで macos-14。GitHub が 2026-11-02 に廃止） | darwin-arm64 | nodejs | GitHub-hosted runner は Apple silicon でも Virtualization.framework を使えないため、同梱物・インストール・3 MiBの保存と復元・Node.js版への安全なフォールバックを確認 |
 
 Macのkernel経路はCIでは代替できない。実際に `macos-14` runnerで起動すると
 `Virtualization is not available on this hardware`（VZErrorDomain Code=2）になることを
@@ -50,7 +50,7 @@ run 36388874335（2026-09-28）で確認した。したがって、CIはdarwin-a
 darwin-arm64 VSIX は2026-09-30に実機でこの条件を満たした（§2.1）。
 
 **公開条件：設計で規定したすべての OS（FR-5 の Linux・Apple silicon macOS・Windows x64）で、OverlayFS の本実装（kernel）が成功すること。**
-Node.js 版へのフォールバックが通っても、その OS の条件を満たしたことにはならない（ubuntu-24.04 と macos-14 の `expect: nodejs` は、フォールバックが壊れていないことの確認）。
+Node.js 版へのフォールバックが通っても、その OS の条件を満たしたことにはならない（ubuntu-24.04 と macos-15 の `expect: nodejs` は、フォールバックが壊れていないことの確認）。
 
 | 設計で規定した OS | kernel の成功をどこで確かめるか |
 |---|---|
@@ -96,6 +96,8 @@ agent 1.1.0を使うため、この混在を見逃した。公開判定では手
 手元（Windows 11）でも、`MICROGIT_TEST_VSIX=<VSIX> MICROGIT_TEST_EXPECT_BACKEND=kernel node out/test/runTest.js` で同じことができる。
 
 ## 3. 公開の手順
+
+> **2026-12-15 から、公開は CI（`.github/workflows/release.yml`）で行う。手順は §9。** 以下の手順と記録は、手で公開していたころ（5.x）のもの。
 
 **公開の記録を書く前に、確かめること**（2026-10-14 に、ストアの今の版を確かめずに「5.1.2 は出さなかった」と書いた誤りがあった。[work-record-2026-10-09-to-14.md](./work-record-2026-10-09-to-14.md) §3.2）：
 
@@ -237,9 +239,81 @@ verEve では：
 - 系列を変えるとき（6.18 から次の長期サポート版へ、など）は、ゴールデンテストをそのカーネルで取り直して、期待値が変わらないことを確かめる（変われば ADR を書く）
 - 新しい版が出たかを自動で知らせる仕組み（kernel.org の `releases.json` などを定期的に見て Issue を立てるワークフロー）はまだ無い
 
-## 9. ストアのページ（掲載情報）と、ダウンロード数の読み方
+## 9. CI での公開（release.yml、2026-12-15〜）
 
-### 9.1 2 つのストアの数字は別のものを数えている（2026-12-19 に公開 API で確かめた）
+運営者の依頼（2026-12-15）「CI/CD でマーケットプレイスに出すまでできるパイプライン。対象は VS Code（Marketplace）と VSIX（Open VSX）」。
+
+### 9.0 流れ
+
+`v<版>` のタグを push すると、`.github/workflows/release.yml` が次の順に動く。
+
+| 段 | ジョブ | すること |
+|---|---|---|
+| 1 | preflight | タグと `package.json` の版が同じか、`CHANGELOG.md` に `## [<版>]` があるか、`check-versions --strict`、認証の設定（§9.2）、2 つの Environment に承認者が付いているか（§9.1）。承認の前に人が確かめること（§9.3）を、実行の Summary に出す |
+| 2 | build | `package.yml` を呼ぶ（ゲスト・QEMU・Mac の部品を作り、5 つの VSIX を作り、5 つの環境で入れて試す。§1・§2） |
+| 3 | draft-release | GitHub Release の**下書き**を作る（VSIX、`vsix.json`、GPL・LGPL の部品のソース）。やり直しのときは下書きの中身を差し替える。公開済みの Release は差し替えない |
+| 4 | publish-marketplace | **Environment `marketplace` の承認を待つ。** 承認されたら、`vsix.json` の sha256 を確かめ、`vsce publish --packagePath <5 つ>` で公開する。そのあと、Marketplace から配られる 5 つの VSIX が CI のものとバイト単位で同じになるまで待って確かめる（最大 45 分。`scripts/verify-published.mjs`） |
+| 4 | publish-openvsx | **Environment `open-vsx` の承認を待つ。** `ovsx publish --packagePath <5 つ>` のあと、同じ確かめ（最大 20 分） |
+| 5 | finalize | 両方が通ったら、GitHub Release の下書きを公開する |
+
+- 公開に使う道具の版は、`release.yml` の `VSCE_VERSION`（@vscode/vsce 4.1.1）と `OVSX_VERSION`（ovsx 1.5.0）で固定した。どちらも 2026-12-15 に npm で `--help` を見て、`--oidc`・`--azure-credential`・`--trusted-publishing`・`--skip-duplicate` があることを確かめた。
+- **やり直し**：公開の途中で失敗したら（例：Marketplace は通り、Open VSX が落ちた）、Actions の画面で失敗したジョブだけを再実行するか、タグを選んで `workflow_dispatch`（`dry_run` を外す）で流し直す。`--skip-duplicate` なので、公開済みの方は飛ばす。**タグを付け直したり、同じ版で別の VSIX を作り直したりしない**（Marketplace は同じ版番号を使い直せず、ストアと GitHub Release の VSIX が食い違う）。
+- **練習**：ブランチの上で `workflow_dispatch` を流すと、公開しない（作る・試す・認証の設定の確認・道具が使えることの確認まで）。初めての公開の前に一度流す。
+- 公開のあとに人がすること：`CHANGELOG.md` の見出しに公開日を入れる。この文書の §3 に公開の記録を書く。
+
+#### 決めたことと、採らなかった案
+
+| 決めたこと | 理由 | 採らなかった案 |
+|---|---|---|
+| 公開の前に人の承認を挟む（Environment の Required reviewers） | Mac の kernel 経路は CI で確かめられず、実機での確認が公開の条件（§2）。Marketplace の版は取り消せない | タグを打ったら全自動で公開する（Mac の確認を飛ばせてしまう） |
+| 承認者が付いていなければ preflight で止める | Environment を作らずにジョブが参照すると、GitHub が保護なしの Environment を自動で作り、承認なしで公開されてしまう | 運用の注意として書くだけ |
+| ストアから配られる VSIX を落として sha256 を照らす | 5.x では手でしていた（§3.1）。「公開したもの＝確かめたもの」を毎回保証する | 公開のコマンドが成功したことだけを見る |
+| 認証を変数で選べるようにする（§9.2） | Marketplace の鍵の仕組みが移り変わりの最中で、どれが使えるか確かめきれていない | 1 つに決め打ちする |
+| `package.yml` からタグの起動と Release の作成を外し、`release.yml` から呼ぶ | タグで 2 回作らないため。作る・試すと公開を分け、PR では公開に触れない | `package.yml` に公開まで足す |
+| `mac-helper` と Mac の確認を `macos-14` から `macos-15` に | GitHub が macOS 14 の runner を 2026-11-02 に廃止し、11-28 から `mac-helper` が毎回取り消されて VSIX が作れなかった | — |
+
+### 9.1 一度だけの準備：Environment
+
+GitHub のリポジトリの Settings → Environments で、次の 2 つを作る。
+
+| Environment | 設定 |
+|---|---|
+| `marketplace` | Required reviewers に運営者を入れる。Deployment branches and tags を「Selected」にして、タグ `v*` だけを許す。認証に PAT を使うなら、Secret `VSCE_PAT` をここに置く |
+| `open-vsx` | 同じ。PAT を使うなら Secret `OVSX_PAT` をここに置く |
+
+承認者が付いていないと、preflight が止まる。どうしても承認なしで流すときだけ、リポジトリの変数 `ALLOW_UNPROTECTED_PUBLISH=true` を置く（勧めない）。
+
+### 9.2 一度だけの準備：認証の選び方
+
+リポジトリの Settings → Secrets and variables → Actions → **Variables** に置く。
+
+| 変数 | 値 | 要るもの |
+|---|---|---|
+| `MARKETPLACE_AUTH` | `oidc` | Marketplace の発行者 `usudonsdev` の管理画面で、このリポジトリとワークフロー `release.yml`（Environment `marketplace`）の trusted publishing を登録する。鍵は要らない |
+| | `azure` | Microsoft Entra ID のアプリかマネージド ID に、GitHub Actions の federated credential（リポジトリ `usudonsdev/microgit`、Environment `marketplace`）を付ける。その ID を Marketplace の発行者のメンバー（Creator 以上）に加える。変数 `AZURE_CLIENT_ID`・`AZURE_TENANT_ID` を置く |
+| | `pat` | Environment `marketplace` の Secret `VSCE_PAT` |
+| `OPENVSX_AUTH` | `oidc` | Open VSX の名前空間 `usudonsdev` の設定で、このリポジトリを trusted publisher として登録する（非公開のリポジトリなら登録コードが要るが、このリポジトリは公開） |
+| | `pat` | Environment `open-vsx` の Secret `OVSX_PAT`（open-vsx.org のアクセストークン。5.x の公開に使ったもの） |
+
+**確かめられていないこと（2026-12-15。この環境から code.visualstudio.com・open-vsx.org の文書に届かなかった）：**
+
+- 【未確認】Marketplace の trusted publishing（`--oidc`）を、Marketplace 側がもう受け付けるか。vsce の README は「Marketplace に trusted publishing の方針を設定する」と書くが、その画面の場所と入れる項目は書いていない。`microsoft/vsmarketplace` の Issue #1422 は開いたままで、2026-10 に「Marketplace の裏側がまだ完全には対応していない（TrustedPublishingNotSupportedException）」という報告がある。**最初は `oidc` で練習ではなく本番を流し、失敗したら `azure` に切り替える**のが早い（失敗しても何も公開されない）。
+- 【未確認】`azure` の手順は、Microsoft の文書ではなく Issue #1422 の利用者の手引きによる（マネージド ID の「Marketplace の ID」を `az rest -u https://app.vssps.visualstudio.com/_apis/profile/profiles/me` で調べ、発行者の Members に Creator として加える）。Azure のサブスクリプションが要る。
+- 【未確認】Marketplace の「All accessible organizations」の PAT は 2026-12-01 に廃止と書いた（§3.1 の宿題）。`pat` は、まだ使える PAT があるときの逃げ道として残した。
+- 【未確認】Open VSX の trusted publishing の登録の画面。ovsx 1.5.0 の `--trusted-publishing` と `--registrationCode` は確かめた。迷ったら、5.x と同じ `pat` が確実。
+
+### 9.3 承認の前に人が確かめること
+
+preflight が実行の Summary にも出す。
+
+1. 下書きの GitHub Release の darwin-arm64 VSIX を Apple silicon 実機に入れ、`verEve: Overlay Status` が `active=kernel` で、成功した `lastCheckout` がある（§2 の公開条件。CI では代われない）
+2. build の verify の 5 つの環境が、期待どおりのバックエンドで通っている
+3. `CHANGELOG.md` の内容が正しい
+4. Marketplace の版は取り消しても同じ版番号を使い直せない（§3）
+
+## 10. ストアのページ（掲載情報）と、ダウンロード数の読み方
+
+### 10.1 2 つのストアの数字は別のものを数えている（2026-12-19 に公開 API で確かめた）
 
 | | Open VSX（`/api/usudonsdev/microgit`） | VS Code Marketplace（`extensionquery`、`flags: 914`） |
 |---|---|---|
@@ -251,7 +325,7 @@ verEve では：
 - Open VSX の取得回数には、ミラー・スキャナ・クローラの取得、版の更新、Cursor・VSCodium など Open VSX を取得元にするエディタ（運営者自身の Cursor を含む）が入る（推測。Open VSX は内訳を公開しない）。新しい版を出さなくても増え続ける。
 - **Cursor の利用者は Marketplace の数字にならない**（Cursor は Open VSX から取る、と理解している。未確認）。Marketplace の数字を伸ばせるのは VS Code の利用者だけ。人の関心は、Marketplace の発行者ページ（Publisher Hub）の Reports → Acquisition（閲覧・インストールの日ごと）で見る。
 
-### 9.2 掲載情報を直した（6.0.0 に入れた。未公開）
+### 10.2 掲載情報を直した（6.0.0 に入れた。未公開）
 
 2026-12-19 時点の Marketplace のページは 5.1.2 のままで、表示名 MicroGit、短い説明が専門用語（「ブランチ専属マイクロ履歴・メインコミット区間 UI・Overlay checkout・refs/microgit 共有」）、アイコン無し（灰色の既定）、`keywords` 無し、説明文は日本語だけだった。同じことをする拡張を探す人は「local history」で検索する（Marketplace で 1 位の「Local History」はインストール約 106 万）。そこで：
 
@@ -263,9 +337,9 @@ verEve では：
 | 説明文（`README-marketplace.md`） | 冒頭に英語版を足し、その後に「日本語」の見出しで従来の日本語の説明 | 英語の内容は日本語の説明の要約（「困ったとき」の表などは省いた）。日本語の説明を直したら英語版も合わせる |
 | VSIX の確認（`scripts/package-vsix.mjs`） | 入ってよいものの一覧に `extension/media/*.png` を足した | 足さないと PNG が「一覧に無い」として止まる |
 
-**まだしていないこと（次の候補）**：Marketplace の認証を Entra ID に移して 6.0.0 を公開する（§3.1）。
+**まだしていないこと（次の候補）**：6.0.0 を公開する（CI での公開の準備は §9）。
 
-### 9.3 表示名に検索語を足した（2026-12-19、運営者の決定）
+### 10.3 表示名に検索語を足した（2026-12-19、運営者の決定）
 
 `displayName` を `verEve` → `verEve — Local History on every save` にした。表示名は Marketplace の検索の順位と一覧の見出しに強く効き、「verEve」だけでは何をするものか伝わらないため。
 
@@ -273,9 +347,9 @@ verEve では：
 - 単体テスト `src/test/unit/manifestConsistency.test.ts` の期待値も合わせた。
 - 却下した案：`verEve (Local History)`（検索語として「on every save」が既存の「Local History」との違いを言えない）、表示名を変えず `keywords` だけに頼る（`keywords` は表示名ほど順位に効かない、と理解している。未確認）。
 
-### 9.4 ストアへのリンク（2026-12-20）
+### 10.4 ストアへのリンク（2026-12-20）
 
-- **訂正**：§9.2 の初版（2026-12-19）に「README・記事のどこにも Marketplace へのリンクが無い」と書いたが、誤り（`docs/` だけを検索して `articles/` を見ていなかった）。Zenn の記事 5 本（`articles/523b53216ae3b7.md`・`release2_0_0_branch.md`・`article-zenn-microgit-overlaygit.md`・`microgit-v5-kernel-overlay.md`・`microgit-save-bottleneck-was-the-test.md`）は、末尾ですでに Marketplace（`usudonsdev.microgit`）にリンクしている。うち 3 本は Open VSX にもリンクしている。記事は変えていない。Qiita に反映している記事（`qiita/items.json`）に verEve の記事は無い
+- **訂正**：§10.2 の初版（2026-12-19）に「README・記事のどこにも Marketplace へのリンクが無い」と書いたが、誤り（`docs/` だけを検索して `articles/` を見ていなかった）。Zenn の記事 5 本（`articles/523b53216ae3b7.md`・`release2_0_0_branch.md`・`article-zenn-microgit-overlaygit.md`・`microgit-v5-kernel-overlay.md`・`microgit-save-bottleneck-was-the-test.md`）は、末尾ですでに Marketplace（`usudonsdev.microgit`）にリンクしている。うち 3 本は Open VSX にもリンクしている。記事は変えていない。Qiita に反映している記事（`qiita/items.json`）に verEve の記事は無い
 - 無かったのは `README.md` だけ。冒頭に「インストール」の節を足し、VS Code は Marketplace、Cursor・VSCodium などは Open VSX と分けて置いた
 - リンク先は、**今公開中の旧 ID `usudonsdev.microgit`** にした。`usudonsdev.vereve` はまだ公開していないので、リンクしてもページが無い。却下した案：新しい ID に先にリンクする（6.0.0 を公開するまで README のリンクが切れる）
 - **6.0.0 を公開したら**：README のリンクを `usudonsdev.vereve` に差し替え、節の注記を消す。記事のリンクは旧 ID のままでよい（旧拡張を非推奨にすると、Marketplace のページが移行先を案内するので切れない）

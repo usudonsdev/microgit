@@ -3,5 +3,9 @@
   "article-zenn-dynamic-static-tdd": {
     "qiita_id": "92388d72e62596163544",
     "tags": ["LLM", "テスト駆動開発", "生成AI", "FreeCAD", "AWS"]
+  },
+  "llm-determinism-experiment": {
+    "qiita_id": "895ad5c879f0277f1038",
+    "tags": ["LLM", "vLLM", "生成AI", "GPU", "Docker"]
   }
 }
