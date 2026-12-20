@@ -14,7 +14,8 @@
     "lint": "npm run typecheck && node scripts/static-checks.mjs",
     "test": "node --test \"test/unit/*.test.ts\"",
     "e2e": "npm run build && node test/e2e/run.mjs",
-    "package": "node scripts/build.mjs --store && node scripts/package.mjs"
+    "package": "node scripts/build.mjs --store && node scripts/package.mjs",
+    "store-shots": "npm run build && node scripts/store-shots.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",
