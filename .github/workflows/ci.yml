@@ -68,6 +68,10 @@ jobs:
           node scripts/test/micro-commit-crash.mjs --seed 2 --saves 120
           node scripts/test/micro-commit-crash.mjs --seed 3
 
+      # 公開のあとの確かめ（release.yml の verify-published.mjs）を、手元に立てた偽のストアで試す
+      - name: Verify-published script test
+        run: node scripts/test/verify-published.mjs
+
       # 4.6 Node 版 Overlay のスモークテスト（レイヤ形式 v2、#21 で直した N-3〜N-6 の回帰テスト）
       - name: Node Overlay Smoke Test
         run: node scripts/overlay-smoke.mjs

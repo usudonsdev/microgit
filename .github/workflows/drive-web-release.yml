@@ -1,0 +1,229 @@
+name: Release Drive extension (Chrome Web Store)
+
+# drive-web-v<版> のタグを push すると、Drive 版（Chrome 拡張「verEve ファイル履歴」）の zip を作って確かめ、
+# GitHub Release の下書きに置き、人の承認（Environment chrome-web-store の「Required reviewers」）を待ってから、
+# Chrome ウェブストアに上げて審査に出す。公開されるのはストアの審査が通ったあと。
+# 審査に出せたら GitHub Release を公開する（ストアに出した zip と同じものを誰でも取れるように）。
+#
+# 一度だけの準備（OAuth の同意画面と審査・Web ストアの登録・変数と Secret）は docs/drive-web-setup.md。
+#
+# 手動の実行（workflow_dispatch）:
+#   - タグの上で dry_run=false → タグの push と同じ（審査に出すのの失敗のやり直し）
+#   - それ以外（ブランチの上、または dry_run=true）→ ストアに触らない練習（作る・確かめるまで）
+#   - upload_only=true → 上げるだけで審査には出さない（ストアの画面で中身を見てから手で出すとき）
+on:
+  push:
+    tags: ['drive-web-v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'ストアに触らない練習（タグ以外の上では常に練習になる）'
+        type: boolean
+        default: true
+      upload_only:
+        description: '上げるだけで審査に出さない'
+        type: boolean
+        default: false
+
+concurrency:
+  group: drive-web-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      dry_run: ${{ steps.v.outputs.dry_run }}
+      zip: ${{ steps.v.outputs.zip }}
+    defaults:
+      run:
+        working-directory: drive-web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # check-versions --strict がタグと履歴を読む
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: drive-web/package-lock.json
+      - name: Decide the version and whether this is a dry run
+        id: v
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          dry_run=true
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "drive-web-v$version" ]; then
+              echo "::error::タグ $GITHUB_REF_NAME と drive-web/package.json の版 $version が合わない"; exit 1
+            fi
+            if [ "$GITHUB_EVENT_NAME" = push ] || [ "$INPUT_DRY_RUN" = false ]; then dry_run=false; fi
+          fi
+          {
+            echo "version=$version"
+            echo "tag=drive-web-v$version"
+            echo "dry_run=$dry_run"
+            echo "zip=vereve-file-history-$version.zip"
+          } >> "$GITHUB_OUTPUT"
+          echo "版 $version、練習=$dry_run（ref=$GITHUB_REF）"
+      - name: CHANGELOG has the version
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: grep -q "^## \[$VERSION\]" CHANGELOG.md || { echo "::error::drive-web/CHANGELOG.md に ## [$VERSION] が無い"; exit 1; }
+      - name: Version checks (docs/versioning.md)
+        working-directory: .
+        run: node scripts/check-versions.mjs --strict
+      - run: npm ci
+      - name: Typecheck, static checks, unit tests
+        run: npm run lint && npm test
+      # クライアント ID はリポジトリの変数（秘密ではない。拡張の中に入って誰でも読める）。
+      # 練習では無くても進め、本番では無ければ止める（ID の無い拡張はサインインできない）
+      - name: Package with the OAuth client ID
+        env:
+          VEREVE_CLIENT_ID: ${{ vars.VEREVE_CLIENT_ID }}
+          DRY_RUN: ${{ steps.v.outputs.dry_run }}
+        run: |
+          if [ -z "$VEREVE_CLIENT_ID" ]; then
+            if [ "$DRY_RUN" = true ]; then echo "::warning::変数 VEREVE_CLIENT_ID が無い（練習なので続ける）"; npm run package; exit 0; fi
+            echo "::error::リポジトリの変数 VEREVE_CLIENT_ID を入れる（docs/drive-web-setup.md）"; exit 1
+          fi
+          npm run package -- --require-config
+      - name: Install Chromium for E2E
+        run: npx playwright install --with-deps chromium
+      - name: E2E (the extension loaded in Chromium)
+        run: npm run e2e
+      - name: Checksum
+        env:
+          ZIP: ${{ steps.v.outputs.zip }}
+        run: sha256sum "$ZIP" | tee "$ZIP.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drive-web-zip
+          path: |
+            drive-web/${{ steps.v.outputs.zip }}
+            drive-web/${{ steps.v.outputs.zip }}.sha256
+          if-no-files-found: error
+      - name: What the approver must confirm
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          DRY_RUN: ${{ steps.v.outputs.dry_run }}
+        run: |
+          {
+            echo "## verEve ファイル履歴 $VERSION（練習=$DRY_RUN）"
+            echo
+            echo "承認（Environment chrome-web-store）の前に確かめること（docs/drive-web-setup.md §7）:"
+            echo
+            echo "- [ ] 成果物の zip を Chrome に「パッケージ化されていない拡張機能」として読み込み、本物の Drive でサインイン・層を残す・差分・前の版に戻すが通る"
+            echo "- [ ] 権限が増えていない（identity / storage / activeTab。増えたらストアの説明・プライバシーポリシーも直した）"
+            echo "- [ ] drive-web/CHANGELOG.md の [$VERSION] が正しい"
+            echo "- [ ] 同じ版はストアに 2 度上げられない"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  draft-release:
+    needs: build
+    if: needs.build.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: drive-web-zip
+          path: dist
+      - name: Draft a GitHub Release (or refresh the files of the existing draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cat > notes.md <<EOF
+          verEve ファイル履歴（Google ドライブ用の Chrome 拡張）$VERSION。Chrome ウェブストアには、ここにある zip と同じものを出す（drive-web-release.yml）。
+          変更点は drive-web/CHANGELOG.md。
+          EOF
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft > draft.txt 2>/dev/null; then
+            if [ "$(cat draft.txt)" != true ]; then echo "::error::Release $TAG はもう公開済み。zip は差し替えない"; exit 1; fi
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --prerelease --title "verEve ファイル履歴 $VERSION" --notes-file notes.md dist/*
+          fi
+
+  # Environment が無いままジョブが参照すると GitHub が保護なしで作ってしまうので、承認者があるかを先に確かめる
+  check-environment:
+    needs: build
+    if: needs.build.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Environment chrome-web-store has required reviewers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_UNPROTECTED: ${{ vars.ALLOW_UNPROTECTED_PUBLISH }}
+        run: |
+          reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/chrome-web-store" --jq '[.protection_rules[]? | select(.type=="required_reviewers")] | length' 2>/dev/null || echo missing)
+          if [ "$reviewers" = missing ] || [ "$reviewers" = 0 ]; then
+            if [ "$ALLOW_UNPROTECTED" = true ]; then echo "::warning::chrome-web-store に Required reviewers が無い"; exit 0; fi
+            echo "::error::Environment chrome-web-store を作り、Required reviewers を付ける（docs/drive-web-setup.md §6）"; exit 1
+          fi
+
+  publish:
+    needs: [build, draft-release, check-environment]
+    if: needs.build.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    environment: chrome-web-store
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: drive-web-zip
+          path: drive-web/out
+      - name: Check the zip against its checksum
+        working-directory: drive-web/out
+        run: sha256sum -c ./*.sha256
+      - name: Upload to the Chrome Web Store and submit for review
+        working-directory: drive-web
+        env:
+          CWS_ITEM_ID: ${{ vars.CWS_ITEM_ID }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CWS_CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          CWS_REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          ZIP: out/${{ needs.build.outputs.zip }}
+          UPLOAD_ONLY: ${{ inputs.upload_only }}
+        run: |
+          extra=()
+          if [ "$UPLOAD_ONLY" = true ]; then extra=(--no-publish); fi
+          node scripts/cws-publish.mjs --zip "$ZIP" --version "$VERSION" "${extra[@]}"
+
+  finalize:
+    needs: [build, publish]
+    if: needs.build.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
+      - name: Summary
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          {
+            echo "## verEve ファイル履歴 $VERSION を Chrome ウェブストアに出した"
+            echo
+            echo "- 審査が通るとストアに出る（数日かかることがある。結果は登録したメールに届く）"
+            echo "- 残り（人の作業）: 審査が通ったら drive-web/CHANGELOG.md の [$VERSION] に公開日を入れ、公式サイトの紹介を更新する"
+          } >> "$GITHUB_STEP_SUMMARY"
