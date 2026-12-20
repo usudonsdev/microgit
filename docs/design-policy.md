@@ -248,6 +248,42 @@ git worktree では `info/exclude` は `.git/info/exclude`（`.git` はファイ
 
 [rename-vereve.md](./rename-vereve.md) §7 を参照（`inspect` が未登録の旧キーの値を返すか、旧拡張との共存の警告、VSIX のインストールなど）。
 
+### 2.6 隠しリポジトリの実体は、親の Git の「共通のディレクトリ」に置く（2026-12-15。6.0.0 に含む・未公開）
+
+#### 問題（総合レビュー 2026-12-05 の 5.12 の High）
+
+隠しリポジトリ（shadow）の実体の bare を `<ワークスペースのフォルダ>/.git/microgit/repos/<branch>.git` と決め打ちしていた（`shadowStore.ts` の `bareGitDirPath`）。`.git` がディレクトリでなくファイル（gitfile。`gitdir: …` の 1 行）の場合、つまり次の 3 つでは `mkdirSync` が `ENOTDIR` で落ち、保存のたびに記録が失敗していた（2026-12-15 に一時リポジトリで再現）。
+
+- `git worktree add` で作った作業ツリー（`.git` → `<本体>/.git/worktrees/<名前>`）
+- サブモジュールのフォルダを VS Code で開いたとき（`.git` → `<親>/.git/modules/<名前>`）
+- `git init --separate-git-dir` のリポジトリ
+
+親への共有（Publish）と取り込み（Fetch）も `push`／`fetch` の相手に `<フォルダ>/.git` を渡していたので、gitfile だと同じく動かない。
+
+#### 決めたこと
+
+- bare は `<共通のディレクトリ>/microgit/repos/<branch>.git` に置く。共通のディレクトリは `git rev-parse --git-common-dir` と同じもの。ふつうのリポジトリでは `<フォルダ>/.git` なので、**置き場は今までと変わらない**（既存の履歴をそのまま使う。§2.5 の「据え置いたもの」の `.git/microgit/repos/` の名前も変えない）
+- 求め方は Git を起動せずファイルで行う（`parentGitCommonDir`）。`.git` がディレクトリならそれ（stat 1 回）。ファイルなら gitfile の指す先を読み（`fastGit/refs.ts` の `resolveGitDir`）、その中に `commondir` のファイルがあればそれが指す先（`resolveCommonDir`）。Git の解決の仕方と同じ。読めなかったときだけ `git rev-parse --git-common-dir` に聞く。保存のたびに呼ばれるため、毎回 Git を起動しない（#32 の方針）
+- 共有・取り込みの相手も共通のディレクトリにする。`refs/microgit/*` は作業ツリーごとの ref ではないので共通のディレクトリにあり、どの worktree からも同じものが見える
+- `ensureShadowRepoForBranch` が bare の設定を書くとき、`--work-tree` を付けて Git を呼ぶ。bare の `core.worktree` が、もう無いフォルダ（消した worktree、移動・改名したリポジトリの元の場所）を指していると、Git は設定の読み書きの前に `Invalid path` で止まり、指し直せなかったため（worktree を消した場面と、リポジトリのフォルダを移した場面で再現。後者はこの直しの前から起きていた）
+- 2 回目からの準備の省略（Git を起動しない確認）に、bare の `config` の更新時刻を加えた。別のウィンドウ（別の worktree）が同じ bare の `core.worktree` を自分へ指し直したら、こちらの次の保存で準備をやり直して指し直す
+
+#### 採らなかった案
+
+| 案 | 採らなかった理由 |
+|----|------------------|
+| 作業ツリーごとの gitdir（`git rev-parse --git-dir`。worktree では `<共通>/worktrees/<名前>`）に置く | `git worktree remove`／`prune` でそのフォルダごと消え、マイクロ履歴を失う。また同じブランチを別の worktree で開くと履歴の実体が 2 つになり、共有は `--force` で `refs/microgit/<branch>/micro-history` を上書きするので、互いの共有を消し合う |
+| 共通のディレクトリの下で worktree ごとに分ける（`microgit/worktrees/<名前>/repos/…`） | 上と同じく、同じブランチの実体が 2 つになり共有で上書きし合う。消した worktree の分は持ち主のいないまま残る |
+| 置き場を作業ツリー側（`.microgit/` の中）に移す | 親の通常のコミットにネストした Git が載らないよう、実体を `.git` の中に置いている（§5 の α）。既存の履歴の移行も要る |
+| 毎回 `git rev-parse --git-common-dir` を起動する | 保存のたびに Git の起動が 1 回増える（#32 で減らしてきたもの）。ファイルで同じ答えが出る |
+
+#### 既知の制限
+
+- 履歴の実体はブランチごとに 1 つを worktree の間で共有する。Git は同じブランチを 2 つの作業ツリーで同時に checkout させない（`--ignore-other-worktrees` を除く）ので、ふつうは取り合いにならない。ブランチを別の worktree へ移したときは、最初の保存で `core.worktree` を指し直す。このとき bare の index は直前の作業ツリーの shadow に合わせたままになる。移した先での最初の記録が正しい中身になるかは未確認（単体テストは記録・共有までで、index のずれは見ていない）
+- 削除・改名を記録しない件（同じレビューの Medium）は原因が別（ファイルの削除・改名のイベントを購読していない）で、この直しの範囲外
+- マルチルートのワークスペースで 1 つ目のフォルダしか記録しない件（同 Medium）も原因が別（`workspaceFolders[0]` だけを見る作り）で、範囲外。1 つ目のフォルダが worktree・サブモジュールの場合は、この直しで記録できる
+- 確かめたのは単体テスト（`src/test/unit/parentGitLocation.test.ts`：ふつうのリポジトリ・worktree・サブモジュールで、準備・記録・共有・取り込み、worktree を消したあと本体で開き直す、別の作業ツリーからの指し直し）。VS Code の実機（worktree のフォルダを開いて保存する）はまだ
+
 ## 3. メインブランチ専属のマイクロ履歴
 
 ### 現状の問題

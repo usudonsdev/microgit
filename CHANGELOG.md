@@ -38,6 +38,10 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - **過去へ戻ったあとの保存が、戻る前の他のファイルの中身を記録していた**のを直した（High）。戻るときに隠しリポジトリの index も戻った先に合わせる（同じ中身に戻した保存で、Overlay がワークスペースを書き直したときも）
 - **同じ時点へ 2 回戻ると、そのあいだに同じバイト数で書き換えたファイルが戻らなかった**のを直した（High。Node.js 版の同期のキャッシュが、ワークスペース側の大きさしか見ていなかった）
 
+### Fixed（総合レビュー 2026-12 の 5.12。git worktree・サブモジュール）
+- **git worktree の作業ツリーとサブモジュールで、保存のたびに記録が失敗していたのを直した。** 隠しリポジトリの実体の置き場を `<フォルダ>/.git/microgit/repos/` と決め打ちしていたため、`.git` がファイル（gitfile）だと置き場が作れなかった。置き場は `git rev-parse --git-common-dir` と同じ場所（ふつうのリポジトリでは今までどおり `.git/microgit/repos/`、worktree では本体の `.git/microgit/repos/`、サブモジュールでは `.git/modules/<名前>/microgit/repos/`）にし、親への共有・取り込みもそこへ送るようにした。同じブランチの履歴は worktree の間で 1 つを共有し、worktree を消しても残る。理由は [docs/design-policy.md](docs/design-policy.md) §2.6
+- 隠しリポジトリの作業ツリーの設定（`core.worktree`）が、もう無いフォルダ（消した worktree・移動したリポジトリの元の場所）を指していると、指し直せずに記録が止まっていたのを直した
+
 ### Changed（総合レビュー 2026-12 の 5.12）
 - **親リポジトリの無視の対象（`.gitignore` など。`.env` など）を、既定で記録しない。** 以前は記録し、`Publish Micro History` で origin へ送っていた。過去へ戻るときも、そのファイルは書き換えない。新しい設定 `vereve.recordIgnoredFiles`（既定 false）を true にすると前と同じく記録する。README に、記録したものが Publish で origin に載ることを書いた。設計方針 §2.4.1
 - **`.microgit/` を親リポジトリの `info/exclude` に自動で足す**（`git add -A` で普段のコミットに混ざらないように。git worktree では共通の Git ディレクトリの下の `info/exclude`）。設計方針 §2.4
