@@ -263,7 +263,7 @@ verEve では：
 | 説明文（`README-marketplace.md`） | 冒頭に英語版を足し、その後に「日本語」の見出しで従来の日本語の説明 | 英語の内容は日本語の説明の要約（「困ったとき」の表などは省いた）。日本語の説明を直したら英語版も合わせる |
 | VSIX の確認（`scripts/package-vsix.mjs`） | 入ってよいものの一覧に `extension/media/*.png` を足した | 足さないと PNG が「一覧に無い」として止まる |
 
-**まだしていないこと（次の候補）**：README・Zenn・Qiita の記事に Marketplace と Open VSX へのリンクを「VS Code はこちら／Cursor はこちら」で分けて置く（2026-12-19 時点でどこにも無い）、Marketplace の認証を Entra ID に移して 6.0.0 を公開する（§3.1）。
+**まだしていないこと（次の候補）**：Marketplace の認証を Entra ID に移して 6.0.0 を公開する（§3.1）。
 
 ### 9.3 表示名に検索語を足した（2026-12-19、運営者の決定）
 
@@ -272,3 +272,10 @@ verEve では：
 - 変えたのは `displayName` だけ。設定の見出し（`contributes.configuration.title`）、コマンドの接頭辞（`verEve: `）、ステータスバー、アクティビティバーの名前は `verEve` のまま（エディタの中では短い名前のほうが読みやすい）。拡張機能の一覧（サイドバー）では長い表示名が出る。
 - 単体テスト `src/test/unit/manifestConsistency.test.ts` の期待値も合わせた。
 - 却下した案：`verEve (Local History)`（検索語として「on every save」が既存の「Local History」との違いを言えない）、表示名を変えず `keywords` だけに頼る（`keywords` は表示名ほど順位に効かない、と理解している。未確認）。
+
+### 9.4 ストアへのリンク（2026-12-20）
+
+- **訂正**：§9.2 の初版（2026-12-19）に「README・記事のどこにも Marketplace へのリンクが無い」と書いたが、誤り（`docs/` だけを検索して `articles/` を見ていなかった）。Zenn の記事 5 本（`articles/523b53216ae3b7.md`・`release2_0_0_branch.md`・`article-zenn-microgit-overlaygit.md`・`microgit-v5-kernel-overlay.md`・`microgit-save-bottleneck-was-the-test.md`）は、末尾ですでに Marketplace（`usudonsdev.microgit`）にリンクしている。うち 3 本は Open VSX にもリンクしている。記事は変えていない。Qiita に反映している記事（`qiita/items.json`）に verEve の記事は無い
+- 無かったのは `README.md` だけ。冒頭に「インストール」の節を足し、VS Code は Marketplace、Cursor・VSCodium などは Open VSX と分けて置いた
+- リンク先は、**今公開中の旧 ID `usudonsdev.microgit`** にした。`usudonsdev.vereve` はまだ公開していないので、リンクしてもページが無い。却下した案：新しい ID に先にリンクする（6.0.0 を公開するまで README のリンクが切れる）
+- **6.0.0 を公開したら**：README のリンクを `usudonsdev.vereve` に差し替え、節の注記を消す。記事のリンクは旧 ID のままでよい（旧拡張を非推奨にすると、Marketplace のページが移行先を案内するので切れない）
