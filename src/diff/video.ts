@@ -342,6 +342,7 @@ function toSegment(s: AlignSeg, interval: number, oldDur: number, newDur: number
 }
 
 export const videoDriver: DiffDriver = {
+    fileOnly: true,
     id: 'video',
     version: 1,
     label: '動画',

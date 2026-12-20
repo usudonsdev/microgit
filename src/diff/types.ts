@@ -24,6 +24,11 @@ export interface DiffLimits {
     maxVideoFrames: number;
     /** 音声を復号する長さの上限（秒）。8 kHz・16 ビットで 1 時間 = 約 58 MB */
     maxMediaSeconds: number;
+    /**
+     * 中身を丸ごと読むドライバ（fileOnly でないもの）が読む大きさの上限（1 つの版あたり、バイト）。
+     * 計算のプロセスのメモリに載せるため。動画（fileOnly）は ffmpeg がファイルから読むので、この上限を受けない
+     */
+    maxInputBytes: number;
 }
 
 export const DEFAULT_LIMITS: DiffLimits = {
@@ -34,6 +39,7 @@ export const DEFAULT_LIMITS: DiffLimits = {
     maxPixels: 80_000_000,
     maxVideoFrames: 200_000,
     maxMediaSeconds: 4 * 3600,
+    maxInputBytes: 512 * 1024 * 1024,
 };
 
 /** 上限を超えた（ZIP 爆弾、巨大な表など）。呼ぶ側は「大きすぎて比べられない」として表示する */
@@ -58,9 +64,14 @@ export interface DiffInput {
     path: string;
     oldBytes?: Buffer;
     newBytes?: Buffer;
-    /** 旧版・新版の中身を置いた一時ファイル（ffmpeg などの外部ツールに渡すため。worker.ts が作る） */
+    /** 旧版・新版の中身を置いた一時ファイル（ffmpeg などの外部ツールに渡すため。runner.ts が用意する） */
     oldFile?: string;
     newFile?: string;
+    /** 旧版・新版の大きさ（バイト）と sha256。fileOnly のドライバでも分かる */
+    oldSize?: number;
+    newSize?: number;
+    oldSha256?: string;
+    newSha256?: string;
 }
 
 /** 外部のツール（動画・画像の一部の形式に使う ffmpeg） */
@@ -85,6 +96,12 @@ export interface DiffDriver {
     version: number;
     /** 表示用の名前（例：Excel ブック） */
     label: string;
+    /**
+     * 中身のバイト列を読まずに、ファイル（oldFile・newFile）と大きさ・指紋だけで比べるドライバ。
+     * worker.ts はこのドライバには中身を読み込まず、oldBytes・newBytes には空のバイト列（版があることの印）を渡す
+     * （大きな動画を計算のプロセスのメモリに載せないため。レビュー #4）
+     */
+    fileOnly?: boolean;
     /** このドライバで扱えるか。path は相対パス、head は旧版か新版の先頭（最大 4 KiB） */
     matches(path: string, head: Buffer): boolean;
     diff(input: DiffInput, ctx: DiffContext): Promise<StructuredDiff>;

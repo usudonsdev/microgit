@@ -7,7 +7,7 @@
  * 隠しリポジトリを読む Git の呼び出しは、runGit 系（shadowStore.ts の同種の関数を含む）か flushPendingGitWrites を通す（速い記録が貯めた書き出しを、その手前で吐き出させるため。ADR-0015）。
  * 内部コマンド vereve.internal.* は、テストと計測のためのもので、package.json には出さない。
  */
-import { execFile, execFileSync } from 'child_process';
+import { execFile, execFileSync, spawn } from 'child_process';
 import { createHash } from 'crypto';
 import { promisify } from 'util';
 import * as fs from 'fs';
@@ -312,6 +312,7 @@ export function activate(context: vscode.ExtensionContext) {
         shadowPath: (root) => shadowWorkTreePath(root),
         git: (cwd, args) => runGitAsync(cwd, args),
         readBlob: (cwd, rev, rel) => readShadowBlob(cwd, rev, rel),
+        writeBlob: (cwd, rev, rel, dest) => writeShadowBlobToFile(cwd, rev, rel, dest),
         log: (m, l) => ExtensionLogger.log(m, l),
     });
 
@@ -1352,27 +1353,56 @@ async function runGitAsync(cwd: string, args: string[]): Promise<string> {
     return stdout;
 }
 
-/** runGitAsync が失敗したら、例外にせず undefined を返す版 */
-/** 差分に使う blob の大きさの上限（1 つの版あたり）。両方の版を拡張機能ホストのメモリに持つため */
-const MAX_DIFF_BLOB_BYTES = 512 * 1024 * 1024;
+/**
+ * テキストの差分エディタ用に、拡張機能ホストのメモリへ読み込む blob の大きさの上限。
+ * 形式を理解した差分は、blob をメモリに読まずに一時ファイルへ流し込む（writeShadowBlobToFile。レビュー #4）
+ */
+const MAX_TEXT_BLOB_BYTES = 64 * 1024 * 1024;
 
-/** shadow の blob（rev:relPath）をバイト列で読む。無ければ undefined。速い記録の書き出しを先に吐き出させる（ADR-0015） */
+/** shadow の blob（rev:relPath）をバイト列で読む（テキストの差分エディタ用）。無ければ undefined。速い記録の書き出しを先に吐き出させる（ADR-0015） */
 async function readShadowBlob(cwd: string, rev: string, relPath: string): Promise<Buffer | undefined> {
     if (!isSafeGitRef(rev) || relPath.includes('\0')) { return undefined; }
     flushPendingGitWrites(cwd);
     try {
-        // 先に大きさを確かめる。差分の計算のために、拡張機能ホストに巨大な blob を読み込まない（レビュー #4）
+        // 先に大きさを確かめる。拡張機能ホストに巨大な blob を読み込まない
         const size = Number((await execFileAsync('git', ['cat-file', '-s', `${rev}:${relPath}`], { cwd, encoding: 'utf8', windowsHide: true })).stdout.trim());
         if (!(size >= 0)) { return undefined; }
-        if (size > MAX_DIFF_BLOB_BYTES) { throw new BlobTooLargeError(size); }
+        if (size > MAX_TEXT_BLOB_BYTES) { throw new BlobTooLargeError(size, MAX_TEXT_BLOB_BYTES); }
         const { stdout } = await execFileAsync('git', ['cat-file', 'blob', `${rev}:${relPath}`], {
-            cwd, encoding: 'buffer', windowsHide: true, maxBuffer: MAX_DIFF_BLOB_BYTES + 1024,
+            cwd, encoding: 'buffer', windowsHide: true, maxBuffer: MAX_TEXT_BLOB_BYTES + 1024,
         });
         return stdout as Buffer;
     } catch (err: unknown) {
         if (err instanceof BlobTooLargeError) { throw err; }
         return undefined;
     }
+}
+
+/**
+ * shadow の blob（rev:relPath）を、メモリに溜めずにファイル dest へ流し込み、sha256 を返す。無ければ undefined。
+ * 形式を理解した差分は、大きな動画でも拡張機能ホストのメモリを使わないよう、これで一時ファイルにしてから計算のプロセスに渡す（レビュー #4）
+ */
+async function writeShadowBlobToFile(cwd: string, rev: string, relPath: string, dest: string): Promise<{ sha256: string; size: number } | undefined> {
+    if (!isSafeGitRef(rev) || relPath.includes('\0')) { return undefined; }
+    flushPendingGitWrites(cwd);
+    return new Promise((resolve) => {
+        const child = spawn('git', ['cat-file', 'blob', `${rev}:${relPath}`], { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+        const out = fs.createWriteStream(dest);
+        const hash = createHash('sha256');
+        let size = 0;
+        let failed = false;
+        const fail = () => { if (!failed) { failed = true; child.kill(); out.destroy(); resolve(undefined); } };
+        child.stdout.on('data', (b: Buffer) => { hash.update(b); size += b.length; });
+        child.stdout.pipe(out);
+        child.on('error', fail);
+        out.on('error', fail);
+        child.on('close', (code) => {
+            if (failed) { return; }
+            if (code !== 0) { fail(); return; }
+            out.on('close', () => resolve({ sha256: hash.digest('hex'), size }));
+            out.end();
+        });
+    });
 }
 
 async function tryRunGitAsync(cwd: string, args: string[]): Promise<string | undefined> {

@@ -35,6 +35,37 @@ describe('差分の計算（別プロセス）', () => {
         assert.equal(d.kind, 'error');
         assert.equal(d.kind === 'error' && d.reason, 'timeout');
     });
+    it('中身をファイルで渡せる（拡張機能ホストのメモリに載せない。レビュー #4）', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vereve-src-'));
+        try {
+            const a = path.join(dir, 'a.csv');
+            const b = path.join(dir, 'b.csv');
+            fs.writeFileSync(a, 'a,b\n1,2\n');
+            fs.writeFileSync(b, 'a,b\n1,3\n');
+            const d = await computeDiff({ path: 'x.csv', oldSource: { file: a, sha256: 'h-a' }, newSource: { file: b, sha256: 'h-b' } });
+            assert.equal(d.kind, 'table');
+            assert.equal(d.status, 'modified');
+            assert.ok(fs.existsSync(a) && fs.existsSync(b), '渡したファイルは消さない（消すのは頼んだ側）');
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
+    it('中身を丸ごと読む形式は maxInputBytes を超えたら上限のエラー。バイナリは読まずに大きさと指紋で比べる', async () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vereve-big-'));
+        try {
+            const a = path.join(dir, 'a.bin');
+            const b = path.join(dir, 'b.bin');
+            fs.writeFileSync(a, Buffer.alloc(3_000_000, 0));
+            fs.writeFileSync(b, Buffer.alloc(3_000_001, 0));
+            const limits = { maxInputBytes: 1_000_000 };
+            const csv = await computeDiff({ path: 'x.csv', oldSource: { file: a, sha256: '1' }, newSource: { file: b, sha256: '2' }, limits });
+            assert.equal(csv.kind === 'error' && csv.reason, 'limit');
+            const bin = await computeDiff({ path: 'x.dat', oldSource: { file: a, sha256: '1' }, newSource: { file: b, sha256: '2' }, limits });
+            assert.equal(bin.kind, 'binary');
+            assert.equal(bin.kind === 'binary' && bin.newSize, 3_000_001);
+            assert.equal(bin.status, 'modified');
+            const same = await computeDiff({ path: 'x.dat', oldSource: { file: a, sha256: 's' }, newSource: { file: a, sha256: 's' }, limits });
+            assert.equal(same.status, 'unchanged');
+        } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+    });
     it('キャッシュは上限を超えたら古いものから消す', () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vereve-prune-'));
         try {

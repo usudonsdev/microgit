@@ -35,16 +35,22 @@ export const textDriver: DiffDriver = {
 
 export const binaryDriver: DiffDriver = {
     id: 'binary',
-    version: 1,
+    version: 2,
     label: 'バイナリ',
+    // 大きさと指紋だけで足りるので、中身を読まない（巨大なファイルでも計算のプロセスのメモリを使わない）
+    fileOnly: true,
     matches: () => true,
     async diff(input: DiffInput): Promise<BinaryDiff> {
         const base = baseOf(binaryDriver, input);
-        const same = !!input.oldBytes && !!input.newBytes && input.oldBytes.equals(input.newBytes);
+        const oldSize = input.oldSize ?? input.oldBytes?.length;
+        const newSize = input.newSize ?? input.newBytes?.length;
+        const same = !!input.oldBytes && !!input.newBytes && (input.oldSha256 && input.newSha256
+            ? input.oldSha256 === input.newSha256
+            : input.oldBytes.equals(input.newBytes));
         const fmt = (n?: number) => (n === undefined ? '-' : `${n.toLocaleString('en-US')} バイト`);
-        const summary = base.status === 'added' ? `追加（${fmt(input.newBytes?.length)}）`
-            : base.status === 'deleted' ? `削除（${fmt(input.oldBytes?.length)}）`
-            : same ? '変更なし' : `バイト列の変更（${fmt(input.oldBytes?.length)} → ${fmt(input.newBytes?.length)}）。この形式の中身の差分には対応していない`;
-        return { ...base, kind: 'binary', status: same ? 'unchanged' : base.status, summary, oldSize: input.oldBytes?.length, newSize: input.newBytes?.length };
+        const summary = base.status === 'added' ? `追加（${fmt(newSize)}）`
+            : base.status === 'deleted' ? `削除（${fmt(oldSize)}）`
+            : same ? '変更なし' : `バイト列の変更（${fmt(oldSize)} → ${fmt(newSize)}）。この形式の中身の差分には対応していない`;
+        return { ...base, kind: 'binary', status: same ? 'unchanged' : base.status, summary, oldSize, newSize };
     },
 };

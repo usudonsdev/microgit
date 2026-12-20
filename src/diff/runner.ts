@@ -12,12 +12,25 @@ import * as os from 'os';
 import * as path from 'path';
 import { selectDriver } from './registry';
 import { DEFAULT_LIMITS, DiffLimits, ErrorDiff, ExternalTools, StructuredDiff } from './types';
-import type { WorkerRequest } from './worker';
+import { readHead, type WorkerRequest } from './worker';
+
+/**
+ * 版の中身を置いたファイルと、その sha256。拡張機能ホストに中身を読み込まずに頼むときに使う
+ * （diffCommand.ts が shadow の blob をここへ流し込む。レビュー #4）。ファイルは頼んだ側が消す
+ */
+export interface DiffSource {
+    file: string;
+    sha256: string;
+}
 
 export interface ComputeRequest {
     path: string;
+    /** 中身をメモリで渡す（小さいもの・テスト）。oldSource・newSource と一緒には使わない */
     oldBytes?: Buffer;
     newBytes?: Buffer;
+    /** 中身をファイルで渡す（大きいもの。拡張機能ホストのメモリに載せない） */
+    oldSource?: DiffSource;
+    newSource?: DiffSource;
     /** キャッシュを置くフォルダ。無ければキャッシュしない */
     cacheDir?: string;
     limits?: Partial<DiffLimits>;
@@ -32,39 +45,47 @@ export interface ComputeRequest {
 /** キャッシュに残す件数の上限 */
 export const CACHE_MAX_ENTRIES = 300;
 
-export function cacheKey(driverId: string, driverVersion: number, limits: DiffLimits, tools: ExternalTools, oldBytes?: Buffer, newBytes?: Buffer): string {
+export function cacheKey(driverId: string, driverVersion: number, limits: DiffLimits, tools: ExternalTools, oldSha256?: string, newSha256?: string): string {
     const h = createHash('sha256');
     // ツールは場所まで入れる（ffprobe だけ後から入れた、別の ffmpeg に変えた、で古い結果を返さないため。レビュー #5）
     h.update(`${driverId}@${driverVersion}\n${JSON.stringify(limits)}\n${tools.ffmpegPath ?? '-'}\n${tools.ffprobePath ?? '-'}\n`);
-    h.update(oldBytes ? createHash('sha256').update(oldBytes).digest('hex') : '-');
+    h.update(oldSha256 ?? '-');
     h.update('\n');
-    h.update(newBytes ? createHash('sha256').update(newBytes).digest('hex') : '-');
+    h.update(newSha256 ?? '-');
     return h.digest('hex').slice(0, 40);
 }
 
 export async function computeDiff(req: ComputeRequest): Promise<StructuredDiff> {
     const limits: DiffLimits = { ...DEFAULT_LIMITS, ...(req.limits ?? {}) };
     const tools = req.tools ?? {};
-    const head = (req.newBytes ?? req.oldBytes ?? Buffer.alloc(0)).subarray(0, 4096);
-    const driver = selectDriver(req.path, head);
-    const key = cacheKey(driver.id, driver.version, limits, tools, req.oldBytes, req.newBytes);
-    const cacheFile = req.cacheDir ? path.join(req.cacheDir, `${key}.json`) : undefined;
-    if (cacheFile) {
-        try {
-            const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as StructuredDiff;
-            // パスはキーに入れていない（同じ中身なら同じ結果）。表示用に今のパスにする
-            return { ...cached, path: req.path };
-        } catch { /* 無い・壊れている */ }
-    }
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vereve-diff-'));
     try {
+        // 中身をメモリで渡されたら一時ファイルに書く。ファイルで渡されたらそのまま使う（写さない）
         const ext = path.extname(req.path).replace(/[^.A-Za-z0-9]/g, '');
-        const oldFile = req.oldBytes ? path.join(tmpDir, `old${ext}`) : undefined;
-        const newFile = req.newBytes ? path.join(tmpDir, `new${ext}`) : undefined;
-        if (oldFile) { fs.writeFileSync(oldFile, req.oldBytes!); }
-        if (newFile) { fs.writeFileSync(newFile, req.newBytes!); }
+        const toSource = (bytes: Buffer | undefined, given: DiffSource | undefined, name: string): DiffSource | undefined => {
+            if (given) { return given; }
+            if (!bytes) { return undefined; }
+            const file = path.join(tmpDir, `${name}${ext}`);
+            fs.writeFileSync(file, bytes);
+            return { file, sha256: createHash('sha256').update(bytes).digest('hex') };
+        };
+        const oldSrc = toSource(req.oldBytes, req.oldSource, 'old');
+        const newSrc = toSource(req.newBytes, req.newSource, 'new');
+        const driver = selectDriver(req.path, readHead(newSrc?.file ?? oldSrc?.file));
+        const key = cacheKey(driver.id, driver.version, limits, tools, oldSrc?.sha256, newSrc?.sha256);
+        const cacheFile = req.cacheDir ? path.join(req.cacheDir, `${key}.json`) : undefined;
+        if (cacheFile) {
+            try {
+                const cached = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as StructuredDiff;
+                // パスはキーに入れていない（同じ中身なら同じ結果）。表示用に今のパスにする
+                return { ...cached, path: req.path };
+            } catch { /* 無い・壊れている */ }
+        }
         const work = fs.mkdtempSync(path.join(tmpDir, 'work-'));
-        const result = await runWorker({ path: req.path, oldFile, newFile, limits, tools, tmpDir: work }, req, driver.id, driver.version);
+        const result = await runWorker({
+            path: req.path, oldFile: oldSrc?.file, newFile: newSrc?.file, oldSha256: oldSrc?.sha256, newSha256: newSrc?.sha256,
+            limits, tools, tmpDir: work,
+        }, req, driver.id, driver.version);
         // エラーのうち、入力で決まるもの（上限・形式）だけキャッシュする。ツールを使うドライバのエラーは、
         // ツールの一時的な失敗やツールの入れ替えで変わりうるのでキャッシュしない（レビュー #5）
         const usesTools = driver.id === 'image' || driver.id === 'video';
@@ -80,7 +101,7 @@ export async function computeDiff(req: ComputeRequest): Promise<StructuredDiff> 
 }
 
 function runWorker(wreq: WorkerRequest, req: ComputeRequest, driverId: string, driverVersion: number): Promise<StructuredDiff> {
-    const status: ErrorDiff['status'] = !req.oldBytes ? 'added' : !req.newBytes ? 'deleted' : 'modified';
+    const status: ErrorDiff['status'] = !wreq.oldFile ? 'added' : !wreq.newFile ? 'deleted' : 'modified';
     const fail = (reason: ErrorDiff['reason'], message: string, summary: string): ErrorDiff => ({
         kind: 'error', driver: driverId, driverVersion, path: req.path, status, summary, warnings: [], reason, message,
     });

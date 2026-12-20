@@ -9,7 +9,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { computeDiff } from './diff/runner';
+import * as os from 'os';
+import { computeDiff, type DiffSource } from './diff/runner';
+import { readHead } from './diff/worker';
 import { selectDriver } from './diff/registry';
 import { DiffView } from './diffView';
 import { findInPath } from './kernel/launchers';
@@ -23,15 +25,17 @@ export interface DiffCommandDeps {
     shadowPath(rootPath: string): string;
     /** shadow で Git を動かして標準出力（文字列）を返す。失敗は例外 */
     git(cwd: string, args: string[]): Promise<string>;
-    /** shadow の blob を読む。無ければ undefined */
+    /** shadow の blob を読む（テキストの差分エディタ用。大きすぎれば BlobTooLargeError）。無ければ undefined */
     readBlob(cwd: string, rev: string, relPath: string): Promise<Buffer | undefined>;
+    /** shadow の blob を、メモリに溜めずにファイル dest へ流し込んで sha256 を返す。無ければ undefined（レビュー #4） */
+    writeBlob(cwd: string, rev: string, relPath: string, dest: string): Promise<{ sha256: string; size: number } | undefined>;
     log(message: string, level?: 'INFO' | 'WARN' | 'ERROR'): void;
 }
 
-/** blob が大きすぎて差分に使えない（readBlob が投げる） */
+/** blob が大きすぎて、テキストの差分エディタで開けない（readBlob が投げる） */
 export class BlobTooLargeError extends Error {
-    constructor(readonly size: number) {
-        super(`大きすぎて比べられない（${Math.round(size / 1024 / 1024)} MB。上限は 1 つの版あたり 512 MB）`);
+    constructor(readonly size: number, readonly limit: number) {
+        super(`大きすぎて差分エディタで開けない（${Math.round(size / 1024 / 1024)} MB。上限は ${Math.round(limit / 1024 / 1024)} MB）`);
         this.name = 'BlobTooLargeError';
     }
 }
@@ -53,8 +57,13 @@ export function registerStructuredDiff(context: vscode.ExtensionContext, deps: D
             const rev = uri.query;
             const rel = uri.path.replace(/^\//, '');
             if (!root || !rev || !SAFE_REV.test(rev)) { return ''; }
-            const b = await deps.readBlob(deps.shadowPath(root), rev, rel);
-            return b ? b.toString('utf8') : '';
+            try {
+                const b = await deps.readBlob(deps.shadowPath(root), rev, rel);
+                return b ? b.toString('utf8') : '';
+            } catch (err: unknown) {
+                if (err instanceof BlobTooLargeError) { return `[verEve] ${err.message}`; }
+                throw err;
+            }
         },
     }));
 
@@ -80,24 +89,35 @@ export function registerStructuredDiff(context: vscode.ExtensionContext, deps: D
             }
         }
         const parent = await firstParent(deps, shadow, hash);
-        let oldBytes: Buffer | undefined;
-        let newBytes: Buffer | undefined;
+        // 両方の版を一時ファイルへ流し込む。拡張機能ホストのメモリには中身を載せない（大きな動画でも。レビュー #4）
+        const work = fs.mkdtempSync(path.join(os.tmpdir(), 'vereve-blob-'));
         try {
-            oldBytes = parent && target.status !== 'A' ? await deps.readBlob(shadow, parent, target.path) : undefined;
-            newBytes = target.status !== 'D' ? await deps.readBlob(shadow, hash, target.path) : undefined;
-        } catch (err: unknown) {
-            if (err instanceof BlobTooLargeError) { vscode.window.showWarningMessage(`[verEve] ${target.path}：${err.message}`); return; }
-            throw err;
+            const ext = path.posix.extname(target.path).replace(/[^.A-Za-z0-9]/g, '');
+            const oldFile = path.join(work, `old${ext}`);
+            const newFile = path.join(work, `new${ext}`);
+            const oldMeta = parent && target.status !== 'A' ? await deps.writeBlob(shadow, parent, target.path, oldFile) : undefined;
+            const newMeta = target.status !== 'D' ? await deps.writeBlob(shadow, hash, target.path, newFile) : undefined;
+            const oldSource = oldMeta ? { file: oldFile, sha256: oldMeta.sha256 } : undefined;
+            const newSource = newMeta ? { file: newFile, sha256: newMeta.sha256 } : undefined;
+            const driver = selectDriver(target.path, readHead(newSource?.file ?? oldSource?.file));
+            const shortHash = hash.slice(0, 7);
+            if (driver.id === 'text') {
+                const left = vscode.Uri.from({ scheme: BLOB_SCHEME, path: '/' + target.path, query: oldSource && parent ? parent : '' });
+                const right = vscode.Uri.from({ scheme: BLOB_SCHEME, path: '/' + target.path, query: newSource ? hash : '' });
+                await vscode.commands.executeCommand('vscode.diff', left, right, `${path.posix.basename(target.path)}（${shortHash} の保存）`);
+                return;
+            }
+            await showComputed(target.path, parent, shortHash, driver.label, oldSource, newSource, root);
+        } finally {
+            try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* OS が片付ける */ }
         }
-        const head = (newBytes ?? oldBytes ?? Buffer.alloc(0)).subarray(0, 4096);
-        const driver = selectDriver(target.path, head);
-        const shortHash = hash.slice(0, 7);
-        if (driver.id === 'text') {
-            const left = vscode.Uri.from({ scheme: BLOB_SCHEME, path: '/' + target.path, query: oldBytes && parent ? parent : '' });
-            const right = vscode.Uri.from({ scheme: BLOB_SCHEME, path: '/' + target.path, query: newBytes ? hash : '' });
-            await vscode.commands.executeCommand('vscode.diff', left, right, `${path.posix.basename(target.path)}（${shortHash} の保存）`);
-            return;
-        }
+    }));
+
+    async function showComputed(
+        relPath: string, parent: string | undefined, shortHash: string, driverLabel: string,
+        oldSource: DiffSource | undefined, newSource: DiffSource | undefined, root: string,
+    ): Promise<void> {
+        const target = { path: relPath };
         const cfg = vscode.workspace.getConfiguration();
         const timeoutSec = Math.max(5, cfg.get<number>('vereve.diff.timeoutSeconds', 120));
         const tools = resolveTools(cfg.get<string>('vereve.diff.ffmpegPath', ''));
@@ -110,7 +130,7 @@ export function registerStructuredDiff(context: vscode.ExtensionContext, deps: D
             const ac = new AbortController();
             const sub = token.onCancellationRequested(() => ac.abort());
             try {
-                return await computeDiff({ path: target!.path, oldBytes, newBytes, cacheDir, tools, timeoutMs: timeoutSec * 1000, signal: ac.signal });
+                return await computeDiff({ path: target.path, oldSource, newSource, cacheDir, tools, timeoutMs: timeoutSec * 1000, signal: ac.signal });
             } finally { sub.dispose(); }
         });
         lastDiff = result;
@@ -119,9 +139,9 @@ export function registerStructuredDiff(context: vscode.ExtensionContext, deps: D
             title: `${target.path}`,
             subtitle: `${parent ? parent.slice(0, 7) : '（なし）'} → ${shortHash} の保存`,
             diff: result,
-            driverLabel: driver.label,
+            driverLabel,
         });
-    }));
+    }
 
     // テスト用（package.json には出さない）：最後に表示した差分の結果を返す
     context.subscriptions.push(vscode.commands.registerCommand('vereve.internal.lastStructuredDiff', () => lastDiff));
