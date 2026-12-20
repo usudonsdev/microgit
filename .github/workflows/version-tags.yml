@@ -1,0 +1,101 @@
+# 版のタグを付けて push する(docs/versioning.md「公開したとき」・§4)。手動実行だけ(master への push では走らない)。
+# Claude のクラウドのセッションは git の中継がタグの push を断るので、これを走らせてタグを付ける:
+#   gh api -X POST repos/usudonsdev/microgit/actions/workflows/version-tags.yml/dispatches -f ref=master \
+#     -f 'inputs[past]=true' -f 'inputs[publish]=false'
+# - past: さかのぼって付けた版のタグ(scripts/tag-past-versions.sh の一覧。v5.1.3 は付けない。§4)
+# - publish: master の先頭に、今の版の v<版> と agent-v<版> を付ける(無ければ)。**v<版> は「公開した」印**なので、
+#   運営者が公開を決めたときだけ true にする(Claude は運営者に言われたときだけ)。
+# GITHUB_TOKEN で push したタグは package.yml を起動しない。VSIX と Release の下書きは、運営者が package.yml を
+# 「Run workflow」でタグ v<版> を選んで走らせる(運営者の決定 2026-12-16)。
+name: version-tags
+
+on:
+  workflow_dispatch:
+    inputs:
+      past:
+        description: さかのぼって付けた版のタグ(v5.1.3 を除く)を付ける
+        type: boolean
+        default: true
+      publish:
+        description: master の先頭に今の版の v<版>・agent-v<版> を付ける(公開を決めたときだけ)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: version-tags
+  cancel-in-progress: false
+
+jobs:
+  tags:
+    name: 版のタグを付ける
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 全履歴と既存のタグ
+          ref: master
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: タグを作る(手元)
+        env:
+          PAST: ${{ inputs.past }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -l | sort > "$RUNNER_TEMP/tags-before"
+          if [ "$PAST" = true ]; then
+            had513=$(git rev-parse -q --verify refs/tags/v5.1.3 >/dev/null && echo 1 || echo 0)
+            bash scripts/tag-past-versions.sh
+            # v5.1.3 は送らない(§4。送ると、手で付けたときに package.yml が走る版のため、運営者が決める)
+            [ "$had513" = 1 ] || git tag -d v5.1.3 >/dev/null 2>&1 || true
+          fi
+          if [ "$PUBLISH" = true ]; then
+            ext=$(node -p "require('./package.json').version")
+            agent=$(sed -n 's/^[[:space:]]*agentVersion[[:space:]]*=[[:space:]]*"\([0-9.]*\)".*/\1/p' guest/agent/main.go)
+            [ -n "$agent" ] || { echo "::error::guest/agent/main.go から agentVersion を読めなかった"; exit 1; }
+            for pair in "v$ext|verEve $ext" "agent-v$agent|microgit-agent $agent"; do
+              t=${pair%%|*}
+              if git rev-parse -q --verify "refs/tags/$t" >/dev/null; then
+                echo "$t はもうある(動かさない)"
+              else
+                git tag -a "$t" HEAD -m "${pair#*|}"
+                echo "$t → $(git rev-parse --short HEAD)"
+              fi
+            done
+            node scripts/check-versions.mjs
+          fi
+      # 1 つずつ push する。GITHUB_TOKEN には workflows の権限が無く、ワークフローのファイルが今の既定ブランチと違う
+      # 古いコミットへのタグは GitHub に断られる(「refusing to allow a GitHub App to create or update workflow」)。
+      # 断られたものは警告と一覧に出し、運営者の PC で付ける。失敗にするのは、先頭のコミット(いま取り込んだ版)へのタグが付かないときだけ
+      - name: 新しいタグを 1 つずつ push する
+        run: |
+          set -uo pipefail
+          head=$(git rev-parse HEAD)
+          mapfile -t new < <(comm -13 "$RUNNER_TEMP/tags-before" <(git tag -l | sort))
+          pushed=(); refused=(); hard=0
+          for t in "${new[@]}"; do
+            if out=$(git push origin "refs/tags/$t" 2>&1); then
+              pushed+=("$t")
+            else
+              echo "::warning::$t を push できなかった: $(printf '%s\n' "$out" | grep -m1 -E 'rejected|error|fatal')"
+              refused+=("$t")
+              [ "$(git rev-parse "$t^{commit}")" = "$head" ] && hard=1
+            fi
+          done
+          {
+            echo "## 版のタグ"
+            echo "- 付けた(${#pushed[@]}): ${pushed[*]:-なし}"
+            if [ ${#refused[@]} -gt 0 ]; then
+              echo "- GitHub に断られた(${#refused[@]}): ${refused[*]}"
+              echo "  - 古いコミットへのタグは、GITHUB_TOKEN では付けられないことがある。運営者の PC で付ける(docs のタグの節)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $hard
