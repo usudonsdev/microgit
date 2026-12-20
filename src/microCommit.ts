@@ -174,6 +174,22 @@ export function recordMicroCommitViaGitCli(git: GitRunner, input: MicroCommitInp
         return { kind: 'unchanged' };
     }
 
+    return commitCurrentTree(git, input, currentTreeHash, currentHead, tag);
+}
+
+/**
+ * shadow の index から作った tree（currentTreeHash）を、currentHead を親にした新しいコミットにし、micro-history と mb-* タグを進める。
+ * recordMicroCommitViaGitCli と recordPathsViaGitCli の共通の後半（5.0.0 までの実装から切り出しただけで、動きは同じ）
+ */
+function commitCurrentTree(
+    git: GitRunner,
+    input: { shadowRepoPath: string; message: () => string; commitEnv: NodeJS.ProcessEnv },
+    currentTreeHash: string,
+    currentHead: string,
+    tagIn: string,
+): MicroCommitOutcome {
+    const { shadowRepoPath } = input;
+    let tag = tagIn;
     const commitTreeArgs = ['commit-tree', currentTreeHash];
     if (currentHead) {
         if (!isSafeGitRef(currentHead)) {
@@ -205,4 +221,67 @@ export function recordMicroCommitViaGitCli(git: GitRunner, input: MicroCommitInp
         git.run(shadowRepoPath, ['tag', '-f', tag, commitHash]);
     }
     return { kind: 'created', commit: commitHash, parent: currentHead || undefined, tag };
+}
+
+/** recordPathsViaGitCli に渡す入力。shadow の作業ツリーには、記録するパスの中身が先に書いてあること */
+export type PathsCommitInput = {
+    shadowRepoPath: string;
+    /** shadow の作業ツリーからの相対パス（/ 区切り）。1 つ以上 */
+    relativeFilePaths: readonly string[];
+    currentTag: string;
+    message: () => string;
+    commitEnv: NodeJS.ProcessEnv;
+};
+
+/** 1 回の git add に渡すパスの数（Windows のコマンドラインの長さの上限 32767 文字を超えないように） */
+const ADD_CHUNK = 100;
+
+/**
+ * 複数のパスを 1 つのコミットとして記録する（5.12 の Blocker の対策。ワークスペースと記録の差を、過去へ戻る・巻き戻る前に残す）。
+ * 保存 1 回の記録（recordMicroCommitViaGitCli）と違い、過去の同じ中身を探して HEAD を戻すこと（rewound）はしない：
+ * ここで記録したいのは「いまのワークスペースの姿」そのもので、戻してしまうと、残したい中身が先端から外れる。
+ * 先端と同じ tree なら unchanged。Git の CLI だけで書くので、速い記録（fastMicroCommit）は次の記録で ref・index の変化に気づいて読み直す
+ */
+export function recordPathsViaGitCli(git: GitRunner, input: PathsCommitInput): MicroCommitOutcome {
+    const { shadowRepoPath } = input;
+    if (input.relativeFilePaths.length === 0) { return { kind: 'unchanged' }; }
+
+    // detached HEAD のままだと以降の記録が不安定なので、コミット前にブランチへ戻す（recordMicroCommitViaGitCli と同じ）
+    const microHistoryRef = git.tryRun(shadowRepoPath, ['rev-parse', '--verify', 'refs/heads/micro-history']);
+    const headSymbolic = git.tryRun(shadowRepoPath, ['symbolic-ref', '-q', 'HEAD']);
+    if (microHistoryRef && !headSymbolic) {
+        const headHash = git.tryRun(shadowRepoPath, ['rev-parse', 'HEAD'])?.trim();
+        git.run(shadowRepoPath, ['symbolic-ref', 'HEAD', 'refs/heads/micro-history']);
+        if (headHash && isSafeGitRef(headHash)) {
+            git.run(shadowRepoPath, ['update-ref', 'refs/heads/micro-history', headHash]);
+        }
+    }
+
+    for (let i = 0; i < input.relativeFilePaths.length; i += ADD_CHUNK) {
+        git.run(shadowRepoPath, ['add', '--', ...input.relativeFilePaths.slice(i, i + ADD_CHUNK)]);
+    }
+    const currentTreeHash = git.run(shadowRepoPath, ['write-tree']).trim();
+    if (!/^[0-9a-f]{40}$/i.test(currentTreeHash)) {
+        throw new Error('不正な tree ハッシュです');
+    }
+    let currentHead = '';
+    if (git.tryRun(shadowRepoPath, ['rev-parse', '--verify', 'HEAD']) !== undefined) {
+        currentHead = git.run(shadowRepoPath, ['rev-parse', 'HEAD']).trim();
+        const headTree = git.tryRun(shadowRepoPath, ['rev-parse', 'HEAD^{tree}'])?.trim() ?? '';
+        if (headTree && headTree === currentTreeHash) {
+            return { kind: 'unchanged' };
+        }
+    }
+    return commitCurrentTree(git, input, currentTreeHash, currentHead, input.currentTag);
+}
+
+/**
+ * shadow の index を、commit の tree に合わせる（git read-tree）。5.12 の High（過去へ戻ったあとの保存が、戻る前の他ファイルの中身を記録する）の対策。
+ * 記録は「index に保存したファイルを足して write-tree」なので、HEAD だけ動かして index を残すと、次の記録に戻る前の他ファイルの中身が混ざる。
+ * ワークスペースを commit の姿に合わせたとき（過去へ戻る・同じ中身に戻した保存で Overlay がワークスペースを書き換えたとき）だけ呼ぶ。
+ * shadow の作業ツリーのファイルには触らない（記録は保存のたびに保存したファイルを書いてから add するので、ほかのファイルは読まない）
+ */
+export function resetShadowIndex(git: GitRunner, shadowRepoPath: string, commit: string): void {
+    if (!isSafeGitRef(commit)) { throw new Error('不正なコミット参照です'); }
+    git.run(shadowRepoPath, ['read-tree', commit]);
 }
