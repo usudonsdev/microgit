@@ -11,6 +11,8 @@
 
 `phase4b_control` と `phase5_control` は、負荷をかけない対照（各30組）。
 
+`summary/batch_rounding_check.md` の「件」は、1回にまとめて計算する行（トークン）の数で、質問の件数ではない。記事では「行」と書いている。
+
 ## 計画書との違い
 
 - GPU のメモリの都合で、モデルは 3B ではなく Qwen2.5-0.5B-Instruct を使った
