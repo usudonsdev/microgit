@@ -1,0 +1,74 @@
+name: Drive web (verEve Drive 版)
+
+# Drive 版（drive-web/。Google ドライブの画面から使う Chrome 拡張「verEve ファイル履歴」）の確認。
+# 型・構成の確認・単体試験・ストアに出す zip の組み立てと検査・拡張を Chromium に読み込ませた E2E。
+# ストアへの公開はしない（タグ drive-web-v* で drive-web-release.yml が行う）。
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'drive-web/**'
+      - 'scripts/check-versions.mjs'
+      - '.github/workflows/drive-web.yml'
+  pull_request:
+    paths:
+      - 'drive-web/**'
+      - 'scripts/check-versions.mjs'
+      - '.github/workflows/drive-web.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drive-web:
+    name: Build and test the Drive extension
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: drive-web
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 版の確認がタグ drive-web-v* と比べるため
+
+      # 試験は Node の型の取り除き（.ts をそのまま動かす）を使うので 22.18 以上
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: drive-web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check versions
+        working-directory: .
+        run: node scripts/check-versions.mjs --strict
+
+      - name: Typecheck and static checks
+        run: npm run lint
+
+      - name: Unit tests
+        run: npm test
+
+      # ストアに出す形の zip を作って検査する（OAuth のクライアント ID は入れない。入れるのはリリースだけ）
+      - name: Package for the Chrome Web Store (checks the zip)
+        run: npm run package
+
+      # package.json の playwright と同じ版の Chromium を入れる（拡張を読み込めるのは channel: chromium）
+      - name: Install Chromium for E2E
+        run: npx playwright install --with-deps chromium
+
+      - name: E2E (the extension loaded in Chromium)
+        run: npm run e2e
+
+      - name: Upload the zip and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drive-web
+          path: |
+            drive-web/vereve-file-history-*.zip
+            drive-web/.e2e-shots/
+          if-no-files-found: ignore

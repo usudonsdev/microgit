@@ -14,6 +14,9 @@
 |---|---|---|---|---|
 | 拡張機能（VS Code / Cursor の拡張。verEve 本体） | **アプリ** | `package.json` の `version`（`package-lock.json` も同じ値） | [CHANGELOG.md](../CHANGELOG.md) | `v<版>`（例 `v5.2.0`） |
 | `microgit-agent`（ゲストの中、または Linux の `unshare -Urm` の中で、ホストからの命令を受けて層を作る） | **サーバー** | `guest/agent/main.go` の `agentVersion` | [guest/agent/CHANGELOG.md](../guest/agent/CHANGELOG.md) | `agent-v<版>`（例 `agent-v1.1.0`） |
+| Drive 版（Google ドライブの画面から使う Chrome 拡張。`drive-web/`。2026-12-18 に足した。公開は Chrome ウェブストア） | **drive-web** | `drive-web/package.json` の `version`（`drive-web/package-lock.json` も同じ値） | [drive-web/CHANGELOG.md](../drive-web/CHANGELOG.md) | `drive-web-v<版>`（例 `drive-web-v0.1.0`） |
+
+drive-web を別の部品にした理由（2026-12-18）: VS Code 拡張とは配り方（Web のページを置く）も利用者も違い、コードも共有しない。0.x のあいだは MAJOR の代わりに MINOR を上げる。履歴の形（repo.json の `format`・層の `VVL1`・目録の `format`）を互換無く変えるときは MINOR を上げ、移行の手順を書く。
 
 agent の命令の形には、これとは別に **protocol の版**（`main.go` の `protocolVersion`、今は 1）がある。ホストは `ready` の `protocol` が知らない値なら agent を使わない（[agent-protocol.md](./agent-protocol.md)）。agent の版を上げても protocol は上げないことが多い（命令を足すだけなら protocol は同じ）。
 
@@ -55,6 +58,7 @@ agent の命令の形には、これとは別に **protocol の版**（`main.go`
 |---|---|
 | 拡張機能 | `src/`（`src/test/` を除く）、`media/`、`package.json`、`README-marketplace.md`、`LICENCE.md`、`THIRD_PARTY_NOTICES.md`、`.vscodeignore`、同梱の部品（agent のソース、`guest/build.sh`、`guest/kernel/`、`mac/microgit-vm/`・`mac/build.sh`、`windows/qemu/build.sh`・`version.env`） |
 | agent | `guest/agent/` の `.go`（`_test.go` を除く）、`go.mod`・`go.sum` |
+| drive-web | `drive-web/src/`、`drive-web/static/`、`drive-web/package.json`、`drive-web/scripts/build.mjs`（`driveWebShips`） |
 
 コメントと空白だけの変更は数えない（2026-10-15 の #81 のような、全ソースにコメントを足す変更で版を上げないため）。
 

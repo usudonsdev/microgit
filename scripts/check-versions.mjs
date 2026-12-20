@@ -6,10 +6,12 @@
  *   --strict  浅い clone、またはタグが 1 つも見えないときに失敗にする（CI 用。actions/checkout は fetch-depth: 0 にする）。
  *             部品ごとのタグ（例 agent-v*）がまだ無いだけなら注意にとどめる（タグを push する前でも CI を通すため）
  *
- * 版を持つ部品は 2 つ（docs/versioning.md §1）:
+ * 版を持つ部品は 3 つ（docs/versioning.md §1）:
  *   extension  拡張機能（アプリ）。版は package.json の version、記録は CHANGELOG.md、タグは v<版>
  *   agent      ゲストの中で命令を受けるサーバー（microgit-agent）。版は guest/agent/main.go の agentVersion、
  *              記録は guest/agent/CHANGELOG.md、タグは agent-v<版>
+ *   drive-web  Drive 版（Google ドライブの画面から使う Chrome 拡張。drive-web/）。版は drive-web/package.json の
+ *              version（package-lock.json も同じ値）、記録は drive-web/CHANGELOG.md、タグは drive-web-v<版>
  *
  * 確かめること（部品ごと）:
  *   1. 版が x.y.z の形である
@@ -125,6 +127,13 @@ function agentShips(p) {
     return (p.endsWith('.go') && !p.endsWith('_test.go')) || p.endsWith('/go.mod') || p.endsWith('/go.sum');
 }
 
+/** パスが Drive 版（drive-web）のストアに出す zip に入るもの（またはそれを作るもの）か。試験・文書は含めない。 */
+function driveWebShips(p) {
+    if (!p.startsWith('drive-web/')) { return false; }
+    const r = p.slice('drive-web/'.length);
+    return r.startsWith('src/') || r.startsWith('static/') || r === 'package.json' || r === 'scripts/build.mjs' || r === 'scripts/zip.mjs';
+}
+
 const COMPONENTS = [
     {
         name: 'extension（拡張機能）',
@@ -146,6 +155,16 @@ const COMPONENTS = [
             return m ? m[1] : null;
         },
         ships: agentShips,
+    },
+    {
+        name: 'drive-web（Drive 版）',
+        tagPrefix: 'drive-web-v',
+        changelog: 'drive-web/CHANGELOG.md',
+        versionAt: (rev) => {
+            const t = rev ? readAt(rev, 'drive-web/package.json') : read('drive-web/package.json');
+            try { return t === null ? null : JSON.parse(t).version; } catch { return null; }
+        },
+        ships: driveWebShips,
     },
 ];
 
@@ -213,6 +232,11 @@ const pkgVersion = JSON.parse(read('package.json')).version;
 const lock = JSON.parse(read('package-lock.json'));
 if (lock.version !== pkgVersion || lock.packages?.['']?.version !== pkgVersion) {
     errors.push(`package-lock.json の版（${lock.version} / ${lock.packages?.['']?.version}）が package.json（${pkgVersion}）と違う。npm install --package-lock-only で直す`);
+}
+const dwVersion = JSON.parse(read('drive-web/package.json')).version;
+const dwLock = JSON.parse(read('drive-web/package-lock.json'));
+if (dwLock.version !== dwVersion || dwLock.packages?.['']?.version !== dwVersion) {
+    errors.push(`drive-web/package-lock.json の版が drive-web/package.json（${dwVersion}）と違う。drive-web で npm install --package-lock-only`);
 }
 const mainGo = read('guest/agent/main.go');
 const agentVersion = mainGo.match(/agentVersion\s*=\s*"([^"]+)"/)?.[1];

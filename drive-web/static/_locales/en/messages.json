@@ -1,0 +1,14 @@
+{
+  "extName": {
+    "message": "verEve File History",
+    "description": "Extension name"
+  },
+  "extDescription": {
+    "message": "Versions and branches for Google Drive™ files, no renaming. See changes per Excel cell, Word paragraph and PowerPoint slide.",
+    "description": "Extension description (max 132 chars)"
+  },
+  "actionTitle": {
+    "message": "Open this file's history in verEve",
+    "description": "Toolbar icon title"
+  }
+}
