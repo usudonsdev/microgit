@@ -1,0 +1,5 @@
+[
+  {"id": "p1_fact",  "kind": "事実質問",   "max_tokens": 256, "text": "HTTP と HTTPS の違いを3文で説明してください。"},
+  {"id": "p2_story", "kind": "創作系",     "max_tokens": 512, "text": "猫が主人公の短い物語を書いてください。"},
+  {"id": "p3_code",  "kind": "コード生成", "max_tokens": 512, "text": "Python でフィボナッチ数列を返す関数を書いてください。"}
+]
