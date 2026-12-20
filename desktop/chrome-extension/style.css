@@ -1,0 +1,23 @@
+body{font-family:"Yu Gothic UI","Meiryo","Hiragino Sans","Noto Sans CJK JP",sans-serif;margin:0;background:#f6f7f9;color:#1d232b;font-size:14px}
+header{background:#fff;border-bottom:1px solid #dde1e6;padding:12px 20px;display:flex;align-items:center;gap:12px}
+header .logo{width:22px;height:22px} header b{font-size:16px}
+main{max-width:960px;margin:20px auto;padding:0 20px}
+h1{font-size:20px;margin:0 0 4px} h2{font-size:15px;margin:0 0 10px}
+.sub{color:#5b6470;font-size:13px;margin:0 0 16px;word-break:break-all}
+.card{background:#fff;border:1px solid #dde1e6;border-radius:10px;padding:14px 16px;margin-bottom:12px}
+.card p{margin:0 0 8px} .card p:last-child{margin-bottom:0}
+.notice{background:#fff8e6;border-color:#f0d48a} .err{background:#fdeeee;border-color:#ee9a9a} .ok{background:#ecf8ef;border-color:#9ad3a8}
+table{width:100%;border-collapse:collapse} th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #eceef1;vertical-align:middle}
+th{color:#5b6470;font-weight:600;font-size:12px;white-space:nowrap}
+td.time,td.who,td.size{white-space:nowrap}
+td.actions{white-space:nowrap;text-align:right}
+.tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#eef1f5;color:#3d4652;margin:2px 4px 0 0}
+.tag.cur{background:#1f6feb;color:#fff} .tag.other{background:#efe7fb;color:#5a3d99} .tag.warn{background:#fff1d6;color:#8a5a00}
+button{font:inherit;font-size:13px;padding:6px 12px;border-radius:6px;border:1px solid #c6ccd4;background:#fff;color:#1d232b;cursor:pointer;margin-left:4px}
+button.primary{background:#1f6feb;border-color:#1f6feb;color:#fff}
+button:disabled{opacity:.5;cursor:default}
+.muted{color:#5b6470;font-size:13px} .small{font-size:12px}
+ul.files{list-style:none;margin:0;padding:0} ul.files li{padding:8px 0;border-bottom:1px solid #eceef1;cursor:pointer}
+ul.files li:last-child{border-bottom:0} ul.files li:hover .name{text-decoration:underline}
+ul.files .name{font-weight:600;word-break:break-all} ul.files .meta{color:#5b6470;font-size:12px}
+body.popup{width:380px} body.popup main{margin:12px auto;padding:0 12px}

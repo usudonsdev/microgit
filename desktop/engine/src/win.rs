@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 pub const MENU_KEY: &str = r"HKCU\Software\Classes\*\shell\verEve.history";
 pub const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const MENU_TEXT: &str = "過去のバージョンを確認";
+/// Chrome 拡張機能のホストの登録先(利用者単位)。Edge も Chrome ウェブストアの拡張機能を入れられるので、両方に登録する(実装メモ §8)
+pub const NATIVE_HOST_KEYS: &[&str] = &[
+    r"HKCU\Software\Google\Chrome\NativeMessagingHosts\com.vereve.desk",
+    r"HKCU\Software\Microsoft\Edge\NativeMessagingHosts\com.vereve.desk",
+];
 
 /// `\\?\C:\…` を `C:\…` に戻す(canonicalize の結果を、画面や登録に使うため)
 pub fn strip_verbatim(p: &Path) -> PathBuf {
@@ -119,6 +124,10 @@ pub fn install() -> anyhow::Result<()> {
         }
         reg(&["add", &format!(r"{MENU_KEY}\command"), "/ve", "/d", &cmd, "/f"])?;
         reg(&["add", RUN_KEY, "/v", "verEveDesk", "/d", &format!("\"{exe}\" run --background"), "/f"])?;
+        let manifest = crate::native::write_manifest(&bin, &target)?;
+        for k in NATIVE_HOST_KEYS {
+            reg(&["add", k, "/ve", "/d", &manifest.display().to_string(), "/f"])?;
+        }
         spawn_detached(&target, &["open"])?;
         println!("入れました: {exe}");
         Ok(())
@@ -132,6 +141,9 @@ pub fn uninstall() -> anyhow::Result<()> {
     {
         let _ = reg(&["delete", MENU_KEY, "/f"]);
         let _ = reg(&["delete", RUN_KEY, "/v", "verEveDesk", "/f"]);
+        for k in NATIVE_HOST_KEYS {
+            let _ = reg(&["delete", k, "/f"]);
+        }
         println!("右クリックの項目と自動起動を外しました。履歴は {} に残っています", engine::config::data_dir().display());
         Ok(())
     }

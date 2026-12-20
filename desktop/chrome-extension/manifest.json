@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "verEve - ファイルの過去のバージョン",
+  "short_name": "verEve",
+  "description": "Google ドライブの共有フォルダのファイルを、保存するたびに残し、いつでも過去のバージョンに戻せます。パソコン用の verEve と一緒に使います。",
+  "version": "0.1.0",
+  "minimum_chrome_version": "116",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArswyhp3i54/nZsIMvwXrzvhkmfYWehb1u7SFkiYvPpZQUDjU/8cF4Bos3G/I7exvIxftlKbjVR01id6dQoETM3UoXZWA2ngy6Js//7eUsS3Krb0iZRPC7X92UtgYteWlQ2oVRl4Bs8Plhfae1048rMptNfG4AAGjuJt3kc/x3kStH0TeW92xbgTpZXAW7QG4+1npgW4a7QwiQlFpTpg/bNIDjTkb3HLgxjaLsyt777AtmESBNS52Fzn44/pcE6IlWJWW1HRuATN+UdbsqiUGOIdyCIUwXUVJxZavxGLC1tLrdqi7uLKWaPpPMd+ezdzI51OiSQ6T1gyHI6a/JXxC5QIDAQAB",
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "action": {
+    "default_title": "verEve",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": [
+    "nativeMessaging",
+    "downloads",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ]
+}

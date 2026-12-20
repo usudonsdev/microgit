@@ -24,6 +24,22 @@ pub struct App {
     pub port: u16,
     pub engine: Mutex<Option<Arc<Engine>>>,
     pub status: Arc<Status>,
+    /// 右クリックから来た「このファイルの版を開いて」の列。拡張機能のホストが `api::wait_open` で受け取る
+    pub open_requests: Mutex<std::collections::VecDeque<String>>,
+    pub open_cv: std::sync::Condvar,
+    /// いま待っているホストの数と、最後に待ち終えた時刻(拡張機能がつながっているかの判断に使う)
+    hosts_waiting: std::sync::atomic::AtomicUsize,
+    host_last_unix: std::sync::atomic::AtomicU64,
+}
+
+/// ホストが待っている間だけ数に入れる
+pub struct HostWaiting<'a>(&'a App);
+
+impl Drop for HostWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.hosts_waiting.fetch_sub(1, Ordering::Relaxed);
+        self.0.host_last_unix.store(service::now_unix(), Ordering::Relaxed);
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -51,15 +67,15 @@ fn redirect(to: &str) -> Resp {
     Response::from_data(Vec::new()).with_status_code(303).with_header(Header::from_bytes("Location", to).unwrap())
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }
 
-fn parse_qs(s: &str) -> HashMap<String, String> {
+pub(crate) fn parse_qs(s: &str) -> HashMap<String, String> {
     let mut m = HashMap::new();
     for kv in s.split('&') {
         if kv.is_empty() {
@@ -80,14 +96,14 @@ pub fn local_time(rfc: &str) -> String {
     }
 }
 
-fn short_time(rfc: &str) -> String {
+pub(crate) fn short_time(rfc: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(rfc) {
         Ok(t) => t.with_timezone(&chrono::Local).format("%m/%d %H:%M:%S").to_string(),
         Err(_) => rfc.to_string(),
     }
 }
 
-fn size_text(n: u64) -> String {
+pub(crate) fn size_text(n: u64) -> String {
     if n >= 1 << 20 {
         format!("{:.1} MB", n as f64 / (1u64 << 20) as f64)
     } else if n >= 1024 {
@@ -127,6 +143,30 @@ fn page(app: &App, title: &str, body: &str) -> Resp {
 }
 
 impl App {
+    pub fn new(dir: PathBuf, token: String, port: u16) -> Self {
+        App {
+            dir,
+            token,
+            port,
+            engine: Default::default(),
+            status: Default::default(),
+            open_requests: Default::default(),
+            open_cv: Default::default(),
+            hosts_waiting: Default::default(),
+            host_last_unix: Default::default(),
+        }
+    }
+
+    pub fn host_waiting(&self) -> HostWaiting<'_> {
+        self.hosts_waiting.fetch_add(1, Ordering::Relaxed);
+        HostWaiting(self)
+    }
+
+    /// 拡張機能(のホスト)がつながっているか: いま待っているか、待ち終えてから 5 秒以内(すぐ次を待ちに来るはず)
+    pub fn host_connected(&self) -> bool {
+        self.hosts_waiting.load(Ordering::Relaxed) > 0 || service::now_unix().saturating_sub(self.host_last_unix.load(Ordering::Relaxed)) <= 5
+    }
+
     pub fn engine(&self) -> Option<Arc<Engine>> {
         self.engine.lock().unwrap().clone()
     }
@@ -169,7 +209,15 @@ pub fn serve(app: Arc<App>, server: Server) {
             let _ = req.as_reader().take(1 << 20).read_to_string(&mut body);
             q.extend(parse_qs(&body));
         }
-        let token_ok = q.get("t").map(|t| t == &app.token).unwrap_or(false);
+        let header_token = req.headers().iter().find(|h| h.field.equiv("X-VerEve-Token")).map(|h| h.value.as_str().to_string());
+        let token_ok = q.get("t").or(header_token.as_ref()).map(|t| t == &app.token).unwrap_or(false);
+        // 長く待つ要求は、ほかの要求を止めないよう別のスレッドで答える
+        if host_ok && token_ok && *req.method() == Method::Get && path == "/api/wait-open" {
+            std::thread::spawn(move || {
+                let _ = req.respond(crate::api::wait_open(&app));
+            });
+            continue;
+        }
         let resp = if !host_ok || !token_ok {
             Response::from_string("この画面は、verEve のアプリから開いてください。").with_status_code(403)
         } else {
@@ -182,6 +230,12 @@ pub fn serve(app: Arc<App>, server: Server) {
                 (Method::Post, "/restore") => restore_post(&app, &q),
                 (Method::Get, "/download") => download(&app, &q),
                 (Method::Post, "/publish") => publish_post(&app),
+                (Method::Get, "/api/status") => crate::api::status(&app),
+                (Method::Get, "/api/versions") => crate::api::versions(&app, &q),
+                (Method::Post, "/api/restore") => crate::api::restore(&app, &q),
+                (Method::Post, "/api/publish") => crate::api::publish(&app),
+                (Method::Get, "/api/download") => crate::api::download(&app, &q),
+                (Method::Post, "/api/open-request") => crate::api::open_request(&app, &q),
                 _ => Response::from_string("見つかりません").with_status_code(404),
             }
         };
@@ -245,7 +299,7 @@ fn pending_notice(app: &App, b: &mut String) {
     }
 }
 
-fn who(e: &Engine, device: &str, author: &str) -> String {
+pub(crate) fn who(e: &Engine, device: &str, author: &str) -> String {
     if device == e.cfg.device_id {
         "あなた".into()
     } else {
@@ -403,12 +457,14 @@ fn file_page(app: &Arc<App>, q: &HashMap<String, String>) -> Resp {
     page(app, &name, &b)
 }
 
-fn version_row(app: &App, e: &Engine, abs: &Path, rel: &str, v: &VersionView) -> String {
-    let mut tags = String::new();
+/// 版の行の言葉(設計メモ §7.3)。画面(HTML)と拡張機能の API(`api.rs`)の両方で使う。
+/// 返すのは「内容」の文と、印の並び (種類, 文)。種類は "cur" "other" "warn" "" のどれか
+pub(crate) fn version_labels(rel: &str, v: &VersionView) -> (String, Vec<(&'static str, String)>) {
+    let mut tags = Vec::new();
     let base = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let here = path_key(rel);
     if v.is_current {
-        tags.push_str("<span class=\"tag cur\">いまの内容</span>");
+        tags.push(("cur", "いまの内容".to_string()));
     }
     let what = match (&v.kind, &v.restored_from_time) {
         (Kind::Restore, Some(t)) => format!("{} の版に戻しました", short_time(t)),
@@ -421,17 +477,23 @@ fn version_row(app: &App, e: &Engine, abs: &Path, rel: &str, v: &VersionView) ->
         },
     };
     if v.kind != Kind::Delete && path_key(&v.path) != here {
-        tags.push_str(&format!("<span class=\"tag\">前の名前「{}」のときの版</span>", esc(&base(&v.path))));
+        tags.push(("", format!("前の名前「{}」のときの版", base(&v.path))));
     }
     if !v.mine {
-        tags.push_str("<span class=\"tag other\">チームの人の版</span>");
+        tags.push(("other", "チームの人の版".into()));
     }
     if v.diverged {
-        tags.push_str(&format!("<span class=\"tag warn\">{}さんが別に編集した版です</span>", esc(&v.author)));
+        tags.push(("warn", format!("{}さんが別に編集した版です", v.author)));
     }
     if v.mine && !v.published {
-        tags.push_str("<span class=\"tag\">まだチームに共有していません</span>");
+        tags.push(("", "まだチームに共有していません".into()));
     }
+    (what, tags)
+}
+
+fn version_row(app: &App, e: &Engine, abs: &Path, rel: &str, v: &VersionView) -> String {
+    let (what, tag_list) = version_labels(rel, v);
+    let tags: String = tag_list.iter().map(|(c, t)| format!("<span class=\"tag {c}\">{}</span>", esc(t))).collect();
     let path_enc = enc(&abs.display().to_string());
     if v.kind == Kind::Delete {
         // 削除の記録は中身を持たないので、戻す・書き出すは出さない
@@ -487,24 +549,29 @@ fn download(app: &Arc<App>, q: &HashMap<String, String>) -> Resp {
     let Some(r) = e.get(&id).filter(|r| r.kind != Kind::Delete) else { return Response::from_string("その版が見つかりません").with_status_code(404) };
     match e.materialize(&r) {
         Ok(bytes) => {
-            let name = r.path.rsplit('/').next().unwrap_or("file");
-            let (stem, ext) = match name.rfind('.') {
-                Some(i) if i > 0 => (&name[..i], &name[i..]),
-                _ => (name, ""),
-            };
-            let t = chrono::DateTime::parse_from_rfc3339(&r.time).map(|t| t.with_timezone(&chrono::Local).format("%Y%m%d-%H%M").to_string()).unwrap_or_default();
-            let fname = format!("{stem}_{t}の版{ext}");
+            let (ext, fname) = download_name(&r);
             Response::from_data(bytes)
                 .with_header(Header::from_bytes("Content-Type", "application/octet-stream").unwrap())
-                .with_header(content_disposition(ext, &fname))
+                .with_header(content_disposition(&ext, &fname))
         }
         Err(err) => Response::from_string(format!("この版を組み立て直せませんでした: {err:#}")).with_status_code(500),
     }
 }
 
+/// 書き出すときの名前「名前_日時の版.拡張子」と、拡張子(`.` を含む)
+pub(crate) fn download_name(r: &crate::model::Record) -> (String, String) {
+    let name = r.path.rsplit('/').next().unwrap_or("file");
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let t = chrono::DateTime::parse_from_rfc3339(&r.time).map(|t| t.with_timezone(&chrono::Local).format("%Y%m%d-%H%M").to_string()).unwrap_or_default();
+    (ext.to_string(), format!("{stem}_{t}の版{ext}"))
+}
+
 /// ダウンロードの名前。ASCII だけの予備の名前には、英数字の拡張子だけを使う(日本語や `"`・改行が入ると、
 /// ヘッダーを作れずに落ちるか、ヘッダーを書き換えられるため。レビュー #2)
-fn content_disposition(ext: &str, fname: &str) -> Header {
+pub(crate) fn content_disposition(ext: &str, fname: &str) -> Header {
     let safe_ext: String = ext.chars().skip(1).filter(|c| c.is_ascii_alphanumeric()).take(10).collect();
     let fallback = if safe_ext.is_empty() { "version".to_string() } else { format!("version.{safe_ext}") };
     let v = format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{}", enc(fname));

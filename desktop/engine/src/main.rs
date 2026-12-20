@@ -6,6 +6,8 @@
 //   vereve-desk setup <フォルダ> <名前>  画面を使わずに設定する
 //   vereve-desk publish                チームに共有する(画面のボタンと同じ)
 //   vereve-desk install / uninstall    Windows: 利用者単位で入れる・外す(管理者権限は要らない)
+//   vereve-desk native-manifest <フォルダ>  Chrome 拡張機能のホストの登録ファイルを、そのフォルダに書く(Windows 以外・試験用)
+//   vereve-desk chrome-extension://<ID>/  Chrome が拡張機能のホストとして起動する形(実装メモ §8)
 //
 // 画面はブラウザで開く。環境変数 VEREVE_DESK_NO_BROWSER=1 なら、開かずに URL を表示する(試験用)。
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -16,12 +18,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod native;
 mod tray;
 mod win;
 
 fn main() {
-    win::attach_console();
     let args: Vec<String> = std::env::args().collect();
+    // Chrome がホストとして起動したときは、最初の引数が呼び出し元の拡張機能。標準入出力は Chrome とのやり取りに使うので、
+    // コンソールにつながない
+    if let Some(origin) = args.get(1).filter(|a| a.starts_with("chrome-extension://")) {
+        if let Err(e) = native::host(origin) {
+            eprintln!("verEve: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    win::attach_console();
     let r = match args.get(1).map(|s| s.as_str()) {
         Some("run") => run(),
         Some("show") => match args.get(2) {
@@ -33,6 +45,10 @@ fn main() {
         Some("publish") => publish(),
         Some("install") => win::install(),
         Some("uninstall") => win::uninstall(),
+        Some("native-manifest") => match args.get(2) {
+            Some(d) => native::write_manifest(std::path::Path::new(d), &std::env::current_exe().unwrap_or_default()).map(|p| println!("書きました: {}", p.display())),
+            None => Err(anyhow::anyhow!("フォルダを指定してください")),
+        },
         Some(x) => Err(anyhow::anyhow!("知らない指示です: {x}")),
     };
     if let Err(e) = r {
@@ -50,7 +66,7 @@ fn run() -> anyhow::Result<()> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(|e| anyhow::anyhow!("画面のための待ち受けを始められない: {e}"))?;
     let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(0);
     let token = engine::util::random_hex(16);
-    let app = Arc::new(App { dir: dir.clone(), token: token.clone(), port, engine: Default::default(), status: Default::default() });
+    let app = Arc::new(App::new(dir.clone(), token.clone(), port));
     if let Some(cfg) = config::load(&dir)? {
         app.start_engine(cfg)?;
     }
@@ -72,7 +88,7 @@ fn run() -> anyhow::Result<()> {
 }
 
 /// 動いている常駐のプロセスの、待ち受けの番号と合言葉。動いていなければ None
-fn alive(dir: &std::path::Path) -> Option<Runtime> {
+pub(crate) fn alive(dir: &std::path::Path) -> Option<Runtime> {
     let s = std::fs::read_to_string(ui::runtime_path(dir)).ok()?;
     let rt: Runtime = serde_json::from_str(&s).ok()?;
     let body = http_get(rt.port, &format!("/ping?t={}", rt.token))?;
@@ -80,17 +96,22 @@ fn alive(dir: &std::path::Path) -> Option<Runtime> {
 }
 
 fn http_get(port: u16, path: &str) -> Option<String> {
+    http_req("GET", port, path, Duration::from_secs(5))
+}
+
+/// 常駐への小さな HTTP の要求。200 のときだけ本文を返す
+pub(crate) fn http_req(method: &str, port: u16, path: &str, timeout: Duration) -> Option<String> {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(800)).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").ok()?;
+    s.set_read_timeout(Some(timeout)).ok()?;
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").ok()?;
     let mut buf = String::new();
     s.read_to_string(&mut buf).ok()?;
     let (head, body) = buf.split_once("\r\n\r\n")?;
     head.starts_with("HTTP/1.1 200").then(|| body.to_string())
 }
 
-fn ensure_running() -> anyhow::Result<Runtime> {
+pub(crate) fn ensure_running() -> anyhow::Result<Runtime> {
     let dir = config::data_dir();
     if let Some(rt) = alive(&dir) {
         return Ok(rt);
@@ -114,6 +135,11 @@ fn show(file: Option<PathBuf>) -> anyhow::Result<()> {
         Some(p) => {
             let p = std::fs::canonicalize(&p).unwrap_or(p);
             let p = win::strip_verbatim(&p);
+            // 拡張機能がつながっていれば、拡張機能の版の画面で開いてもらう。つながっていなければ、これまでどおりブラウザで開く
+            let path = format!("/api/open-request?t={}&path={}", rt.token, enc(&p.display().to_string()));
+            if http_req("POST", rt.port, &path, Duration::from_secs(5)).is_some_and(|b| b.contains("\"queued\"")) {
+                return Ok(());
+            }
             format!("http://127.0.0.1:{}/file?t={}&path={}", rt.port, rt.token, enc(&p.display().to_string()))
         }
         None => format!("http://127.0.0.1:{}/?t={}", rt.port, rt.token),
