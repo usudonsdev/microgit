@@ -65,10 +65,24 @@ export interface RewriteOptions {
     renameSheet?: string;
     /** 自分のシートの名前を外す（対応づけの指紋で、シートの名前を変えても同じ指紋にするため） */
     dropOwnSheet?: boolean;
+    /**
+     * 列全体の参照（B:D）の列を書き換える。isEnd は範囲の終わりの側か、other は反対側の端（旧の番号）。
+     * undefined を返したら #REF!。無ければ列全体の参照はそのまま残す
+     */
+    mapCol?: (c: number, abs: boolean, isEnd: boolean, other: number) => number | undefined;
+    /** 行全体の参照（3:5）の行を書き換える。mapCol と同じ */
+    mapRow?: (r: number, abs: boolean, isEnd: boolean, other: number) => number | undefined;
 }
 
 /** 参照の候補（シート名の付いたもの・付かないもの）。y：その位置からだけ試す */
 const RE_REF = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3})(\$?)(\d{1,7})(?![A-Za-z0-9_(.!\u0080-\uffff])/y;
+/** 列全体の参照（B:D、$A:$A、Sheet2!C:C） */
+const RE_COLS = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![A-Za-z0-9_(.!:\u0080-\uffff])/y;
+/** 行全体の参照（3:5、$1:$1、Sheet2!2:2） */
+const RE_ROWS = /(?:('(?:[^']|'')+'|[A-Za-z0-9_.\u0080-\uffff]+)!)?(\$?)(\d{1,7}):(\$?)(\d{1,7})(?![A-Za-z0-9_(.!:\u0080-\uffff])/y;
+/** Excel の上限 */
+const MAX_SHEET_COLS = 16_384;
+const MAX_SHEET_ROWS = 1_048_576;
 /** 識別子・数値・名前の並び（参照でなければ、まとめて読み飛ばす） */
 const RE_WORD = /[A-Za-z0-9_.$\u0080-\uffff]+/y;
 
@@ -81,7 +95,7 @@ function sheetQualifier(name: string): string {
  * 文字列の中（"..."）は触らない。関数名（LOG10( など）・名前の定義は参照として扱わない。
  * mapRef が undefined を返したら #REF! にする。
  * 線形の時間で読む：参照を試すのは語の並びの先頭だけで、だめなら並びごと読み飛ばす（細工した式で時間を使い切らないため。レビュー #1）。
- * 引き受けること：列全体・行全体の参照（B:B、3:5）は書き換えない（レビュー #7）
+ * 列全体・行全体の参照（B:D、3:5）は、options.mapCol・mapRow があれば書き換える（レビュー #7）
  */
 export function rewriteRefs(
     formula: string,
@@ -102,15 +116,19 @@ export function rewriteRefs(
         }
         const isQuote = ch === "'";
         if (isQuote || /[A-Za-z0-9_.$\u0080-\uffff]/.test(ch)) {
+            /** シート名の付き方から、書き換える対象か・前に付けるシート名を決める */
+            const qualifierOf = (qual: string | undefined): { own: boolean; q: string } => {
+                const qualName = qual ? (qual.startsWith("'") ? qual.slice(1, -1).replace(/''/g, "'") : qual) : undefined;
+                const own = !qual || !!opt.allSheets || (opt.sheetName !== undefined && qualName === opt.sheetName);
+                const q = qual && opt.dropOwnSheet && qualName === opt.sheetName ? '' : qual ? (opt.renameSheet !== undefined && qualName === opt.sheetName ? sheetQualifier(opt.renameSheet) : `${qual}!`) : '';
+                return { own, q };
+            };
             RE_REF.lastIndex = i;
             const m = RE_REF.exec(formula);
             if (m) {
-                const qual = m[1];
-                const qualName = qual ? (qual.startsWith("'") ? qual.slice(1, -1).replace(/''/g, "'") : qual) : undefined;
-                const own = !qual || opt.allSheets || (opt.sheetName !== undefined && qualName === opt.sheetName);
+                const { own, q } = qualifierOf(m[1]);
                 if (own) {
                     const mapped = mapRef(parseInt(m[5], 10), colIndex(m[3]), m[4] === '$', m[2] === '$');
-                    const q = qual && opt.dropOwnSheet && qualName === opt.sheetName ? '' : qual ? (opt.renameSheet !== undefined && qualName === opt.sheetName ? sheetQualifier(opt.renameSheet) : `${qual}!`) : '';
                     out += q + (mapped ? `${m[2]}${colName(mapped.c)}${m[4]}${mapped.r}` : '#REF!');
                 } else {
                     out += m[0];
@@ -118,6 +136,34 @@ export function rewriteRefs(
                 i = RE_REF.lastIndex;
                 continue;
             }
+            // 列全体・行全体の参照。範囲の両端を書き換え、端が消えたら内側へ縮める（mapCol・mapRow が決める）
+            const axes: [RegExp, RewriteOptions['mapCol'], (s: string) => number, (v: number) => string, number][] = [
+                [RE_COLS, opt.mapCol, colIndex, colName, MAX_SHEET_COLS],
+                [RE_ROWS, opt.mapRow, (s) => parseInt(s, 10), String, MAX_SHEET_ROWS],
+            ];
+            let matched = false;
+            for (const [re, map, parse, show, max] of axes) {
+                re.lastIndex = i;
+                const am = re.exec(formula);
+                if (!am) { continue; }
+                const a = parse(am[3]);
+                const b = parse(am[5]);
+                if (!(a >= 1 && b >= 1 && a <= max && b <= max)) { continue; } // 範囲の外（ZZZ:ZZZ など）は参照ではない
+                const { own, q } = qualifierOf(am[1]);
+                if (own && map) {
+                    const na = map(a, am[2] === '$', false, b);
+                    const nbRaw = map(b, am[4] === '$', true, a);
+                    // 終わりはシートの端を超えない（A:XFD は、使っている範囲が広がっても A:XFD のまま）
+                    const nb = nbRaw === undefined ? undefined : Math.min(max, nbRaw);
+                    out += q + (na !== undefined && nb !== undefined && na <= nb && na <= max ? `${am[2]}${show(na)}:${am[4]}${show(nb)}` : '#REF!');
+                } else {
+                    out += am[0];
+                }
+                i = re.lastIndex;
+                matched = true;
+                break;
+            }
+            if (matched) { continue; }
             if (isQuote) {
                 // 閉じていない・参照の付かない引用は、そのまま残りを写す（閉じ引用符を探すのは 1 回だけ）
                 let j = i + 1;
@@ -159,7 +205,11 @@ export function shiftFormula(formula: string, dr: number, dc: number): string {
         const nc = absC ? c : c + dc;
         if (nr < 1 || nc < 1) { return undefined; }
         return { r: nr, c: nc };
-    }, { allSheets: true });
+    }, {
+        allSheets: true,
+        mapCol: (c, abs) => (abs ? c : c + dc >= 1 ? c + dc : undefined),
+        mapRow: (r, abs) => (abs ? r : r + dr >= 1 ? r + dr : undefined),
+    });
 }
 
 /** 対応づけた結果：旧の番号 → 新の番号（削除は undefined） */
@@ -182,6 +232,27 @@ function buildAxisMap(ops: PairedOp[]): AxisMap {
 function mapIndex(m: AxisMap, oldLen: number, newLen: number, i: number): number | undefined {
     if (i > oldLen) { return i + (newLen - oldLen); }
     return m.oldToNew.get(i);
+}
+
+/** 列全体・行全体の参照の端を、旧の番号から新の番号へ */
+interface AxisMapper {
+    col(c: number, isEnd: boolean, other: number): number | undefined;
+    row(r: number, isEnd: boolean, other: number): number | undefined;
+}
+
+/**
+ * 列全体・行全体の参照の端を新の番号へ。端が消えていれば、Excel と同じく範囲の内側へ縮める
+ * （始まりは後ろの、終わりは前の、残っている番号）。範囲の中が全部消えていれば undefined（#REF!）
+ */
+function mapEndpoint(m: AxisMap, oldLen: number, newLen: number, i: number, isEnd: boolean, other: number): number | undefined {
+    const v = mapIndex(m, oldLen, newLen, i);
+    if (v !== undefined) { return v; }
+    if (isEnd) {
+        for (let k = i - 1; k >= Math.max(1, other); k--) { const x = mapIndex(m, oldLen, newLen, k); if (x !== undefined) { return x; } }
+    } else {
+        for (let k = i + 1; k <= Math.min(oldLen, other); k++) { const x = mapIndex(m, oldLen, newLen, k); if (x !== undefined) { return x; } }
+    }
+    return undefined;
 }
 
 function cellText(c: CellSnapshot | undefined): string {
@@ -255,7 +326,7 @@ function relCellText(c: CellSnapshot, r: number, col: number, sheetName?: string
 
 function relCellTextUncached(c: CellSnapshot, r: number, col: number, sheetName?: string): string {
     const rel = rewriteRefs(c.f ?? '', (rr, cc, absR, absC) => ({ r: absR ? rr : rr - r + 1_000_000, c: absC ? cc : cc - col + 10_000 }),
-        { sheetName, dropOwnSheet: true });
+        { sheetName, dropOwnSheet: true, mapCol: (cc, abs) => (abs ? cc : cc - col + 10_000), mapRow: (rr, abs) => (abs ? rr : rr - r + 1_000_000) });
     return `${c.t ?? ''}\u0001\u0001${rel}`;
 }
 
@@ -306,6 +377,10 @@ export function diffGrids(oldG: Grid, newG: Grid, maxChanges: number, sheetName?
     const rowMap = buildAxisMap(rowOps);
     const colMap = buildAxisMap(colOps);
 
+    const mapAxis: AxisMapper = {
+        col: (c, isEnd, other) => mapEndpoint(colMap, oldG.cols, newG.cols, c, isEnd, other),
+        row: (r, isEnd, other) => mapEndpoint(rowMap, oldG.rows, newG.rows, r, isEnd, other),
+    };
     const mapOldRef = (r: number, c: number) => {
         const nr = mapIndex(rowMap, oldG.rows, newG.rows, r);
         const nc = mapIndex(colMap, oldG.cols, newG.cols, c);
@@ -329,7 +404,7 @@ export function diffGrids(oldG: Grid, newG: Grid, maxChanges: number, sheetName?
         const nk = cellKey(nr, nc);
         seenNew.add(nk);
         const ncell = newG.cells.get(nk);
-        const ch = compareCells(oc, ncell, oldG, newG, k, nk, mapOldRef, sheetName, oldSheetName);
+        const ch = compareCells(oc, ncell, oldG, newG, k, nk, mapOldRef, sheetName, oldSheetName, mapAxis);
         if (ch) { push({ oldRef: a1(r, c), newRef: a1(nr, nc), ...ch }); }
     }
     for (const [k, nc] of newG.cells) {
@@ -436,6 +511,7 @@ function compareCells(
     mapOldRef: (r: number, c: number) => { r: number; c: number } | undefined,
     sheetName: string | undefined,
     oldSheetName: string | undefined,
+    mapAxis: AxisMapper,
 ): Pick<CellChange, 'change' | 'old' | 'new' | 'styleAspects'> | undefined {
     const oEmpty = isEmptyCell(oc);
     const nEmpty = isEmptyCell(nc);
@@ -446,7 +522,13 @@ function compareCells(
     if (oc.f || n.f) {
         if (!oc.f || !n.f) { return { change: 'formula', old: oc, new: n }; }
         // 旧の式は旧のシート名で書かれている。名前を変えたなら、自分のシートの参照の名前も新しい名前にしてから比べる
-        const moved = rewriteRefs(oc.f, mapOldRef, { sheetName: oldSheetName ?? sheetName, renameSheet: oldSheetName !== undefined && oldSheetName !== sheetName ? sheetName : undefined });
+        const moved = rewriteRefs(oc.f, mapOldRef, {
+            sheetName: oldSheetName ?? sheetName,
+            renameSheet: oldSheetName !== undefined && oldSheetName !== sheetName ? sheetName : undefined,
+            // 列全体・行全体の参照（SUM(B:B)）も、列・行の挿入と削除に合わせて移す（レビュー #7）
+            mapCol: (c, _abs, isEnd, other) => mapAxis.col(c, isEnd, other),
+            mapRow: (r, _abs, isEnd, other) => mapAxis.row(r, isEnd, other),
+        });
         if (normFormula(moved) !== normFormula(n.f)) { return { change: 'formula', old: oc, new: n }; }
         if ((oc.v ?? '') !== (n.v ?? '') || (oc.t ?? '') !== (n.t ?? '')) { return { change: 'computed', old: oc, new: n }; }
         return styleChange(oc, n, oldG, newG, ok, nk);

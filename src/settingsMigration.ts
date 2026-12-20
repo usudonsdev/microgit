@@ -11,6 +11,7 @@
  *  - 旧キーに値があり、同じ範囲（グローバル / ワークスペース）の新キーが未設定のときだけ、新キーへ値をそのままコピーする。
  *    新キーに利用者が既に書いた値は、絶対に上書きしない。
  *  - 旧キーは消さない。旧拡張が残っていても壊さない・利用者が自分で整理できるようにするため。
+ *  - "scope": "machine" の設定（MACHINE_SCOPED_SETTING_NAMES）は、グローバルの値だけを引き継ぐ。
  *  - ワークスペースフォルダ単位の設定（workspaceFolderValue）は扱わない。マルチルートで範囲が曖昧になり、取り違えると
  *    別フォルダの設定を書き換えるため。必要なら利用者が手で直す（README の移行手順に書く）。
  */
@@ -34,6 +35,13 @@ export const SETTINGS_ADDED_AFTER_RENAME = [
     'diff.ffmpegPath',
     'diff.timeoutSeconds',
 ] as const;
+
+/**
+ * 利用者の設定（グローバル）でだけ決められる設定（package.json の "scope": "machine"）。実行ファイルの場所を指すので、
+ * 開いたフォルダの .vscode/settings.json から任意の実行ファイルを指せないようにした（差分のレビュー #11）。
+ * 旧キーのワークスペースの値は引き継がない（VS Code はワークスペースの範囲に書けず、書けても読まない）
+ */
+export const MACHINE_SCOPED_SETTING_NAMES = ['kernel.qemuPath', 'diff.ffmpegPath'] as const;
 
 export const LEGACY_SETTING_PREFIX = 'microgit.';
 export const SETTING_PREFIX = 'vereve.';
@@ -68,6 +76,7 @@ export function planSettingsMigration(
     const writes: SettingWrite[] = [];
     for (const name of MIGRATED_SETTING_NAMES) {
         for (const scope of scopes) {
+            if (scope === 'workspace' && (MACHINE_SCOPED_SETTING_NAMES as readonly string[]).includes(name)) { continue; }
             const before = oldValues[name]?.[scope];
             if (before === undefined) { continue; }
             if (newValues[name]?.[scope] !== undefined) { continue; }

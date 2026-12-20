@@ -134,6 +134,7 @@
         },
         "vereve.kernel.qemuPath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
           "description": "Windows でカーネル版に使う qemu-system-x86_64.exe の場所。空なら同梱のものを使う"
         },

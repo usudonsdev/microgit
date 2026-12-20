@@ -67,6 +67,50 @@ describe('式の参照（レビュー #6・#7）', () => {
     });
 });
 
+describe('列全体・行全体の参照（レビュー #7 の残り）', () => {
+    const plus = { mapCol: (c: number, abs: boolean) => (abs ? c : c + 1), mapRow: (r: number, abs: boolean) => (abs ? r : r + 1) };
+    it('列全体・行全体の参照も書き換える。mapCol・mapRow が無ければそのまま', () => {
+        assert.equal(rewriteRefs('SUM(B:B)+B1+SUM(3:5)', (r, c) => ({ r, c: c + 1 }), plus), 'SUM(C:C)+C1+SUM(4:6)');
+        assert.equal(rewriteRefs('SUM(B:B)+SUM(3:5)', (r, c) => ({ r, c })), 'SUM(B:B)+SUM(3:5)');
+        assert.equal(rewriteRefs('Sheet2!B:B+SUM(B:B)', (r, c) => ({ r, c }), { ...plus, sheetName: 'S' }), 'Sheet2!B:B+SUM(C:C)');
+    });
+    it('端が消えたら内側へ縮め、全部消えたら #REF!。シートの端は超えない', () => {
+        // 旧の D 列を消した（A〜C はそのまま、E 以降は 1 つ左へ）
+        const del = (c: number) => (c === 4 ? undefined : c > 4 ? c - 1 : c);
+        const shrink = (c: number, isEnd: boolean, other: number) => {
+            const v = del(c);
+            if (v !== undefined) { return v; }
+            for (let k = isEnd ? c - 1 : c + 1; isEnd ? k >= other : k <= other; k += isEnd ? -1 : 1) { const x = del(k); if (x !== undefined) { return x; } }
+            return undefined;
+        };
+        const opt = { mapCol: (c: number, _a: boolean, isEnd: boolean, other: number) => shrink(c, isEnd, other) };
+        assert.equal(rewriteRefs('SUM(B:D)+SUM(D:F)+SUM(D:D)', (r, c) => ({ r, c }), opt), 'SUM(B:C)+SUM(D:E)+SUM(#REF!)');
+        assert.equal(rewriteRefs('SUM(A:XFD)', (r, c) => ({ r, c }), { mapCol: (c) => c + 1 }), 'SUM(B:XFD)');
+    });
+    it('範囲の外の名前（ZZZ:ZZZ）は参照として扱わない', () => {
+        assert.equal(rewriteRefs('ZZZ:ZZZ', (r, c) => ({ r, c }), plus), 'ZZZ:ZZZ');
+    });
+    it('共有の式のずらしは、列全体・行全体の参照もずらす（$ の付いた側は動かさない）', () => {
+        assert.equal(shiftFormula('SUM(A:A)+SUM($B:$B)+SUM(2:2)', 1, 1), 'SUM(B:B)+SUM($B:$B)+SUM(3:3)');
+    });
+    it('列を挿入しても、Excel が書き換えた列全体の参照（SUM(B:B) → SUM(C:C)）を式の変更にしない', async () => {
+        const before = '<worksheet><sheetData>'
+            + '<row r="1"><c r="A1" t="inlineStr"><is><t>名前</t></is></c><c r="B1"><v>1</v></c><c r="C1"><f>SUM(B:B)</f><v>6</v></c></row>'
+            + '<row r="2"><c r="A2" t="inlineStr"><is><t>x</t></is></c><c r="B2"><v>2</v></c></row>'
+            + '<row r="3"><c r="A3" t="inlineStr"><is><t>y</t></is></c><c r="B3"><v>3</v></c></row>'
+            + '</sheetData></worksheet>';
+        const after = '<worksheet><sheetData>'
+            + '<row r="1"><c r="A1" t="inlineStr"><is><t>名前</t></is></c><c r="B1" t="inlineStr"><is><t>新しい列</t></is></c><c r="C1"><v>1</v></c><c r="D1"><f>SUM(C:C)</f><v>6</v></c></row>'
+            + '<row r="2"><c r="A2" t="inlineStr"><is><t>x</t></is></c><c r="C2"><v>2</v></c></row>'
+            + '<row r="3"><c r="A3" t="inlineStr"><is><t>y</t></is></c><c r="C3"><v>3</v></c></row>'
+            + '</sheetData></worksheet>';
+        const d = (await xlsxDriver.diff({ path: 'a.xlsx', oldBytes: book(before), newBytes: book(after) }, ctx)) as TableDiff;
+        const s = d.sheets[0];
+        assert.deepEqual(s.colOps, [{ type: 'insert', at: 2, count: 1 }]);
+        assert.deepEqual(s.cells.map((c) => `${c.newRef}:${c.change}`), ['B1:added']);
+    });
+});
+
 describe('実体と属性（レビュー #8）', () => {
     it('実体の名前でプロトタイプを引かない。__proto__ の属性も普通に持つ', () => {
         assert.equal(decodeEntities('&constructor;&amp;'), '&constructor;&');
