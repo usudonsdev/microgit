@@ -19,8 +19,8 @@
 import { isGoogleNative, type Drive, type DriveFile } from './drive.ts';
 import { sha256Hex, utf8, utf8d } from './hash.ts';
 import {
-    buildLayer, decompose, diffManifests, indexManifest, materialize, parseLayerHeader, parseManifest, readSegment,
-    type LayerHeader, type Manifest, type ObjectIndex, type ObjectReader, type SegmentDiff, type SegmentRef,
+    buildLayer, decompose, diffManifests, indexManifest, materialize, parseLayerHeader, parseManifest, readSegment, MAX_MANIFEST_DEPTH,
+    type LayerHeader, type Manifest, type ManifestRef, type ObjectIndex, type ObjectReader, type SegmentDiff, type SegmentRef,
 } from './layers.ts';
 import { commitId, emptyRepo, isAncestor, MAIN, mergeRepo, own, parseRepo, validBranchName, type Commit, type CommitKind, type MergeResult, type Repo } from './repo.ts';
 import { labelParts, readXml, relations, relsOf, slideOrder } from './parts.ts';
@@ -325,17 +325,25 @@ export class Session {
         return p;
     }
 
-    manifestOf(id: string): Promise<Manifest> {
+    async manifestOf(id: string): Promise<Manifest> {
         const c = this.commit(id);
-        const key = `${c.manifest.hash}@${c.manifest.layer}#${c.sha256}`;
+        const m = await this.manifestAt(c.manifest);
+        // 版の欄（大きさ・SHA-256）と目録が食い違えば、目録を信じない（取り出した中身はこの SHA-256 で確かめる）
+        if (m.sha256 !== c.sha256 || m.size !== c.size) { throw new Error(`版 ${c.id.slice(0, 7)} の目録が版の情報と合いません`); }
+        return m;
+    }
+
+    /**
+     * 目録を読んで展開する。重ねた目録（format 2）は元の目録をここから読む（同じ元を何度も読まないよう、目録の場所ごとに覚える）。
+     * たどる段の数は parseManifest が MAX_MANIFEST_DEPTH までに抑える。
+     */
+    private manifestAt(ref: ManifestRef, depthLeft = MAX_MANIFEST_DEPTH): Promise<Manifest> {
+        const key = `${ref.hash}@${ref.layer}`;
         let p = this.manifests.get(key);
         if (!p) {
             p = (async () => {
-                const b = await this.reader.get(c.manifest.hash, c.manifest.layer, c.manifest.length);
-                const m = parseManifest(b, c.manifest.layer);
-                // 版の欄（大きさ・SHA-256）と目録が食い違えば、目録を信じない（取り出した中身はこの SHA-256 で確かめる）
-                if (m.sha256 !== c.sha256 || m.size !== c.size) { throw new Error(`版 ${c.id.slice(0, 7)} の目録が版の情報と合いません`); }
-                return m;
+                const b = await this.reader.get(ref.hash, ref.layer, ref.length);
+                return parseManifest(b, ref.layer, (r) => this.manifestAt(r, depthLeft - 1), depthLeft);
             })();
             p.catch(() => this.manifests.delete(key));
             this.manifests.set(key, p);
@@ -387,7 +395,10 @@ export class Session {
             if (same) { return this.addCommit({ ...p, bytes: undefined, reuse: same }); }
             const d = await decompose(p.bytes);
             const idx = await this.objectIndex(p.parents);
-            const built = await buildLayer(d, idx);
+            // 目録は最初の親の目録に重ねる（変わった部品だけを書く。設計 §4.3）
+            const first = p.parents[0] && own(this.repo.commits, p.parents[0]) ? this.repo.commits[p.parents[0]] : undefined;
+            const base = first ? { manifest: await this.manifestOf(first.id), ref: first.manifest } : undefined;
+            const built = await buildLayer(d, idx, base);
             let layer: string;
             if (built.layerId && built.bytes) {
                 layer = built.layerId;
