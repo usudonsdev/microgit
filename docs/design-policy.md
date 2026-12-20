@@ -169,7 +169,7 @@ Boundary Guard は `.microgit` に加え、古い 3 つの名前もワークス�
 | `.gitignore` に書く | 却下。利用者のファイルに差分を作り、通常のコミットに verEve の都合が入る |
 | `.microgit/.gitignore`（中身 `*`）を置く | 却下。`.microgit/` は Boundary Guard と同期が特別に扱う場所で、そこに利用者向けのファイルを置くとブランチの退避（`stashMicroGitArtifacts`）と戻し（`restoreMicroGitArtifacts`）でも運ぶことになる。info/exclude の方が仕組みが少ない |
 
-git worktree では `info/exclude` は `.git/info/exclude`（`.git` はファイル）ではなく、共通の Git ディレクトリの下にある。`git rev-parse --git-path info/exclude` で求める。同じ意味の行（`.microgit`・`.microgit/`・`/.microgit`・`/.microgit/`）が既にあれば書かない。なお、worktree とサブモジュールでは shadow の置き場（`<root>/.git/microgit/`）を決め打ちしているため、記録そのものがまだ動かない（総合レビュー 5.12 の別の High。今回は直していない）。
+git worktree では `info/exclude` は `.git/info/exclude`（`.git` はファイル）ではなく、共通の Git ディレクトリの下にある。`git rev-parse --git-path info/exclude` で求める。同じ意味の行（`.microgit`・`.microgit/`・`/.microgit`・`/.microgit/`）が既にあれば書かない。worktree とサブモジュールで記録そのものが動かなかった件（shadow の置き場 `<root>/.git/microgit/` の決め打ち。総合レビュー 5.12 の別の High）は、置き場を Git の共通のディレクトリへ移して直した（§2.6、2026-12-15）。
 
 #### 2.4.1 親リポジトリの無視の対象は既定で記録しない（2026-12-07、総合レビュー 5.12 の High）
 
