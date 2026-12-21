@@ -1,9 +1,24 @@
 {
   "name": "vereve",
-  "displayName": "verEve",
+  "displayName": "verEve — Local History on every save",
   "version": "6.0.0",
   "publisher": "usudonsdev",
-  "description": "ファイルを保存するたびに作業ツリーを自動でコミットし、どの保存時点にもワンクリックで戻せるローカル履歴。記録は通常の Git 履歴とは別の隠しリポジトリに Git ブランチごとに入り、git log を汚さない",
+  "description": "Local history on every save: snapshots your workspace each time you save, kept apart from your Git commits. Jump back to any point in one click. / ファイルを保存するたびに作業ツリーを自動でコミットし、どの保存時点にもワンクリックで戻せるローカル履歴。記録は通常の Git 履歴とは別の隠しリポジトリに Git ブランチごとに入り、git log を汚さない",
+  "icon": "media/vereve.png",
+  "keywords": [
+    "local history",
+    "history",
+    "snapshot",
+    "auto save",
+    "undo",
+    "restore",
+    "backup",
+    "time machine",
+    "version control",
+    "git",
+    "ローカル履歴",
+    "履歴"
+  ],
   "license": "SEE LICENSE IN LICENCE.md",
   "repository": {
     "type": "git",

@@ -310,3 +310,46 @@ preflight が実行の Summary にも出す。
 2. build の verify の 5 つの環境が、期待どおりのバックエンドで通っている
 3. `CHANGELOG.md` の内容が正しい
 4. Marketplace の版は取り消しても同じ版番号を使い直せない（§3）
+
+## 10. ストアのページ（掲載情報）と、ダウンロード数の読み方
+
+### 10.1 2 つのストアの数字は別のものを数えている（2026-12-19 に公開 API で確かめた）
+
+| | Open VSX（`/api/usudonsdev/microgit`） | VS Code Marketplace（`extensionquery`、`flags: 914`） |
+|---|---|---|
+| ページに出る数字 | `downloadCount` 5499 | `install` 7 |
+| 同じストアの別の数字 | —（版ごと・プラットフォームごとに問い合わせても同じ合計が返る） | `downloadCount` 749、`updateCount` 16 |
+| 出ている版 | 11（3.3.0〜、2026-07-25 から） | 5.1.2 だけ |
+
+- Marketplace のページの数字は **インストール数**、Open VSX の数字は **VSIX の取得回数**。同じ物差しなら 5499 対 749 で、運営者が見て「差が 800 倍に開いた」と感じたのは物差しの違いが大きい。
+- Open VSX の取得回数には、ミラー・スキャナ・クローラの取得、版の更新、Cursor・VSCodium など Open VSX を取得元にするエディタ（運営者自身の Cursor を含む）が入る（推測。Open VSX は内訳を公開しない）。新しい版を出さなくても増え続ける。
+- **Cursor の利用者は Marketplace の数字にならない**（Cursor は Open VSX から取る、と理解している。未確認）。Marketplace の数字を伸ばせるのは VS Code の利用者だけ。人の関心は、Marketplace の発行者ページ（Publisher Hub）の Reports → Acquisition（閲覧・インストールの日ごと）で見る。
+
+### 10.2 掲載情報を直した（6.0.0 に入れた。未公開）
+
+2026-12-19 時点の Marketplace のページは 5.1.2 のままで、表示名 MicroGit、短い説明が専門用語（「ブランチ専属マイクロ履歴・メインコミット区間 UI・Overlay checkout・refs/microgit 共有」）、アイコン無し（灰色の既定）、`keywords` 無し、説明文は日本語だけだった。同じことをする拡張を探す人は「local history」で検索する（Marketplace で 1 位の「Local History」はインストール約 106 万）。そこで：
+
+| 項目 | 変更 | 理由・却下した案 |
+|---|---|---|
+| アイコン | `media/vereve.png`（256×256 の PNG。`package.json` の `icon`）。元は `assets/vereve-icon.svg`（VSIX に入れない） | Marketplace のアイコンは PNG が要る（SVG 不可）。アクティビティバー用の `media/vereve.svg`（灰色の線だけ）をそのまま書き出すと白いページで見えないので、青い角丸の地に時計・戻る矢印・保存ごとの点を描いた別の絵にした。48 px でも形が分かることを確かめた。書き出しは Playwright の Chromium で SVG を表示して撮った |
+| 短い説明（`description`） | 英語を先、日本語をあと（`/` で区切る） | 検索と一覧は英語の利用者が大半。日本語だけだと英語の検索に引っかからない。英語だけにする案は、日本語の記事から来る人のために却下 |
+| `keywords` | `local history`・`history`・`snapshot`・`auto save`・`undo`・`restore`・`backup`・`time machine`・`version control`・`git`・`ローカル履歴`・`履歴` | 探す人の言葉。vsce の上限（30 個）より十分少なくした |
+| 説明文（`README-marketplace.md`） | 冒頭に英語版を足し、その後に「日本語」の見出しで従来の日本語の説明 | 英語の内容は日本語の説明の要約（「困ったとき」の表などは省いた）。日本語の説明を直したら英語版も合わせる |
+| VSIX の確認（`scripts/package-vsix.mjs`） | 入ってよいものの一覧に `extension/media/*.png` を足した | 足さないと PNG が「一覧に無い」として止まる |
+
+**まだしていないこと（次の候補）**：6.0.0 を公開する（CI での公開の準備は §9）。
+
+### 10.3 表示名に検索語を足した（2026-12-19、運営者の決定）
+
+`displayName` を `verEve` → `verEve — Local History on every save` にした。表示名は Marketplace の検索の順位と一覧の見出しに強く効き、「verEve」だけでは何をするものか伝わらないため。
+
+- 変えたのは `displayName` だけ。設定の見出し（`contributes.configuration.title`）、コマンドの接頭辞（`verEve: `）、ステータスバー、アクティビティバーの名前は `verEve` のまま（エディタの中では短い名前のほうが読みやすい）。拡張機能の一覧（サイドバー）では長い表示名が出る。
+- 単体テスト `src/test/unit/manifestConsistency.test.ts` の期待値も合わせた。
+- 却下した案：`verEve (Local History)`（検索語として「on every save」が既存の「Local History」との違いを言えない）、表示名を変えず `keywords` だけに頼る（`keywords` は表示名ほど順位に効かない、と理解している。未確認）。
+
+### 10.4 ストアへのリンク（2026-12-20）
+
+- **訂正**：§10.2 の初版（2026-12-19）に「README・記事のどこにも Marketplace へのリンクが無い」と書いたが、誤り（`docs/` だけを検索して `articles/` を見ていなかった）。Zenn の記事 5 本（`articles/523b53216ae3b7.md`・`release2_0_0_branch.md`・`article-zenn-microgit-overlaygit.md`・`microgit-v5-kernel-overlay.md`・`microgit-save-bottleneck-was-the-test.md`）は、末尾ですでに Marketplace（`usudonsdev.microgit`）にリンクしている。うち 3 本は Open VSX にもリンクしている。記事は変えていない。Qiita に反映している記事（`qiita/items.json`）に verEve の記事は無い
+- 無かったのは `README.md` だけ。冒頭に「インストール」の節を足し、VS Code は Marketplace、Cursor・VSCodium などは Open VSX と分けて置いた
+- リンク先は、**今公開中の旧 ID `usudonsdev.microgit`** にした。`usudonsdev.vereve` はまだ公開していないので、リンクしてもページが無い。却下した案：新しい ID に先にリンクする（6.0.0 を公開するまで README のリンクが切れる）
+- **6.0.0 を公開したら**：README のリンクを `usudonsdev.vereve` に差し替え、節の注記を消す。記事のリンクは旧 ID のままでよい（旧拡張を非推奨にすると、Marketplace のページが移行先を案内するので切れない）

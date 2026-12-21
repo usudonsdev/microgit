@@ -1,5 +1,62 @@
 # verEve
 
+**Local history on every save.** verEve automatically keeps a snapshot of your workspace each time you save a file, so you can jump back to any earlier state with one click. Works in VS Code and Cursor.
+
+*日本語の説明は、英語の説明のあとにあります（「日本語」の見出し）。*
+
+## Why
+
+- You pressed `Ctrl+Z` a few times, typed something new, and the code you had before is gone
+- "The version from 20 minutes ago was better" — but you don't know how far back that is
+- You want to try a risky refactor without being afraid of breaking things
+
+verEve records the state at every save (`Ctrl+S` / `Cmd+S`). There is nothing else to do.
+
+## Separate from your Git history
+
+Snapshots are **not** commits. They are stored apart from your normal Git history and never show up in `git log`. Keep committing whenever you like, as you always do.
+
+Snapshots live in a `.microgit/` folder inside your workspace. verEve adds `.microgit/` to `.git/info/exclude` automatically so it stays out of your normal Git (your `.gitignore` is not changed).
+
+## Getting started
+
+1. Install the extension
+2. Open a folder that is a Git repository (if it isn't, run `git init` and make a first commit)
+3. Click `verEve: OFF` in the status bar to turn it on
+4. Edit and save as usual — every save is recorded
+
+The on/off state is remembered per folder (workspace).
+
+## Going back in time
+
+1. Open the verEve view (the clock icon in the Activity Bar), or run `verEve: Open Control Panel` from the Command Palette
+2. Pick the point you want to return to
+3. Your files are restored to that state
+
+If you edit and save after going back, recording continues as a new branch. **Nothing you went back from is lost** — you can return to it later. To see the history as a graph, use `verEve: Show Graph`.
+
+## Good to know
+
+- **One history per branch.** When you switch Git branches, verEve switches to that branch's history. Nothing is recorded on a detached HEAD
+- **Look only "between commits".** The control panel can narrow the list to the snapshots taken between two of your normal commits
+- **Share with another machine** (advanced): run `verEve: Publish Micro History` on one side, and `verEve: Fetch Micro History` after `git pull` on the other. Both machines need verEve. **Publishing uploads the contents of every recorded file to your origin (GitHub, etc.)**
+- **Files matched by `.gitignore` (such as `.env`) are not recorded**, and are not touched when you go back. To record them, set `vereve.recordIgnoredFiles` to `true` (not recommended if they contain secrets — sharing uploads them to origin)
+- **Changes made outside the editor are kept too** (terminal, AI agents, `git pull`, …): they are recorded first, on your next save or before going back
+- **Deletions and renames are not recorded.** Going back may bring a deleted file back with its content at that point
+- **Fast.** On most machines, recording finishes within 0.01 s of saving, in the background. To go back quickly, verEve stacks the per-save layers with the Linux kernel's OverlayFS (the *kernel* backend): on Linux it uses your own kernel without a VM, on Windows (x64) and Apple silicon Macs it runs a small bundled Linux VM. Nothing extra needs to be installed. Elsewhere, or when that isn't available, it automatically uses the *Node.js* backend, which gives the same result more slowly. `verEve: Overlay Status` shows which one is active; set `vereve.overlayBackend` to `nodejs` to never use the kernel backend
+
+## Moving from MicroGit (former name)
+
+verEve was previously called MicroGit and is published as a new extension. Your existing history keeps working. Uninstall (or disable) MicroGit first — verEve will not start recording while MicroGit is enabled. Settings (`microgit.*`) are copied to `vereve.*` on first launch; turn verEve on again from the status bar, and update any `microgit.*` command IDs in your `keybindings.json`.
+
+## Note
+
+verEve is a research prototype. Before using it on an important project, commit your work with Git as usual. Bundled third-party software and its licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+---
+
+# 日本語
+
 **verEve = versioning everything**（すべてをバージョン管理する）の略です。旧称は MicroGit です。
 
 **ファイルを保存するたびに、そのときの状態を自動で残しておく拡張機能です。** あとから、好きな時点の状態にボタン 1 つで戻せます。

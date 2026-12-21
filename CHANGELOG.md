@@ -25,6 +25,7 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - **Node.js 版でファイルを写すとき、Linux でファイルシステムが対応していれば、中身を写さずにクローン（reflink）で済ませるよう明示した**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`。過去のビューづくり・merge への層の重ね合わせ・ハードリンクできないときの複写・作業ツリーへの書き戻し）。実際の効果は小さい：btrfs では通常の複写（`copy_file_range`）がもともとクローンになっていた（実測）。macOS と Windows では libuv がこのフラグを使わないので変わらない。結果はどの環境でもふつうの複写と同じ。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)
 
 ### Added
+- **ストアのページ（Marketplace・Open VSX）向けの掲載情報**（2026-12-19）：ストア用のアイコン `media/vereve.png`（256×256。元は `assets/vereve-icon.svg`）、英語を先にした短い説明、検索用の `keywords`（`local history` など 12 個）、ストアの説明文（`README-marketplace.md`）の英語版（日本語の説明の前に置いた）。表示名を `verEve — Local History on every save` にした（検索語を後ろに足した。設定の見出しやコマンドの接頭辞は `verEve` のまま）。拡張機能の動きは変わらない。理由は [docs/release.md](docs/release.md) §10
 - **旧設定の引き継ぎ**：初回の起動で、旧 `microgit.*` の設定（グローバル・ワークスペース）を、同じ範囲の未設定の `vereve.*` へコピーし、一度だけ知らせる。旧キーは消さず、新キーの既存の値は上書きしない
 - **旧 MicroGit との共存対策**：旧 `usudonsdev.microgit` が有効だと、同じ shadow リポジトリへ二重に記録して競合するため、verEve は記録を始めず「旧 MicroGit が有効です。旧拡張を無効化またはアンインストールしてから再読み込みしてください」と警告する
 - `package.json` の contributes と、コード中のコマンド・設定・ビューの文字列が一致することを確かめる単体テスト

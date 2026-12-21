@@ -4,6 +4,13 @@
 
 保存と同時に裏で自動コミットを行う、タイムトラベル・超高頻度履歴管理ツールです。
 
+## インストール
+
+- **VS Code**：[VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=usudonsdev.microgit)
+- **Cursor・VSCodium など**：[Open VSX](https://open-vsx.org/extension/usudonsdev/microgit)
+
+> 今ストアに出ているのは、旧称 **MicroGit**（5.1.2、拡張 ID `usudonsdev.microgit`）です。verEve（6.0.0、`usudonsdev.vereve`）を公開したら、リンクを新しい拡張に差し替えます。
+
 ## 現段階のスコープ
 
 現時点では次のみをサポートします。
