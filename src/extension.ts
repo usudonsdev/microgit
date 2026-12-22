@@ -69,7 +69,8 @@ import { durabilityGitArgs, getDurability, setDurability } from './durability';
 import { PublishQueue } from './publishQueue';
 import { RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isTransientFileName } from './externalSave';
 import { buildPublishConfirmMessage } from './publishConfirm';
-import { BlobTooLargeError, registerStructuredDiff } from './diffCommand';
+import { BlobTooLargeError, computeSummary, DiffCommandDeps, registerStructuredDiff } from './diffCommand';
+import { DiffSummaries, savedPathOf, wantsSummary } from './diffSummaries';
 
 /** workspaceState のキー：verEve が有効か（真偽値） */
 const STATE_ENABLED = 'vereve.enabled';
@@ -323,14 +324,18 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     // 構造を理解した差分（vereve.showStructuredDiff、docs/structured-diff.md）
-    registerStructuredDiff(context, {
+    const diffDeps: DiffCommandDeps = {
         rootPath: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
         shadowPath: (root) => shadowWorkTreePath(root),
         git: (cwd, args) => runGitAsync(cwd, args),
         readBlob: (cwd, rev, rel) => readShadowBlob(cwd, rev, rel),
         writeBlob: (cwd, rev, rel, dest) => writeShadowBlobToFile(cwd, rev, rel, dest),
+        onComputed: (hash, d) => { diffSummariesFor(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath)?.set(hash, d.summary); },
         log: (m, l) => ExtensionLogger.log(m, l),
-    });
+    };
+    registerStructuredDiff(context, diffDeps);
+    structuredDiffDeps = diffDeps;
+    context.subscriptions.push({ dispose: () => { diffSummaries?.store.dispose(); diffSummaries = undefined; structuredDiffDeps = undefined; } });
 
     // VS Code の外で保存されたファイルの記録（vereve.externalSaves.*、docs/external-saves.md）。既定は無効
     configureExternalSaves(context);
@@ -546,6 +551,8 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('vereve.internal.lastSave', () => ({ processed: savesProcessed, head: lastSaveOutcome?.head })),
         // 保存の列の終わりを待ち、予約中の後片付けを今すぐ行う
         vscode.commands.registerCommand('vereve.internal.flushAfterSave', async () => { await saveChain; await flushAfterSaveRefresh(); }),
+        // 履歴の一覧に出す差分の要約（計算済みなら）
+        vscode.commands.registerCommand('vereve.internal.diffSummary', (hash: string) => diffSummaries?.store.get(hash)),
         // 保存ごとの段階の時間を返す。clear が真なら、返したあとで消す
         vscode.commands.registerCommand('vereve.internal.saveTimings', (clear?: boolean) => {
             const all = [...saveTimings.all];
@@ -618,6 +625,45 @@ function refreshUi(rootPath: string | undefined, options?: { force?: boolean }):
     return uiRefresher.request();
 }
 
+/** 差分の計算に渡す関数の組（activate で作る）。履歴の一覧の要約の計算にも使う */
+let structuredDiffDeps: DiffCommandDeps | undefined;
+/** 履歴の一覧の要約の置き場（ワークスペースごと） */
+let diffSummaries: { rootPath: string; store: DiffSummaries } | undefined;
+/** 要約を計算する履歴の件数（サイドバーに出る件数と同じ） */
+const SUMMARY_COMMITS = 30;
+
+/** rootPath の要約の置き場。設定 vereve.diff.summaryInHistory が false なら undefined */
+function diffSummariesFor(rootPath: string | undefined): DiffSummaries | undefined {
+    if (!rootPath || !structuredDiffDeps) { return undefined; }
+    if (!vscode.workspace.getConfiguration().get<boolean>('vereve.diff.summaryInHistory', true)) { return undefined; }
+    if (diffSummaries?.rootPath !== rootPath) {
+        diffSummaries?.store.dispose();
+        const deps = structuredDiffDeps;
+        diffSummaries = {
+            rootPath,
+            store: new DiffSummaries(path.join(rootPath, MICROGIT_ROOT_NAME, 'diff-cache', 'summaries.jsonl'), {
+                compute: (r) => computeSummary(deps, rootPath, r.hash, r.path),
+                busy: () => pendingSaveJobs > 0,
+                onReady: () => { void refreshUi(rootPath); },
+            }),
+        };
+    }
+    return diffSummaries.store;
+}
+
+/** 履歴に差分の要約を付け、まだ無いものの計算を頼む（画面が見えているときだけ呼ばれる。計算は保存が落ち着いてから） */
+function withDiffSummaries(rootPath: string, commits: VerEveUiSnapshot['commits']): VerEveUiSnapshot['commits'] {
+    const store = diffSummariesFor(rootPath);
+    if (!store) { return commits; }
+    const wanted: { hash: string; path: string }[] = [];
+    for (const c of commits.slice(0, SUMMARY_COMMITS)) {
+        const p = savedPathOf(c.subject);
+        if (p && wantsSummary(p)) { wanted.push({ hash: c.hash, path: p }); }
+    }
+    store.request(wanted);
+    return commits.map((c) => { const s = store.get(c.hash); return s ? { ...c, diffSummary: s } : c; });
+}
+
 /** ワークスペースが開かれていないときの画面の内容（記録なし・非アクティブ） */
 function emptyWorkspaceSnapshot(): VerEveUiSnapshot {
     return {
@@ -652,7 +698,7 @@ async function buildUiSnapshot(rootPath: string | undefined): Promise<VerEveUiSn
         // HEAD は 1 回だけ、ファイル（書き出し待ちならメモリ）から読む。rev-parse --verify HEAD と rev-parse HEAD の
         // 2 回の同期の起動をやめた（#67 の計測で各約 50 ms）。HEAD が無い（まだ記録が無い）ときは履歴も空
         currentHead = await readShadowHead(shadowRepoPath);
-        if (currentHead) { commits = await getMicroGraphData(shadowRepoPath); }
+        if (currentHead) { commits = withDiffSummaries(rootPath, await getMicroGraphData(shadowRepoPath)); }
     }
 
     const mainCommits = await getMainCommitLog(rootPath, 40);

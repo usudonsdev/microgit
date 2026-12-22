@@ -91,8 +91,8 @@ describe('コマンド', () => {
 });
 
 describe('設定キー', () => {
-    test('contributes.configuration のキーは 13 個で、すべて vereve.*', () => {
-        assert.strictEqual(settingKeys.length, 13);
+    test('contributes.configuration のキーは 14 個で、すべて vereve.*', () => {
+        assert.strictEqual(settingKeys.length, 14);
         for (const k of settingKeys) { assert.ok(k.startsWith('vereve.'), k); }
     });
 

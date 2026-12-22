@@ -196,6 +196,11 @@
           "minimum": 5,
           "description": "差分（verEve: Show Structured Diff）の計算の時間の上限（秒）。超えたら打ち切る。大きい動画では長くする"
         },
+        "vereve.diff.summaryInHistory": {
+          "type": "boolean",
+          "default": true,
+          "description": "サイドバーの履歴に、その保存で何が変わったかの要約（例：「売上：3 セル」）を出す。対象は Excel・CSV・Word・PowerPoint・PNG。サイドバーが見えているときだけ、保存が落ち着いてから別のプロセスで計算する"
+        },
         "vereve.kernel.memoryMb": {
           "type": "number",
           "default": 256,

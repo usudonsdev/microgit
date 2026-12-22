@@ -144,12 +144,30 @@ export const DIFF_HTML = `<!DOCTYPE html>
   function cellText(c) {
     if (!c) { return ''; }
     let s = c.v !== undefined ? c.v : '';
+    if (c.d) { s = c.d + '（' + s + '）'; }
     if (c.f) { s = '=' + c.f + (s !== '' ? '  → ' + s : ''); }
     if (c.style) { s += '  [' + c.style + ']'; }
     return s;
   }
 
+  const FEATURE = { conditionalFormat: '条件付き書式', validation: '入力規則', link: 'リンク', comment: 'コメント', chart: 'グラフ', image: '画像', shape: '図形', name: '名前の定義', setting: '設定' };
+  function renderFeatures(list, out) {
+    if (!list || !list.length) { return; }
+    const t = add(out, el('table'));
+    const hr = add(t, el('tr'));
+    ['種類', '場所', '変更', '前', '後'].forEach(function (x) { add(hr, el('th', '', x)); });
+    list.forEach(function (f) {
+      const tr = add(t, el('tr'));
+      add(tr, el('td', '', FEATURE[f.kind] || f.kind));
+      add(tr, el('td', 'mono', f.oldWhere ? f.oldWhere + ' → ' + f.where : f.where));
+      add(tr, el('td', f.status === 'added' ? 'ins' : f.status === 'deleted' ? 'del' : 'mod', (STATUS[f.status] || f.status) + (f.note ? '（' + f.note + '）' : '')));
+      add(tr, el('td', 'mono', f.old || ''));
+      add(tr, el('td', 'mono', f.new || ''));
+    });
+  }
+
   function renderTable(d, out) {
+    if (d.features && d.features.length) { add(out, el('h2', '', 'ブック全体')); renderFeatures(d.features, out); }
     (d.sheets || []).forEach(function (s) {
       const h = add(out, el('h2'));
       h.appendChild(document.createTextNode('シート：' + s.name + ' '));
@@ -164,7 +182,8 @@ export const DIFF_HTML = `<!DOCTYPE html>
       if (s.mergesAdded) { ops.push('結合を追加：' + s.mergesAdded.join(', ')); }
       if (s.mergesRemoved) { ops.push('結合を解除：' + s.mergesRemoved.join(', ')); }
       ops.forEach(function (t) { add(out, el('div', '', t)); });
-      if (s.status === 'unchanged') { add(out, el('div', 'collapsed', '変わったセルはない')); return; }
+      if (s.status === 'unchanged') { add(out, el('div', 'collapsed', '変わったところはない')); return; }
+      renderFeatures(s.features, out);
       if (!s.cells || !s.cells.length) { return; }
       const t = add(out, el('table'));
       const hr = add(t, el('tr'));
@@ -189,11 +208,12 @@ export const DIFF_HTML = `<!DOCTYPE html>
       const kind = BLOCK_KIND[b.blockKind] || '';
       if (b.type === 'equal') { div.textContent = '… 変わらない段落 ' + (b.count || 0) + ' 個 …'; return; }
       const label = { insert: '追加', delete: '削除', modify: '変更', format: '書式だけ変更' }[b.type] || b.type;
-      add(div, el('span', 'chip', label + (kind ? '・' + kind : '')));
+      add(div, el('span', 'chip', label + (b.location ? '・' + b.location : kind ? '・' + kind : '')));
       if (b.type === 'modify' && b.inline) { inline(div, b.inline); }
       else if (b.type === 'insert') { add(div, el('span', 'ins', b.newText || '')); }
       else if (b.type === 'delete') { add(div, el('span', 'del', b.oldText || '')); }
       else { div.appendChild(document.createTextNode(b.newText || b.oldText || '')); }
+      if (b.revisions) { add(div, el('span', 'muted', '  変更履歴：' + b.revisions.join('、'))); }
     });
   }
 
@@ -208,10 +228,11 @@ export const DIFF_HTML = `<!DOCTYPE html>
       h.appendChild(chip(s.status));
       if (s.status === 'moved' && s.oldIndex !== undefined) { h.appendChild(document.createTextNode(' 旧 ' + (s.oldIndex + 1) + ' 番目から')); }
       if (s.title) { add(card, el('div', 'muted', 'タイトル：' + s.title)); }
+      if (s.aspects) { add(card, el('div', '', '変わったところ：' + s.aspects.join('・'))); }
       (s.shapes || []).forEach(function (sh) {
         if (sh.status === 'unchanged' && !sh.moved) { return; }
         const row = add(card, el('div', 'block b-' + (sh.status === 'added' ? 'insert' : sh.status === 'deleted' ? 'delete' : 'modify')));
-        add(row, el('span', 'chip', (STATUS[sh.status] || sh.status) + (sh.moved ? '・位置' : '') + '：' + sh.name));
+        add(row, el('span', 'chip', (STATUS[sh.status] || sh.status) + (sh.moved ? '・位置や大きさ' : '') + (sh.formatAspects ? '・' + sh.formatAspects.join('・') : '') + '：' + sh.name));
         if (sh.inline) { inline(row, sh.inline); }
         else if (sh.status === 'added') { add(row, el('span', 'ins', sh.newText || '')); }
         else if (sh.status === 'deleted') { add(row, el('span', 'del', sh.oldText || '')); }
@@ -314,8 +335,12 @@ export const DIFF_HTML = `<!DOCTYPE html>
     else if (d.kind === 'binary') { add(out, el('div', 'muted', '大きさ：' + (d.oldSize === undefined ? '-' : d.oldSize) + ' → ' + (d.newSize === undefined ? '-' : d.newSize) + ' バイト')); }
     if (d.otherParts && d.otherParts.length) {
       add(root, el('h2', '', 'その他の部品（中身は解釈していない）'));
+      // テーマやレイアウトは数十個まとめて変わることがあるので、多いときは畳む
+      const many = d.otherParts.length > 5;
+      const box = add(root, document.createElement(many ? 'details' : 'div'));
+      if (many) { add(box, el('summary', '', d.otherParts.length + ' 個')); }
       d.otherParts.forEach(function (p) {
-        const row = add(root, el('div', 'mono'));
+        const row = add(box, el('div', 'mono'));
         row.appendChild(chip(p.status));
         row.appendChild(document.createTextNode(p.name));
       });

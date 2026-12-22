@@ -9,12 +9,16 @@
  * - 共有の式（t="shared"）は、セルごとの式に展開してから比べる
  * - 書式は番号ではなく、参照先の中身（数値の書式・フォント・塗りつぶし・罫線・配置）で比べる
  * シートの XML は大きくなりうるので、DOM にせず正規表現で走査する（セル・行・結合セルだけ）。
- * 解釈しない部品（グラフ・ピボット・条件付き書式・マクロなど）は otherParts に「変わった」とだけ出す。
+ * セル以外の部分（条件付き書式・入力規則・名前の定義・グラフ・コメントなど）は xlsxFeatures.ts。
+ * 他のシートへの参照を含む式は、そのシートの行・列の挿入と削除・改名に合わせて参照を移してから比べる（2 周目。prepareForeignRefs）。
+ * 解釈しない部品（ピボット・マクロなど）は otherParts に「変わった」とだけ出す。
  */
 import { otherPartChanges, looksLikeZip, ZipReader } from './zip';
-import { childrenNamed, decodeEntities, firstChild, parseRels, parseXml, serialize, textContent, XmlElement, localName, isElement } from './xml';
-import { cellKey, diffGrids, Grid, shiftFormula, parseA1 } from './table';
-import { CellSnapshot, DiffContext, DiffDriver, DiffInput, DiffLimitError, DiffFormatError, SheetDiff, TableDiff, baseOf, extOf } from './types';
+import { childrenNamed, decodeEntities, firstChild, parseRels, parseXml, textContent, XmlElement, localName, isElement } from './xml';
+import { alignGrids, cellKey, colName, diffGrids, Grid, GridAlignment, plainSheetQuotes, setComparisonFormula, shiftFormula, parseA1 } from './table';
+import { alignmentText, borderText, boolAttr, dateKind, DateKind, fillText, fontText, normNumFmt, protectionText, serialToText } from './xlsxFormat';
+import { compareItems, featureParts, nameItems, sheetItems } from './xlsxFeatures';
+import { CellSnapshot, DiffContext, DiffDriver, DiffInput, DiffLimitError, DiffFormatError, FeatureChange, SheetDiff, TableDiff, baseOf, extOf } from './types';
 
 interface SheetInfo { name: string; sheetId: string; part: string; index: number; state?: string }
 
@@ -25,8 +29,19 @@ interface Book {
     styleSigs: string[];
     styleAspects: Map<string, Record<string, string>>;
     numFmts: string[];
+    /** 書式の番号 → 日付・時刻の書式ならその種類 */
+    dateKinds: (DateKind | undefined)[];
+    date1904: boolean;
     shared: string[];
+    /** 条件付き書式の見た目（styles.xml の dxfs） */
+    dxfs: XmlElement[];
+    wb: XmlElement;
 }
+
+/** シート 1 枚。tail は XML のうちセルの部分を除いた残り */
+interface SheetData { grid: Grid; tail: string; hiddenRows: number[] }
+
+function emptySheet(): SheetData { return { grid: { rows: 0, cols: 0, cells: new Map(), merges: [] }, tail: '', hiddenRows: [] }; }
 
 const BUILTIN_NUMFMT: Record<number, string> = {
     0: 'General', 1: '0', 2: '0.00', 3: '#,##0', 4: '#,##0.00', 9: '0%', 10: '0.00%', 11: '0.00E+00', 12: '# ?/?', 13: '# ??/??',
@@ -59,7 +74,11 @@ function readBook(buf: Buffer, ctx: DiffContext): Book {
         if (!rel || rel.external || !/worksheet$/.test(rel.type)) { continue; } // グラフシートなどは otherParts へ
         sheets.push({ name: s.attrs.name ?? '', sheetId: s.attrs.sheetId ?? '', part: rel.target, index: sheets.length, state: s.attrs.state });
         known.add(rel.target);
+        for (const x of featureParts(zip, rel.target)) { known.add(x); }
     }
+    for (const r of rels.values()) { if (/\/calcChain$/.test(r.type)) { known.add(r.target); } } // 計算の順の覚え書き。中身から作り直される
+    const wbPr = firstChild(wb, 'workbookPr');
+    const date1904 = boolAttr(wbPr?.attrs.date1904);
 
     // 共有文字列（ふりがな rPh は外す）
     const shared: string[] = [];
@@ -78,6 +97,7 @@ function readBook(buf: Buffer, ctx: DiffContext): Book {
     const styleSigs: string[] = [];
     const styleAspects = new Map<string, Record<string, string>>();
     const numFmts: string[] = [];
+    const dxfs: XmlElement[] = [];
     for (const r of rels.values()) {
         if (!/styles$/.test(r.type)) { continue; }
         known.add(r.target);
@@ -89,15 +109,17 @@ function readBook(buf: Buffer, ctx: DiffContext): Book {
         for (const f of nf ? childrenNamed(nf, 'numFmt') : []) { custom.set(Number(f.attrs.numFmtId), f.attrs.formatCode ?? ''); }
         const list = (parent: string, child: string) => {
             const p = firstChild(st, parent);
-            return p ? childrenNamed(p, child).map((e) => serialize(e)) : [];
+            return p ? childrenNamed(p, child) : [];
         };
-        const fonts = list('fonts', 'font');
-        const fills = list('fills', 'fill');
-        const borders = list('borders', 'border');
+        // 同じ見た目なら同じ文字列になる形にしてから比べる（xlsxFormat.ts。保存のたびに変わる書き方の違いを変更にしない）
+        const fonts = list('fonts', 'font').map(fontText);
+        const fills = list('fills', 'fill').map((e) => fillText(e));
+        const borders = list('borders', 'border').map(borderText);
+        dxfs.push(...list('dxfs', 'dxf'));
         const xfs = firstChild(st, 'cellXfs');
         for (const xf of xfs ? childrenNamed(xfs, 'xf') : []) {
             const id = Number(xf.attrs.numFmtId ?? 0);
-            const fmt = custom.get(id) ?? BUILTIN_NUMFMT[id] ?? `#${id}`;
+            const fmt = normNumFmt(custom.get(id) ?? BUILTIN_NUMFMT[id] ?? `#${id}`);
             const align = firstChild(xf, 'alignment');
             const prot = firstChild(xf, 'protection');
             const aspects: Record<string, string> = {
@@ -105,8 +127,8 @@ function readBook(buf: Buffer, ctx: DiffContext): Book {
                 'フォント': fonts[Number(xf.attrs.fontId ?? 0)] ?? '',
                 '塗りつぶし': fills[Number(xf.attrs.fillId ?? 0)] ?? '',
                 '罫線': borders[Number(xf.attrs.borderId ?? 0)] ?? '',
-                '配置': align ? serialize(align) : '',
-                '保護': prot ? serialize(prot) : '',
+                '配置': alignmentText(align),
+                '保護': protectionText(prot),
             };
             const sig = JSON.stringify(aspects);
             styleSigs.push(sig);
@@ -114,7 +136,7 @@ function readBook(buf: Buffer, ctx: DiffContext): Book {
             styleAspects.set(sig, aspects);
         }
     }
-    return { zip, sheets, known, styleSigs, styleAspects, numFmts, shared };
+    return { zip, sheets, known, styleSigs, styleAspects, numFmts, dateKinds: numFmts.map(dateKind), date1904, shared, dxfs, wb };
 }
 
 function siText(si: XmlElement): string {
@@ -164,7 +186,7 @@ function attr(s: string, name: string): string | undefined {
 }
 
 /** シートの XML を表にする */
-function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: number }, sheetName?: string): Grid {
+function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: number }, sheetName?: string): SheetData {
     const xml = book.zip.readText(part) ?? '';
     const cells = new Map<number, CellSnapshot>();
     const styleSig = new Map<number, string>();
@@ -174,9 +196,12 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
     let rowNo = 0;
     const sd = /<(?:\w+:)?sheetData\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?sheetData>)/.exec(xml);
     const data = sd?.[1] ?? '';
+    const tail = sd ? xml.slice(0, sd.index) + xml.slice(sd.index + sd[0].length) : xml;
+    const hiddenRows: number[] = [];
     for (const [rowAttrs, body] of scanElements(data, 'row')) {
         const rAttr = attr(rowAttrs, 'r');
         rowNo = rAttr ? parseInt(rAttr, 10) : rowNo + 1;
+        if (boolAttr(attr(rowAttrs, 'hidden'))) { hiddenRows.push(rowNo); }
         let colNo = 0;
         for (const [cellAttrs, inner] of scanElements(body, 'c')) {
             const cm = [undefined, cellAttrs, inner] as const;
@@ -234,6 +259,8 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
                 const fmt = book.numFmts[si];
                 if (sig) { styleSig.set(cellKey(r, c), sig); }
                 if (fmt && fmt !== 'General') { snap.style = fmt; }
+                const dk = book.dateKinds[si];
+                if (dk && t === 'n' && snap.v) { const d = serialToText(snap.v, dk, book.date1904); if (d) { snap.d = d; } }
             }
             const empty = (snap.v === undefined || snap.v === '') && !snap.f;
             if (!empty || s !== undefined) {
@@ -253,8 +280,8 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
     const merges: string[] = [];
     RE_MERGE.lastIndex = 0;
     let mm: RegExpExecArray | null;
-    while ((mm = RE_MERGE.exec(xml))) { merges.push(mm[1]); }
-    return {
+    while ((mm = RE_MERGE.exec(tail))) { merges.push(mm[1]); }
+    const grid: Grid = {
         rows,
         cols,
         cells,
@@ -263,13 +290,92 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
         merges,
         sheetName,
     };
+    return { grid, tail, hiddenRows };
 }
 
-function emptyGrid(): Grid { return { rows: 0, cols: 0, cells: new Map(), merges: [] }; }
+/** 対応づけたシートの組と、読んだ中身 */
+interface SheetPair { o?: SheetInfo; n?: SheetInfo; os: SheetData; ns: SheetData; al: GridAlignment }
+
+/**
+ * 他のシートを参照する式の準備。行・列の挿入や削除・改名のあったシートへの参照を、新の番地と名前に移した式を、比べる用に持たせる
+ * （売上!B5 は、売上に行を挿入すると Excel が 売上!B6 に書き換える。利用者の変更ではない）。
+ * 式の指紋が変わるので、その式のあるシートは行・列の対応づけをやり直す。戻り値は、任意の式の「他のシートへの参照」を移す関数
+ */
+function prepareForeignRefs(pairs: SheetPair[]): (f: string, self?: SheetPair) => string {
+    const moved = pairs.filter((p) => p.o && p.n && (p.al.shifted || p.o.name !== p.n.name));
+    // 対応づけをやり直すと al が入れ替わるので、最初の対応づけを使い続ける（やり直しても行・列の挿入の数は変わらない）
+    const maps = moved.map((p) => ({ p, al: p.al, name: p.o!.name, rename: p.o!.name !== p.n!.name ? p.n!.name : undefined }));
+    const foreign = (f: string, self?: SheetPair): string => {
+        if (!f.includes('!')) { return f; }
+        let s = f;
+        for (const m of maps) {
+            if (m.p !== self) { s = m.al.mapFormula(s, { sheetName: m.name, renameSheet: m.rename, qualifiedOnly: true }); }
+        }
+        return s;
+    };
+    if (maps.length === 0) { return foreign; }
+    for (const p of pairs) {
+        if (!p.o || !p.n) { continue; }
+        let touched = false;
+        for (const c of p.os.grid.cells.values()) {
+            if (!c.f || !c.f.includes('!')) { continue; }
+            const f = foreign(c.f, p);
+            if (f !== c.f) { setComparisonFormula(c, f); touched = true; }
+        }
+        if (touched) { p.al = alignGrids(p.os.grid, p.ns.grid); }
+    }
+    return foreign;
+}
+
+/** 列の幅と、非表示の行・列。行・列の挿入があるときは番号がずれるので比べない（呼ぶ側） */
+function layoutItems(s: SheetData): { widths: string; hidden: string } {
+    const widths: string[] = [];
+    const hidden: string[] = [];
+    const cols = /<(?:\w+:)?cols\b[^>]*>([\s\S]*?)<\/(?:\w+:)?cols>/.exec(s.tail)?.[1] ?? '';
+    for (const [a] of scanElements(cols, 'col')) {
+        const min = Number(attr(a, 'min'));
+        const max = Number(attr(a, 'max'));
+        if (!(min >= 1 && max >= min && max <= MAX_COLS)) { continue; }
+        const range = min === max ? colName(min) : `${colName(min)}:${colName(max)}`;
+        if (boolAttr(attr(a, 'hidden'))) { hidden.push(`${range} 列`); }
+        const w = Number(attr(a, 'width'));
+        if (boolAttr(attr(a, 'customWidth')) && Number.isFinite(w)) { widths.push(`${range}=${Math.round(w)}`); }
+    }
+    if (s.hiddenRows.length) { hidden.push(`${rangesOf(s.hiddenRows)} 行`); }
+    return { widths: widths.join('、'), hidden: hidden.join('、') };
+}
+
+/** 番号の列を 3〜5、8 の形に */
+function rangesOf(nums: number[]): string {
+    const out: string[] = [];
+    for (let i = 0; i < nums.length;) {
+        let j = i;
+        while (j + 1 < nums.length && nums[j + 1] === nums[j] + 1) { j++; }
+        out.push(i === j ? String(nums[i]) : `${nums[i]}〜${nums[j]}`);
+        i = j + 1;
+    }
+    return out.join('、');
+}
+
+/** セル以外の部分の差分 */
+function sheetFeatures(p: SheetPair, oldBook: Book, newBook: Book, foreign: (f: string, self?: SheetPair) => string, warnings: string[]): FeatureChange[] {
+    if (!p.o || !p.n) { return []; }
+    const mapOld = (f: string) => foreign(p.al.mapFormula(f, { sheetName: p.o!.name, renameSheet: p.o!.name !== p.n!.name ? p.n!.name : undefined }), p);
+    const items = (book: Book, info: SheetInfo, s: SheetData, map: (f: string) => string) => {
+        const list = sheetItems(s.tail, book.zip, info.part, book.dxfs, map, warnings);
+        if (!p.al.shifted) {
+            const l = layoutItems(s);
+            if (l.widths) { list.push({ kind: 'setting', where: '列の幅', text: l.widths, sig: l.widths }); }
+            if (l.hidden) { list.push({ kind: 'setting', where: '非表示の行・列', text: l.hidden, sig: l.hidden }); }
+        }
+        return list;
+    };
+    return compareItems(items(oldBook, p.o, p.os, (f) => plainSheetQuotes(mapOld(f))), items(newBook, p.n, p.ns, plainSheetQuotes));
+}
 
 export const xlsxDriver: DiffDriver = {
     id: 'xlsx',
-    version: 1,
+    version: 2,
     label: 'Excel ブック',
     matches: (path, head) => ['xlsx', 'xlsm', 'xltx', 'xltm'].includes(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<TableDiff> {
@@ -295,15 +401,24 @@ export const xlsxDriver: DiffDriver = {
 
         const sheets: SheetDiff[] = [];
         let truncated = false;
-        for (const { o, n } of pairs) {
-            const og = o && oldBook ? readSheet(oldBook, o.part, ctx, budget, o.name) : emptyGrid();
-            const ng = n && newBook ? readSheet(newBook, n.part, ctx, budget, n.name) : emptyGrid();
-            const d = diffGrids(og, ng, Math.max(0, remaining), n?.name ?? o?.name, o?.name);
-            remaining -= d.cells.length;
+        const warnings: string[] = [];
+        const full: SheetPair[] = pairs.map(({ o, n }) => {
+            const os = o && oldBook ? readSheet(oldBook, o.part, ctx, budget, o.name) : emptySheet();
+            const ns = n && newBook ? readSheet(newBook, n.part, ctx, budget, n.name) : emptySheet();
+            return { o, n, os, ns, al: alignGrids(os.grid, ns.grid) };
+        });
+        const foreign = prepareForeignRefs(full);
+        for (const p of full) {
+            const { o, n } = p;
+            const d = diffGrids(p.os.grid, p.ns.grid, Math.max(0, remaining), n?.name ?? o?.name, o?.name, p.al);
+            const allFeatures = oldBook && newBook ? sheetFeatures(p, oldBook, newBook, foreign, warnings) : [];
+            const features = allFeatures.slice(0, Math.max(0, remaining - d.cells.length));
+            if (features.length < allFeatures.length) { truncated = true; }
+            remaining -= d.cells.length + features.length;
             if (d.truncated) { truncated = true; }
             const status: SheetDiff['status'] = !o ? 'added' : !n ? 'deleted'
                 : o.name !== n.name ? 'renamed'
-                : d.changed || o.index !== n.index ? 'modified' : 'unchanged';
+                : d.changed || features.length > 0 || o.index !== n.index ? 'modified' : 'unchanged';
             const { changed: _changed, ...rest } = d;
             sheets.push({
                 name: n?.name ?? o!.name,
@@ -312,6 +427,7 @@ export const xlsxDriver: DiffDriver = {
                 oldIndex: o?.index,
                 newIndex: n?.index,
                 ...rest,
+                features: features.length ? features : undefined,
                 // 追加・削除されたシートは、行の挿入・削除として出さない（シートごとの追加・削除で足りる）
                 rowOps: !o || !n ? [] : rest.rowOps,
                 colOps: !o || !n ? [] : rest.colOps,
@@ -320,18 +436,32 @@ export const xlsxDriver: DiffDriver = {
 
         const otherParts = otherPartChanges(oldBook?.zip, newBook?.zip, (name) =>
             (oldBook?.known.has(name) ?? false) || (newBook?.known.has(name) ?? false) || /^docProps\//.test(name));
+        // 名前の定義（ブック全体）
+        const names = (b: Book | undefined) => b?.sheets.map((s) => s.name) ?? [];
+        const renamed = (name: string) => full.find((p) => p.o?.name === name && p.n)?.n?.name ?? name;
+        const features = oldBook && newBook
+            ? compareItems(nameItems(oldBook.wb, names(oldBook), (f) => plainSheetQuotes(foreign(f)), renamed), nameItems(newBook.wb, names(newBook), plainSheetQuotes, (s) => s)).slice(0, ctx.limits.maxChanges)
+            : [];
         const changedSheets = sheets.filter((s) => s.status !== 'unchanged');
-        const summary = summarize(base.status, sheets, otherParts.length);
-        const status = base.status === 'modified' && changedSheets.length === 0 && otherParts.length === 0 ? 'unchanged' : base.status;
-        const warnings: string[] = [];
+        const summary = summarize(base.status, sheets, features, otherParts.length);
+        const status = base.status === 'modified' && changedSheets.length === 0 && features.length === 0 && otherParts.length === 0 ? 'unchanged' : base.status;
         if (truncated) { warnings.push(`変更が多いので、最初の ${ctx.limits.maxChanges} 件だけ表示している`); }
         const hidden = [...oldSheets, ...newSheets].filter((s) => s.state && s.state !== 'visible');
         if (hidden.length) { warnings.push(`非表示のシートがある：${[...new Set(hidden.map((s) => s.name))].join('、')}`); }
-        return { ...base, kind: 'table', status, summary, sheets, otherParts: otherParts.length ? otherParts : undefined, warnings, truncated: truncated || undefined };
+        return { ...base, kind: 'table', status, summary, sheets, features: features.length ? features : undefined, otherParts: otherParts.length ? otherParts : undefined, warnings, truncated: truncated || undefined };
     },
 };
 
-function summarize(status: TableDiff['status'], sheets: SheetDiff[], others: number): string {
+const FEATURE_NAMES: Record<FeatureChange['kind'], string> = {
+    conditionalFormat: '条件付き書式', validation: '入力規則', link: 'リンク', comment: 'コメント', chart: 'グラフ', image: '画像', shape: '図形', name: '名前の定義', setting: 'シートの設定',
+};
+
+function featureSummary(features: readonly FeatureChange[]): string[] {
+    const kinds = [...new Set(features.map((f) => f.kind))];
+    return kinds.map((k) => `${FEATURE_NAMES[k]} ${features.filter((f) => f.kind === k).length} 件`);
+}
+
+function summarize(status: TableDiff['status'], sheets: SheetDiff[], bookFeatures: FeatureChange[], others: number): string {
     if (status === 'added') { return `追加（シート ${sheets.length} 枚）`; }
     if (status === 'deleted') { return `削除（シート ${sheets.length} 枚）`; }
     const parts: string[] = [];
@@ -353,8 +483,10 @@ function summarize(status: TableDiff['status'], sheets: SheetDiff[], others: num
         const edits = s.cells.filter((c) => !inAxis(c) || (c.oldRef && c.newRef)).length;
         if (edits) { bits.push(`${edits}${s.truncated ? ' 以上の' : ' '}セル`); }
         if (s.mergesAdded?.length || s.mergesRemoved?.length) { bits.push('結合セルを変更'); }
+        bits.push(...featureSummary(s.features ?? []));
         if (bits.length) { parts.push(`${s.name}：${bits.join('、')}`); }
     }
+    parts.push(...featureSummary(bookFeatures));
     if (others) { parts.push(`その他の部品 ${others} 個`); }
     return parts.length ? parts.join(' / ') : '変更なし（値・式・書式は同じ）';
 }
@@ -362,5 +494,5 @@ function summarize(status: TableDiff['status'], sheets: SheetDiff[], others: num
 /** テスト用：シート 1 枚を表にして返す */
 export function readSheetForTest(buf: Buffer, ctx: DiffContext, index = 0): Grid {
     const book = readBook(buf, ctx);
-    return readSheet(book, book.sheets[index].part, ctx, { cells: ctx.limits.maxCells });
+    return readSheet(book, book.sheets[index].part, ctx, { cells: ctx.limits.maxCells }).grid;
 }

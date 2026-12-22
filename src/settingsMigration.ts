@@ -34,6 +34,7 @@ export const SETTINGS_ADDED_AFTER_RENAME = [
     'externalSaves.maxFileSizeMb',
     'diff.ffmpegPath',
     'diff.timeoutSeconds',
+    'diff.summaryInHistory',
     'recordIgnoredFiles',
 ] as const;
 

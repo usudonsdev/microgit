@@ -18,6 +18,8 @@ export interface GraphCommit {
     tags: string[];
     subject: string;
     timestamp: string;
+    /** その保存で何が変わったかの要約（例：売上：3 セル）。形式を理解できるファイルで、計算済みのときだけ */
+    diffSummary?: string;
     /** 作成時のメインリポジトリ HEAD（Main-Head trailer） */
     mainHead?: string;
 }
@@ -365,6 +367,7 @@ function getSidebarHtml(): string {
   .item.active { border-color: var(--active); background: rgba(63, 185, 80, 0.08); }
   .item-compact { display: flex; justify-content: space-between; gap: 8px; }
   .item-label { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .item-summary { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .item-time { color: var(--muted); font-size: 11px; white-space: nowrap; flex-shrink: 0; }
   .empty { color: var(--muted); font-size: 12px; }
   .filter-row { margin-bottom: 8px; }
@@ -521,6 +524,7 @@ function getSidebarHtml(): string {
         'time: ' + (c.timestamp || '-'),
         'main-head: ' + (c.mainHead ? short(c.mainHead) : '(none)'),
       ];
+      if (c.diffSummary) { lines.push('changes: ' + c.diffSummary); }
       if (isAiCommit(c)) {
         lines.push('source: AI agent');
       }
@@ -591,6 +595,12 @@ function getSidebarHtml(): string {
           '</div>';
         btn.querySelector('.item-label').textContent = compactDisplay(c);
         btn.querySelector('.item-time').textContent = shortTime(c.timestamp);
+        if (c.diffSummary) {
+          const sum = document.createElement('div');
+          sum.className = 'item-summary';
+          sum.textContent = c.diffSummary;
+          btn.appendChild(sum);
+        }
         btn.onmouseenter = () => showTip(sidebarTip, commitDetailText(c), btn);
         btn.onmouseleave = () => hideTip(sidebarTip);
         btn.onclick = () => vscode.postMessage({ command: 'jumpToCommit', hash: c.hash });

@@ -65,6 +65,24 @@ describe('動画の差分', { skip: has ? false : 'ffmpeg が無い' }, () => {
 });
 
 describe('列の対応づけ（alignSequences）', () => {
+    /** 動きの少ない動画の代わり：値がゆっくり動き、ときどき前と同じ値に戻る列。3 以内なら「同じ」 */
+    const slow = (k: number) => 50 + 40 * Math.sin(k / 37) + 30 * Math.sin(k / 211);
+    const near = (a: number[], b: number[]) => (i: number, j: number) => Math.abs(a[i] - b[j]) <= 3;
+    const align = (a: number[], b: number[]) => alignSequences(a.length, b.length, near(a, b), 300, 5).filter((s) => s.type !== 'equal');
+    it('似た場面が別の時刻にあっても、途中の差し替えは 1 か所だけ', () => {
+        const a = Array.from({ length: 6000 }, (_, k) => slow(k));
+        const b = a.map((v, k) => (k >= 2000 && k < 2090 ? 500 : v));
+        assert.deepEqual(align(a, b), [{ type: 'modified', a0: 2000, a1: 2090, b0: 2000, b1: 2090 }]);
+    });
+    it('同じ列の途中への挿入と、止まった場面の途中への挿入は「追加」', () => {
+        const a = Array.from({ length: 3000 }, (_, k) => slow(k));
+        const b = [...a.slice(0, 1000), ...Array(60).fill(500), ...a.slice(1000)];
+        assert.deepEqual(align(a, b), [{ type: 'inserted', a0: 1000, a1: 1000, b0: 1000, b1: 1060 }]);
+        const still = Array(500).fill(7);
+        const [seg, ...rest] = align(still, [...still.slice(0, 200), ...Array(30).fill(500), ...still.slice(200)]);
+        assert.equal(rest.length, 0);
+        assert.deepEqual([seg.type, seg.b0, seg.b1], ['inserted', 200, 230]);
+    });
     it('途中の削除と挿入を見つける', () => {
         const a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
         const b = [1, 2, 3, 6, 7, 8, 99, 98, 9, 10];

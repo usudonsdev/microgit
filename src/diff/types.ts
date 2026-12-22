@@ -135,6 +135,8 @@ export interface PartChange {
 export interface CellSnapshot {
     v?: string;
     f?: string;
+    /** 日付・時刻の書式のセルの、読める形（例：2026-01-05）。比べるのは v */
+    d?: string;
     /** n 数値 / s 文字列 / b 真偽 / e エラー / d 日付 / str 式の文字列結果 */
     t?: string;
     style?: string;
@@ -163,6 +165,22 @@ export interface AxisOp {
     count: number;
 }
 
+/** セル以外の部分の種類 */
+export type FeatureKind = 'conditionalFormat' | 'validation' | 'link' | 'comment' | 'chart' | 'image' | 'shape' | 'name' | 'setting';
+
+/** セル以外の部分（条件付き書式・入力規則・名前の定義・グラフなど）の変更 */
+export interface FeatureChange {
+    kind: FeatureKind;
+    status: 'added' | 'deleted' | 'modified';
+    /** 場所（新版の範囲・名前・「グラフ 1」など） */
+    where: string;
+    /** 場所が変わったとき、旧の場所（新版の番地に移したもの） */
+    oldWhere?: string;
+    old?: string;
+    new?: string;
+    note?: string;
+}
+
 export interface SheetDiff {
     name: string;
     /** 名前を変えたとき、旧の名前 */
@@ -177,6 +195,8 @@ export interface SheetDiff {
     /** 結合セルの範囲の追加・削除 */
     mergesAdded?: string[];
     mergesRemoved?: string[];
+    /** 条件付き書式・入力規則・コメント・グラフなど、セル以外の変更 */
+    features?: FeatureChange[];
     /** 新版の大きさ（表示用） */
     newRows?: number;
     newCols?: number;
@@ -186,6 +206,8 @@ export interface SheetDiff {
 export interface TableDiff extends DiffBase {
     kind: 'table';
     sheets: SheetDiff[];
+    /** ブック全体の変更（名前の定義） */
+    features?: FeatureChange[];
 }
 
 // ---------- 文書（docx） ----------
@@ -207,6 +229,10 @@ export interface BlockChange {
     count?: number;
     /** 段落の種類（見出し・表のセル・本文など） */
     blockKind?: string;
+    /** 表のセルの場所（新版。例：表 1 の 2 行 3 列） */
+    location?: string;
+    /** 変更履歴（Word の「変更履歴の記録」）の入っている段落の、記録した人（例：山田（挿入）） */
+    revisions?: string[];
 }
 
 export interface DocumentDiff extends DiffBase {
@@ -224,6 +250,8 @@ export interface ShapeChange {
     inline?: InlinePart[];
     /** 位置・大きさが変わった */
     moved?: boolean;
+    /** 変わった書式（塗りつぶし・線・文字の書式など） */
+    formatAspects?: string[];
 }
 
 export interface SlideChange {
@@ -233,6 +261,8 @@ export interface SlideChange {
     /** スライドのタイトル（あれば） */
     title?: string;
     shapes: ShapeChange[];
+    /** スライド全体の変更（背景・アニメーションなど） */
+    aspects?: string[];
     /** スライドのノート */
     notesChange?: { oldText?: string; newText?: string; inline?: InlinePart[] };
 }

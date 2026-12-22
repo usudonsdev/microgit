@@ -208,6 +208,8 @@ suite('verEve Overlay backend (save → jump)', function () {
             assert.ok(sd, '差分の結果が無い');
             assert.strictEqual(sd.kind, 'table');
             assert.match(sd.summary, /1 行追加、1 セル変更/);
+            // 履歴の一覧に出す要約にも入る
+            assert.strictEqual(await vscode.commands.executeCommand('vereve.internal.diffSummary', c2), sd.summary);
 
             // 4. エディタで保存したファイルは、監視の通知で二重に記録しない
             await editAndSave('ext/note.txt', 'editor save\n');

@@ -38,6 +38,11 @@ const AUDIO_RATE = 8000;
 
 // ---------- 列の対応づけ ----------
 
+/** 同期点とみなすのに要る、その先の同じコマの割合 */
+const MIN_AGREE = 0.6;
+/** 1 回の探索で、同期点の先を確かめる回数の上限 */
+const MAX_SYNC_CHECKS = 400;
+
 export interface AlignSeg {
     type: 'equal' | 'modified' | 'inserted' | 'deleted';
     /** 旧の列の [a0, a1)、新の列の [b0, b1)。追加では a0 === a1（旧のどこに足されたか）、削除では b0 === b1 */
@@ -51,6 +56,10 @@ export interface AlignSeg {
  * 似ているかどうかしか分からない 2 つの列を対応づける（LCS は「等しい」が要るので使えない）。
  * 前から順に、同じなら進む。違ったら、先 window 個までの中で run 個続けて同じになる位置（同期点）を探し、
  * 旧・新の進んだ数の和が最小のものを選ぶ。旧だけ進めば削除、新だけなら追加、両方なら差し替え。
+ * 同期点は、その先 window 個ぶんを飛び飛びに見て、大半が同じことを確かめてから使う。動きの少ない場面では、数コマだけ偶然似た
+ * 別の時刻が見つかり、そこからずれたまま比べて「何十か所も変わった」になるため（10 分の動画の 3 秒の差し替えで起きた）。
+ * 時刻のずれない同期点（旧と新を同じ数だけ進める）とずれる同期点の両方があるときは、先まで合うほう、
+ * 同じくらいなら残りの長さがそろうほう（追加・削除なら長さが変わっているはず）、それも同じならずれないほうを選ぶ。
  * 見つからなければ 1 つずつ差し替えにして進む。そのときは前回調べた範囲を覚えておき、新しく窓に入った端だけを調べる
  * （全く違う動画でも O(N·window) で済むように）。
  */
@@ -69,6 +78,15 @@ export function alignSequences(n: number, m: number, sim: (i: number, j: number)
         }
         return true;
     };
+    /** (a, b) から先 window 個のうち、同じものの割合（最大 60 か所を飛び飛びに見る） */
+    const agree = (a: number, b: number) => {
+        const len = Math.min(window, n - a, m - b);
+        const step = Math.max(1, Math.floor(len / 60));
+        let same = 0;
+        let seen = 0;
+        for (let t = 0; t < len; t += step) { seen++; if (sim(a + t, b + t)) { same++; } }
+        return seen ? same / seen : 0;
+    };
     let i = 0;
     let j = 0;
     let failedAt = -1; // 直前に同期点が見つからなかった i（j も同じだけ進んでいる）
@@ -80,11 +98,15 @@ export function alignSequences(n: number, m: number, sim: (i: number, j: number)
         let best: [number, number] | undefined;
         let bestCost = Infinity;
         let bestSkew = Infinity;
+        let checks = MAX_SYNC_CHECKS; // 確かめる回数の上限（似た場面ばかりの動画で時間を使い切らない）
         const tryAt = (di: number, dj: number) => {
+            if (checks <= 0) { return; }
             const cost = di + dj;
             const skew = Math.abs(di - dj);
             if (cost > bestCost || (cost === bestCost && skew >= bestSkew)) { return; }
-            if (runOk(i + di, j + dj)) { best = [di, dj]; bestCost = cost; bestSkew = skew; }
+            if (!runOk(i + di, j + dj)) { return; }
+            checks--;
+            if (agree(i + di, j + dj) >= MIN_AGREE) { best = [di, dj]; bestCost = cost; bestSkew = skew; }
         };
         if (incremental) {
             // 前回 (i-1, j-1) から調べた範囲の外：窓の端の行と列だけ
@@ -93,6 +115,23 @@ export function alignSequences(n: number, m: number, sim: (i: number, j: number)
         } else {
             for (let s = 1; s <= wa + wb && s <= bestCost; s++) {
                 for (let di = Math.max(0, s - wb); di <= Math.min(wa, s); di++) { tryAt(di, s - di); }
+            }
+        }
+        if (best && best[0] !== best[1]) {
+            // ずれる同期点が近くに見つかっても、ずれない同期点と比べる
+            for (let d = 1; d <= Math.min(wa, wb); d++) {
+                if (!runOk(i + d, j + d)) { continue; }
+                const straight = agree(i + d, j + d);
+                if (straight < MIN_AGREE) { continue; }
+                const skewed = agree(i + best[0], j + best[1]);
+                // 先まで合うコマの数（残りが短いところでは、割合だけだと数コマの一致が勝ってしまう）
+                const gain = (rate: number, di: number, dj: number) => rate * Math.min(window, n - i - di, m - j - dj);
+                const gs = gain(straight, d, d);
+                const gk = gain(skewed, best[0], best[1]);
+                const rest = (di: number, dj: number) => Math.abs((n - i - di) - (m - j - dj));
+                const near = Math.abs(gs - gk) <= 0.05 * Math.max(gs, gk);
+                if (near ? rest(d, d) <= rest(best[0], best[1]) : gs > gk) { best = [d, d]; }
+                break;
             }
         }
         if (best) {
@@ -344,7 +383,7 @@ function toSegment(s: AlignSeg, interval: number, oldDur: number, newDur: number
 export const videoDriver: DiffDriver = {
     fileOnly: true,
     id: 'video',
-    version: 1,
+    version: 2,
     label: '動画',
     matches: (p) => EXTS.has(extOf(p)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<VideoDiff | ErrorDiff> {

@@ -57,6 +57,8 @@ export function parseA1(ref: string): { r: number; c: number } | undefined {
 
 /** rewriteRefs の指定 */
 export interface RewriteOptions {
+    /** シート名の付かない参照は触らない（他のシートの式の中の、このシートへの参照だけを書き換えるとき） */
+    qualifiedOnly?: boolean;
     /** 自分のシートの名前。この名前の付いた参照も書き換える */
     sheetName?: string;
     /** シート名の付いた参照も全部書き換える（共有の式のずらし。Excel は他のシートの参照もずらす。レビュー #6） */
@@ -128,7 +130,7 @@ export function rewriteRefs(
             /** シート名の付き方から、書き換える対象か・前に付けるシート名を決める */
             const qualifierOf = (qual: string | undefined): { own: boolean; q: string } => {
                 const qualName = qual ? (qual.startsWith("'") ? qual.slice(1, -1).replace(/''/g, "'") : qual) : undefined;
-                const own = !qual || !!opt.allSheets || (opt.sheetName !== undefined && qualName === opt.sheetName);
+                const own = (!qual && !opt.qualifiedOnly) || (!!qual && !!opt.allSheets) || (opt.sheetName !== undefined && qualName === opt.sheetName);
                 const q = qual && opt.dropOwnSheet && qualName === opt.sheetName ? '' : qual ? (opt.renameSheet !== undefined && qualName === opt.sheetName ? sheetQualifier(opt.renameSheet) : `${qual}!`) : '';
                 return { own, q };
             };
@@ -363,6 +365,15 @@ function colKeys(g: Grid, rows: number[]): string[] {
  * 指紋に使うセルの文字列。式は相対の形（R[-1]C[0] のような、そのセルからの差）にして、行・列がずれても同じ指紋にする
  */
 const relCache = new WeakMap<CellSnapshot, string>();
+/** 比べるときに使う式（他のシートへの参照を、そのシートの挿入・削除・改名に合わせて移したもの）。表示は元の式のまま */
+const comparisonFormula = new WeakMap<CellSnapshot, string>();
+
+export function setComparisonFormula(c: CellSnapshot, f: string): void {
+    comparisonFormula.set(c, f);
+    relCache.delete(c);
+}
+
+function formulaOf(c: CellSnapshot): string | undefined { return comparisonFormula.get(c) ?? c.f; }
 
 function relCellText(c: CellSnapshot, r: number, col: number, sheetName?: string): string {
     if (!c.f) { return cellText(c); }
@@ -375,9 +386,9 @@ function relCellText(c: CellSnapshot, r: number, col: number, sheetName?: string
 }
 
 function relCellTextUncached(c: CellSnapshot, r: number, col: number, sheetName?: string): string {
-    const rel = rewriteRefs(c.f ?? '', (rr, cc, absR, absC) => ({ r: absR ? rr : rr - r + 1_000_000, c: absC ? cc : cc - col + 10_000 }),
+    const rel = rewriteRefs(formulaOf(c) ?? '', (rr, cc, absR, absC) => ({ r: absR ? rr : rr - r + 1_000_000, c: absC ? cc : cc - col + 10_000 }),
         { sheetName, dropOwnSheet: true, mapCol: (cc, abs) => (abs ? cc : cc - col + 10_000), mapRow: (rr, abs) => (abs ? rr : rr - r + 1_000_000) });
-    return `${c.t ?? ''}\u0001\u0001${rel}`;
+    return `${c.t ?? ''}\u0001\u0001${plainSheetQuotes(rel)}`;
 }
 
 function axisOpsOf(ops: PairedOp[]): AxisOp[] {
@@ -416,8 +427,20 @@ function alignAxis(a: string[], b: string[]): PairedOp[] {
     return pairRuns(ops, similarKeys(a, b));
 }
 
-/** 2 つの表の差分。limit を超えたセルの変更は打ち切る */
-export function diffGrids(oldG: Grid, newG: Grid, maxChanges: number, sheetName?: string, oldSheetName?: string): Omit<SheetDiff, 'name' | 'status'> & { changed: boolean } {
+/** 2 つの表の行・列の対応づけ。mapFormula は、旧の式・範囲の中の参照を新の番地へ移す */
+export interface GridAlignment {
+    rowOps: PairedOp[];
+    colOps: PairedOp[];
+    rowMap: AxisMap;
+    colMap: AxisMap;
+    mapAxis: AxisMapper;
+    mapOldRef(r: number, c: number): { r: number; c: number } | undefined;
+    mapFormula(f: string, options?: Pick<RewriteOptions, 'sheetName' | 'renameSheet' | 'qualifiedOnly'>): string;
+    /** 行か列の挿入・削除がある */
+    shifted: boolean;
+}
+
+export function alignGrids(oldG: Grid, newG: Grid): GridAlignment {
     // 行を先に対応づける順と、列を先にする順の両方を試し、同じと分かったセルが多いほうを使う
     // （列を挿入すると全行の指紋が変わり、行を挿入すると全列の指紋が変わるため、どちらが先がよいかは変更しだい）
     const a = alignRowsFirst(oldG, newG);
@@ -436,7 +459,18 @@ export function diffGrids(oldG: Grid, newG: Grid, maxChanges: number, sheetName?
         const nc = mapIndex(colMap, oldG.cols, newG.cols, c);
         return nr === undefined || nc === undefined ? undefined : { r: nr, c: nc };
     };
+    const mapFormula: GridAlignment['mapFormula'] = (f, options = {}) => rewriteRefs(f, mapOldRef, {
+        ...options,
+        mapCol: (c, _abs, isEnd, other) => mapAxis.col(c, isEnd, other),
+        mapRow: (r, _abs, isEnd, other) => mapAxis.row(r, isEnd, other),
+    });
+    const shifted = [...rowOps, ...colOps].some((o) => o.op === 'ins' || o.op === 'del');
+    return { rowOps, colOps, rowMap, colMap, mapAxis, mapOldRef, mapFormula, shifted };
+}
 
+/** 2 つの表の差分。limit を超えたセルの変更は打ち切る。alignment は alignGrids の結果（あれば計算し直さない） */
+export function diffGrids(oldG: Grid, newG: Grid, maxChanges: number, sheetName?: string, oldSheetName?: string, alignment: GridAlignment = alignGrids(oldG, newG)): Omit<SheetDiff, 'name' | 'status'> & { changed: boolean } {
+    const { rowOps, colOps, rowMap, colMap, mapAxis, mapOldRef } = alignment;
     const changes: CellChange[] = [];
     let total = 0;
     const push = (c: CellChange) => { total++; if (changes.length < maxChanges) { changes.push(c); } };
@@ -468,7 +502,7 @@ export function diffGrids(oldG: Grid, newG: Grid, maxChanges: number, sheetName?
     changes.sort((x, y) => refOrder(x) - refOrder(y));
 
     // 結合セル：旧の範囲を新の番地へ移してから比べる
-    const mapRange = (ref: string) => rewriteRefs(ref, (r, c) => mapOldRef(r, c));
+    const mapRange = (ref: string) => alignment.mapFormula(ref);
     const oldMerges = new Set((oldG.merges ?? []).map(mapRange));
     const newMerges = new Set(newG.merges ?? []);
     const mergesAdded = [...newMerges].filter((m) => !oldMerges.has(m));
@@ -572,7 +606,7 @@ function compareCells(
     if (oc.f || n.f) {
         if (!oc.f || !n.f) { return { change: 'formula', old: oc, new: n }; }
         // 旧の式は旧のシート名で書かれている。名前を変えたなら、自分のシートの参照の名前も新しい名前にしてから比べる
-        const moved = rewriteRefs(oc.f, mapOldRef, {
+        const moved = rewriteRefs(formulaOf(oc)!, mapOldRef, {
             sheetName: oldSheetName ?? sheetName,
             renameSheet: oldSheetName !== undefined && oldSheetName !== sheetName ? sheetName : undefined,
             // 列全体・行全体の参照（SUM(B:B)）も、列・行の挿入と削除に合わせて移す（レビュー #7）
@@ -587,8 +621,13 @@ function compareCells(
     return styleChange(oc, n, oldG, newG, ok, nk);
 }
 
+/** 要らない引用を外す（'売上'!A1 → 売上!A1）。付けるかどうかはアプリしだいで、意味は同じ */
+export function plainSheetQuotes(f: string): string {
+    return f.replace(/'([A-Za-z_\u0080-\uffff][A-Za-z0-9_.\u0080-\uffff]*)'!/g, '$1!');
+}
+
 function normFormula(f: string): string {
-    return f.replace(/\s+/g, '').toUpperCase();
+    return plainSheetQuotes(f).replace(/\s+/g, '').toUpperCase();
 }
 
 function styleChange(

@@ -8,12 +8,14 @@
  * - 書式の比較では、保存のたびに変わる印（w:rsid*、w14:paraId など）と、校正の印（w:proofErr）を無視する。
  *   同じ書式の文字の並び（w:r）の分け方が違うだけなら、同じとみなす
  * - 変更履歴で削除された文字（w:delText）は文字に入れない。挿入された文字（w:ins）は入れる
+ * - 表のセルの段落には場所（表 1 の 2 行 3 列）を付ける。中身を丸ごと書き換えて文字が似ていないセルも、同じ場所なら「変更」にする
+ * - 変更履歴（w:ins・w:del）の入った段落で変更があれば、記録した人を付ける
  * 信頼できないファイルを読むので、ZIP は上限つきで開く（ZipReader）。上限を超えたら DiffLimitError を投げる（worker.ts が結果に直す）。
  */
 import { BlockChange, DiffDriver, DiffInput, DiffLimits, DiffFormatError, DocumentDiff, baseOf, extOf } from './types';
 import { ZipReader, looksLikeZip, otherPartChanges } from './zip';
 import { XmlElement, XmlNode, childrenNamed, firstChild, isElement, localName, parseRels, parseXml, serialize, textContent } from './xml';
-import { diffInline, diffSequences, pairRuns, similarity } from './seq';
+import { PairedOp, diffInline, diffSequences, pairRuns, similarity } from './seq';
 
 const EXTS = new Set(['docx', 'docm', 'dotx']);
 const MAIN_DEFAULT = 'word/document.xml';
@@ -26,6 +28,10 @@ interface Para {
     text: string;
     /** 書式の指紋（保存のたびに変わる印を除いたもの） */
     fmt: string;
+    /** 表のセルの場所（表 1 の 2 行 3 列） */
+    loc?: string;
+    /** 変更履歴を記録した人（山田（挿入）など） */
+    revisions?: string[];
 }
 
 interface DocModel {
@@ -36,7 +42,7 @@ interface DocModel {
 
 export const docxDriver: DiffDriver = {
     id: 'docx',
-    version: 1,
+    version: 2,
     label: 'Word 文書',
     matches: (path, head) => EXTS.has(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx): Promise<DocumentDiff> {
@@ -52,8 +58,8 @@ export const docxDriver: DiffDriver = {
             const doc = (newDoc ?? oldDoc)!;
             const added = !!newDoc;
             const { blocks, truncated } = capBlocks(doc.paras.map((p, i): BlockChange => added
-                ? { type: 'insert', newIndex: i, newText: p.text, blockKind: p.kind }
-                : { type: 'delete', oldIndex: i, oldText: p.text, blockKind: p.kind }), limits);
+                ? { type: 'insert', newIndex: i, newText: p.text, blockKind: p.kind, ...extra(p) }
+                : { type: 'delete', oldIndex: i, oldText: p.text, blockKind: p.kind, ...extra(p) }), limits);
             const summary = `${added ? '追加' : '削除'}（${doc.paras.length} 段落）`;
             return { ...base, kind: 'document', summary, blocks, ...truncInfo(truncated, base.warnings, limits) };
         }
@@ -107,13 +113,49 @@ function summarize(blocks: BlockChange[], otherCount: number): string {
     return parts.join('、');
 }
 
+/** 結果に付ける、段落の場所と変更履歴の人 */
+function extra(p: Para): Pick<BlockChange, 'location' | 'revisions'> {
+    return { ...(p.loc ? { location: p.loc } : {}), ...(p.revisions ? { revisions: p.revisions } : {}) };
+}
+
+/**
+ * 組にならなかった表のセルのうち、同じ変更の並び（変わらない段落で区切った範囲）の中で、同じ場所のものを「変更」に組み直す。
+ * 数値や短い語のセルは書き換えると文字が全く似ないが、利用者から見れば同じセルの変更なので
+ */
+function pairTableCells(ops: PairedOp[], a: Para[], b: Para[]): PairedOp[] {
+    const out: PairedOp[] = [];
+    let run: PairedOp[] = [];
+    const flush = () => {
+        const dels = new Map<string, number[]>();
+        for (const o of run) {
+            if (o.op !== 'del' || !a[o.a].loc) { continue; }
+            const k = `${a[o.a].area}\u0000${a[o.a].loc}`;
+            const l = dels.get(k);
+            if (l) { l.push(o.a); } else { dels.set(k, [o.a]); }
+        }
+        const paired = new Set<number>();
+        const mapped = run.map((o): PairedOp => {
+            if (o.op !== 'ins' || !b[o.b].loc) { return o; }
+            const i = dels.get(`${b[o.b].area}\u0000${b[o.b].loc}`)?.shift();
+            if (i === undefined) { return o; }
+            paired.add(i);
+            return { op: 'mod', a: i, b: o.b };
+        });
+        for (const o of mapped) { if (o.op !== 'del' || !paired.has(o.a)) { out.push(o); } }
+        run = [];
+    };
+    for (const o of ops) { if (o.op === 'eq') { flush(); out.push(o); } else { run.push(o); } }
+    flush();
+    return out;
+}
+
 /** 段落の列どうしを比べる */
 function compareParas(a: Para[], b: Para[]): BlockChange[] {
     const key = (p: Para) => `${p.area}\u0000${p.kind}\u0000${p.text}`;
-    const ops = pairRuns(
+    const ops = pairTableCells(pairRuns(
         diffSequences(a.map(key), b.map(key)),
         (i, j) => a[i].area === b[j].area && similarity(a[i].text, b[j].text) >= 0.5,
-    );
+    ), a, b);
     const out: BlockChange[] = [];
     let eq: BlockChange | undefined;
     const flushEq = () => { if (eq) { out.push(eq); eq = undefined; } };
@@ -125,16 +167,16 @@ function compareParas(a: Para[], b: Para[]): BlockChange[] {
         flushEq();
         if (o.op === 'eq' || (o.op === 'mod' && a[o.a].text === b[o.b].text)) {
             // 文字は同じで、書式か段落の種類（本文 → 見出し）が変わった
-            out.push({ type: 'format', oldIndex: o.a, newIndex: o.b, oldText: a[o.a].text, newText: b[o.b].text, blockKind: b[o.b].kind });
+            out.push({ type: 'format', oldIndex: o.a, newIndex: o.b, oldText: a[o.a].text, newText: b[o.b].text, blockKind: b[o.b].kind, ...extra(b[o.b]) });
         } else if (o.op === 'mod') {
             out.push({
                 type: 'modify', oldIndex: o.a, newIndex: o.b, oldText: a[o.a].text, newText: b[o.b].text,
-                inline: diffInline(a[o.a].text, b[o.b].text), blockKind: b[o.b].kind,
+                inline: diffInline(a[o.a].text, b[o.b].text), blockKind: b[o.b].kind, ...extra(b[o.b]),
             });
         } else if (o.op === 'del') {
-            out.push({ type: 'delete', oldIndex: o.a, oldText: a[o.a].text, blockKind: a[o.a].kind });
+            out.push({ type: 'delete', oldIndex: o.a, oldText: a[o.a].text, blockKind: a[o.a].kind, ...extra(a[o.a]) });
         } else {
-            out.push({ type: 'insert', newIndex: o.b, newText: b[o.b].text, blockKind: b[o.b].kind });
+            out.push({ type: 'insert', newIndex: o.b, newText: b[o.b].text, blockKind: b[o.b].kind, ...extra(b[o.b]) });
         }
     }
     flushEq();
@@ -236,21 +278,35 @@ function readHeadingStyles(xml: string | undefined, out: Map<string, boolean>): 
  * 内容の入れ物（w:sdt・w:customXml など）の中はそのまま辿る。段落の中の段落（テキストボックス）は外の段落の文字に含める
  */
 function collectParas(root: XmlElement, area: string, fixedKind: string | undefined, styles: Map<string, boolean>, out: Para[]): void {
-    const stack: { el: XmlNode; inTable: boolean }[] = [];
-    for (let k = root.children.length - 1; k >= 0; k--) { stack.push({ el: root.children[k], inTable: false }); }
+    /** 表・行の数え上げ（文書の順に辿るので、来た順に番号を付ければよい） */
+    interface Pos { table: number; rows: { n: number }; row: number; cells: { n: number }; cell: number }
+    let tables = 0;
+    const stack: { el: XmlNode; pos?: Pos }[] = [];
+    for (let k = root.children.length - 1; k >= 0; k--) { stack.push({ el: root.children[k] }); }
     while (stack.length) {
-        const { el, inTable } = stack.pop()!;
+        const { el, pos } = stack.pop()!;
         if (!isElement(el)) { continue; }
         const ln = localName(el.name);
         if (ln === 'p') {
-            const { text, fmt, heading } = readPara(el, styles);
-            const kind = fixedKind ?? (inTable ? 'table-cell' : heading ? 'heading' : 'paragraph');
-            out.push({ area, kind, text, fmt });
+            const { text, fmt, heading, revisions } = readPara(el, styles);
+            const kind = fixedKind ?? (pos ? 'table-cell' : heading ? 'heading' : 'paragraph');
+            out.push({
+                area, kind, text, fmt,
+                ...(pos ? { loc: `表 ${pos.table} の ${pos.row} 行 ${pos.cell} 列` } : {}),
+                ...(revisions.length ? { revisions } : {}),
+            });
             continue;
         }
         if (ln === 'sectPr' || ln === 'tblPr' || ln === 'tblGrid' || ln === 'trPr' || ln === 'tcPr' || ln === 'sdtPr' || ln === 'Fallback') { continue; }
-        const nowTable = inTable || ln === 'tbl';
-        for (let k = el.children.length - 1; k >= 0; k--) { stack.push({ el: el.children[k], inTable: nowTable }); }
+        let now = pos;
+        if (ln === 'tbl') {
+            now = { table: ++tables, rows: { n: 0 }, row: 0, cells: { n: 0 }, cell: 0 };
+        } else if (ln === 'tr' && pos) {
+            now = { ...pos, row: ++pos.rows.n, cells: { n: 0 }, cell: 0 };
+        } else if (ln === 'tc' && pos) {
+            now = { ...pos, cell: ++pos.cells.n };
+        }
+        for (let k = el.children.length - 1; k >= 0; k--) { stack.push({ el: el.children[k], pos: now }); }
     }
 }
 
@@ -262,7 +318,8 @@ function fmtKey(el: XmlElement | undefined): string {
 }
 
 /** 段落の文字と書式の指紋 */
-function readPara(p: XmlElement, styles: Map<string, boolean>): { text: string; fmt: string; heading: boolean } {
+function readPara(p: XmlElement, styles: Map<string, boolean>): { text: string; fmt: string; heading: boolean; revisions: string[] } {
+    const revisions = new Set<string>();
     const ppr = firstChild(p, 'pPr');
     const style = ppr ? firstChild(ppr, 'pStyle')?.attrs['w:val'] ?? '' : '';
     const heading = !!ppr && (/heading|見出し|title/i.test(style) || styles.get(style) === true || !!firstChild(ppr, 'outlineLvl'));
@@ -295,10 +352,11 @@ function readPara(p: XmlElement, styles: Map<string, boolean>): { text: string; 
                 add(`obj:${fmtKey(el).slice(0, 4096)}`, '');
                 break;
             case 'r': childRk = fmtKey(firstChild(el, 'rPr')); break;
-            case 'ins': childWrap = 'ins'; break;
+            case 'ins': childWrap = 'ins'; revisions.add(`${el.attrs['w:author'] || '名前なし'}（挿入）`); break;
+            case 'del': revisions.add(`${el.attrs['w:author'] || '名前なし'}（削除）`); break;
         }
         for (let k = el.children.length - 1; k >= 0; k--) { stack.push({ el: el.children[k], rk: childRk, wrap: childWrap }); }
     }
     const fmt = `${fmtKey(ppr)}\u0001${segs.map((s) => `${s.k}\u0002${s.t}`).join('\u0003')}`;
-    return { text, fmt, heading };
+    return { text, fmt, heading, revisions: [...revisions] };
 }

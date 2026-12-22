@@ -122,7 +122,7 @@ describe('pptx の差分', () => {
 
     it('図形の移動は moved: true', async () => {
         const next = base.map((s) => ({ ...s }));
-        next[0].x = 500;
+        next[0].x = 500_000; // 約 39 ポイント
         const r = await run(pptx(base), pptx(next));
         assert.equal(r.slides[0].status, 'modified');
         assert.deepEqual(r.slides[0].shapes, [{ status: 'modified', name: 'Content 2', moved: true }]);
