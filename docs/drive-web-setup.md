@@ -24,7 +24,8 @@ OAuth の**クライアント ID** は秘密ではない（拡張の中に入っ
 OAuth のリダイレクト先（`https://<拡張の ID>.chromiumapp.org/`）が拡張の ID で決まるので、最初に ID を固定する。
 
 1. [Chrome ウェブストア デベロッパー ダッシュボード](https://chrome.google.com/webstore/devconsole) で登録する（2 段階認証が要る【確認】）
-2. CI の成果物か手元の `npm run package` の zip（クライアント ID の無いもの）を「新しいアイテム」として**下書きのまま**上げる
+2. CI の成果物か手元の `npm run package` の zip（クライアント ID の無いもの。最初は 0.4.0）を「新しいアイテム」として**下書きのまま**上げる。
+   掲載用の画像は `npm run store-shots`（`drive-web/.store-shots/` に 1280×800 の 5 枚と 440×280 のタイル）
    → **アイテム ID**（32 文字の a〜p）が決まる。これが本番の拡張の ID
 3. 手元で同じ ID で試すには、ダッシュボードの「パッケージ」→「公開鍵を表示」【確認】の鍵を、手元の環境変数
    `VEREVE_EXTENSION_KEY` に入れてビルドする（manifest の `key` に入る。`npm run package` の zip には入れない）。
