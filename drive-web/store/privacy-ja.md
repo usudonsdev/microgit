@@ -1,4 +1,7 @@
-# verEve ファイル履歴 プライバシーポリシー（下書き）
+# verEve ファイル履歴 プライバシーポリシー（元の文）
+
+> 公開した文は https://kotobabench.com/vereve/drive/privacy/ （portfolio_hub の `site/vereve/drive/privacy/index.html`。2026-12-22 に作成、PR usudonsdev/portfolio_hub#112）。
+> 公開の文で、提供者と連絡先を `/legal/` と同じにし、content script が読むもの（URL と選んでいるファイルの ID）と Limited Use の文を足した。直すときは両方を直す。
 
 制定日: 2026 年 ◯ 月 ◯ 日（公開の日に入れる）
 提供者: kotobabench（連絡先: 公式サイトのお問い合わせ）【確認: 表示する名前と連絡先】
