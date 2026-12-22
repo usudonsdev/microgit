@@ -19,17 +19,24 @@ jobs:
       # 1. ソースコードのチェックアウト
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 版の確認（scripts/check-versions.mjs）がタグ v*・agent-v* と比べるため
 
       # 2. Node.js 環境のセットアップ
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20 # 拡張機能がサポートするNode.jsのバージョン
+          node-version: 22 # VS Code 1.105 以降の拡張ホストと同じ系列（@types/node も 22。20 は 2026-04 にサポート終了）
           cache: 'npm'
 
       # 3. 依存パッケージのインストール
       - name: Install Dependencies
         run: npm ci
+
+      # 3.5 版の確認（docs/versioning.md）：公開済みのタグから配るものが変わったのに版が上がっていない、
+      # 変更履歴に今の版の見出しが無い、などを止める
+      - name: Check Versions
+        run: node scripts/check-versions.mjs --strict
 
       # 4. リンターとコンパイルの実行 (package.json の pretest で走る内容)
       - name: Compile and Lint
@@ -61,6 +68,10 @@ jobs:
           node scripts/test/micro-commit-crash.mjs --seed 2 --saves 120
           node scripts/test/micro-commit-crash.mjs --seed 3
 
+      # 公開のあとの確かめ（release.yml の verify-published.mjs）を、手元に立てた偽のストアで試す
+      - name: Verify-published script test
+        run: node scripts/test/verify-published.mjs
+
       # 4.6 Node 版 Overlay のスモークテスト（レイヤ形式 v2、#21 で直した N-3〜N-6 の回帰テスト）
       - name: Node Overlay Smoke Test
         run: node scripts/overlay-smoke.mjs
@@ -86,7 +97,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - name: Kernel version
         run: uname -r
       - name: Re-record on this kernel and compare

@@ -19,5 +19,7 @@
 		// "noImplicitReturns": true, /* Report error when not all code paths in function return a value. */
 		// "noFallthroughCasesInSwitch": true, /* Report errors for fallthrough cases in switch statement. */
 		// "noUnusedParameters": true,  /* Report errors on unused parameters. */
-	}
+	},
+	// src だけを対象にする。リポジトリの直下に別の package.json と tsconfig を持つ部品を置いても拾わないため（拾うと rootDir の外で TS6059 になる）
+	"include": ["src/**/*"]
 }

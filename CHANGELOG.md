@@ -3,6 +3,8 @@
 All notable changes to the "verEve" extension (formerly "MicroGit") will be documented in this file.
 
 > 5.2.0 以前の記述は、書いた時点の名称（MicroGit）・コマンド ID・設定キーのまま残している。
+>
+> 版の決まり（いつ・どれを上げるか、タグ）は [docs/versioning.md](docs/versioning.md)。各版にはタグ `v<版>` がある（4.0.0 以前と 5.1.3 は 2026-11-27 にさかのぼって付けた）。ゲストのサーバー（`microgit-agent`）の変更履歴は [guest/agent/CHANGELOG.md](guest/agent/CHANGELOG.md)。
 
 ## [6.0.0] - 未公開（2026-10-26 に実装。リリース作業と公開はまだ）
 
@@ -17,13 +19,16 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 
 ### Changed
 - **巻き戻し・ジャンプで、未保存の編集があるファイルを書き換えない**（診断 S-15 の続き。設計方針 §2.1.1 の B）。以前は、ディスクを書き換えたうえでエディタを読み直さないだけだったため、保存すると巻き戻しの結果が消えた。除外したファイルは通知と verEve Output で知らせる。保存すると、その内容が新しい記録になる
-
-### Changed
+- **README・ストアの説明文・設定の説明の、プラットフォームごとの説明を書き直した**（Linux は `unshare -Urm` でホストのカーネルの OverlayFS を使い VM なし、Windows x64 は同梱の QEMU で Linux VM（WHPX が無ければ TCG）、Apple silicon Mac は Virtualization.framework で Linux VM、それ以外は Node.js 版。Node.js 版に切り替わる条件と理由、計測値の測り方、方式の確かめ方と選び方）。`package.json` の `description` を、何をする拡張かが一文で分かる文にした。動作は変えていない
 - **`vereve.kernel.qemuPath` と `vereve.diff.ffmpegPath` は、利用者の設定でだけ決められるようにした**（`"scope": "machine"`）。開いたフォルダの `.vscode/settings.json` から任意の実行ファイルを指せないようにするため。ワークスペースの設定に書いていた場合は、利用者の設定（ユーザー設定）に書き直す
+
+### Performance
+- **Node.js 版でファイルを写すとき、Linux でファイルシステムが対応していれば、中身を写さずにクローン（reflink）で済ませるよう明示した**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`。過去のビューづくり・merge への層の重ね合わせ・ハードリンクできないときの複写・作業ツリーへの書き戻し）。実際の効果は小さい：btrfs では通常の複写（`copy_file_range`）がもともとクローンになっていた（実測）。macOS と Windows では libuv がこのフラグを使わないので変わらない。結果はどの環境でもふつうの複写と同じ。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)
 
 ### Added
 - **構造を理解した差分（試験的）**：コマンド `verEve: Show Structured Diff` とサイドバーの「差分」ボタン。保存とその 1 つ前の保存のあいだで、xlsx（セル・式・式の結果だけ・書式・行列の挿入削除・シート・結合セル）、CSV、docx（段落・語の単位・書式だけ）、pptx（スライド・図形・ノート・画像の差し替え）、画像（変わった範囲と差の画像）、動画（差し替え・追加・削除の区間と音声。ffmpeg が必要）の変更を表示する。計算は別プロセスで、時間とメモリの上限つき、結果は `.microgit/diff-cache/` にキャッシュ。設定 `vereve.diff.ffmpegPath`・`vereve.diff.timeoutSeconds`（[docs/structured-diff-implementation.md](docs/structured-diff-implementation.md)）
 - **VS Code の外で保存されたファイルの記録（試験的、既定はオフ）**：設定 `vereve.externalSaves.enabled` で、ワークスペースのファイルを監視し、Excel・画像や動画の編集ソフト・外部のツールが保存したファイルも記録する。書き終わり（大きさと更新時刻が 1 秒変わらない）を待ち、一時ファイル・ロックファイル、`.gitignore` で無視されるファイル、メインの HEAD と同じ中身（`git checkout` などの書き換え）、過去に戻る操作が書いたファイル、エディタの保存との二重は記録しない。`vereve.externalSaves.maxFileSizeMb`（既定 100）を超えるファイルも記録しない。xlsx のセル差分など構造を理解した差分の第 0 段階（[docs/external-saves.md](docs/external-saves.md)、[docs/structured-diff.md](docs/structured-diff.md)）
+- **ストアのページ（Marketplace・Open VSX）向けの掲載情報**（2026-12-19）：ストア用のアイコン `media/vereve.png`（256×256。元は `assets/vereve-icon.svg`）、英語を先にした短い説明、検索用の `keywords`（`local history` など 12 個）、ストアの説明文（`README-marketplace.md`）の英語版（日本語の説明の前に置いた）。表示名を `verEve — Local History on every save` にした（検索語を後ろに足した。設定の見出しやコマンドの接頭辞は `verEve` のまま）。拡張機能の動きは変わらない。理由は [docs/release.md](docs/release.md) §10
 - **旧設定の引き継ぎ**：初回の起動で、旧 `microgit.*` の設定（グローバル・ワークスペース）を、同じ範囲の未設定の `vereve.*` へコピーし、一度だけ知らせる。旧キーは消さず、新キーの既存の値は上書きしない
 - **旧 MicroGit との共存対策**：旧 `usudonsdev.microgit` が有効だと、同じ shadow リポジトリへ二重に記録して競合するため、verEve は記録を始めず「旧 MicroGit が有効です。旧拡張を無効化またはアンインストールしてから再読み込みしてください」と警告する
 - `package.json` の contributes と、コード中のコマンド・設定・ビューの文字列が一致することを確かめる単体テスト
@@ -31,6 +36,22 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 ### Security（5.2.0 のあとに入れて未公開だった分）
 - Webview（サイドバーとグラフ）に Content-Security-Policy（nonce 方式）を付けた。
 - 「Publish Micro History」は、origin へ送る前に確認ダイアログ（origin の URL と、全ブランチの `refs/microgit/*` を送ること）を出すようにした。
+
+### Fixed（総合レビュー 2026-12 の 5.12。データが消える 3 件）
+- **エディタを通らない変更（ターミナルの AI エージェント・`git pull`・整形ツール）が消えないようにした**（Blocker）。以前は、そのあと別のファイルを以前と同じ中身に戻して保存すると、HEAD が過去へ戻り、ワークスペースの全ファイルが過去の中身で書き直されて、その変更が履歴のどこにも無いまま消えた。保存を記録する前と、過去へ戻る前に、記録と中身が違うファイルを先に 1 つの記録（`micro: recorded changes made outside the editor …`）として残す。記録できないときは、その保存の記録・ジャンプをやめて知らせる。設計方針 §2.1.2
+- **過去へ戻ったあとの保存が、戻る前の他のファイルの中身を記録していた**のを直した（High）。戻るときに隠しリポジトリの index も戻った先に合わせる（同じ中身に戻した保存で、Overlay がワークスペースを書き直したときも）
+- **同じ時点へ 2 回戻ると、そのあいだに同じバイト数で書き換えたファイルが戻らなかった**のを直した（High。Node.js 版の同期のキャッシュが、ワークスペース側の大きさしか見ていなかった）
+
+### Fixed（総合レビュー 2026-12 の 5.12。git worktree・サブモジュール）
+- **git worktree の作業ツリーとサブモジュールで、保存のたびに記録が失敗していたのを直した。** 隠しリポジトリの実体の置き場を `<フォルダ>/.git/microgit/repos/` と決め打ちしていたため、`.git` がファイル（gitfile）だと置き場が作れなかった。置き場は `git rev-parse --git-common-dir` と同じ場所（ふつうのリポジトリでは今までどおり `.git/microgit/repos/`、worktree では本体の `.git/microgit/repos/`、サブモジュールでは `.git/modules/<名前>/microgit/repos/`）にし、親への共有・取り込みもそこへ送るようにした。同じブランチの履歴は worktree の間で 1 つを共有し、worktree を消しても残る。理由は [docs/design-policy.md](docs/design-policy.md) §2.6
+- 隠しリポジトリの作業ツリーの設定（`core.worktree`）が、もう無いフォルダ（消した worktree・移動したリポジトリの元の場所）を指していると、指し直せずに記録が止まっていたのを直した
+
+### Changed（総合レビュー 2026-12 の 5.12）
+- **親リポジトリの無視の対象（`.gitignore` など。`.env` など）を、既定で記録しない。** 以前は記録し、`Publish Micro History` で origin へ送っていた。過去へ戻るときも、そのファイルは書き換えない。新しい設定 `vereve.recordIgnoredFiles`（既定 false）を true にすると前と同じく記録する。README に、記録したものが Publish で origin に載ることを書いた。設計方針 §2.4.1
+- **`.microgit/` を親リポジトリの `info/exclude` に自動で足す**（`git add -A` で普段のコミットに混ざらないように。git worktree では共通の Git ディレクトリの下の `info/exclude`）。設計方針 §2.4
+
+### その他
+- VSIX に `drive-web/`（Drive 版の Web のページ。別の部品で、版と変更履歴は [drive-web/CHANGELOG.md](drive-web/CHANGELOG.md)）を入れないよう `.vscodeignore` に足した
 
 ### 変えていないもの（互換のため旧名のまま）
 - 履歴の ref の名前空間 `refs/microgit/*`（とその一時 ref `refs/microgit-remote/*`）、保存場所 `.microgit/`・`.git/microgit/repos/`・`microgit-journal`、同梱の部品のファイル名（`microgit-agent`、`microgit-vm`、ゲストイメージ）、コミットの作者名。既存の履歴を読めなくしないため、また Mac で実機のビルドと検証ができないため
@@ -145,6 +166,8 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 
 ## [3.6.0] - 2026-07-26
 
+> 3.5.0 と 3.6.0 は、package.json の版としては一度も出ていない（3.4.1 の次のコミット 4bd8431 で 3.6.1 にした）。そのためタグは無く、中身は `v3.6.1` に入っている。
+
 ### Added
 - OverlayGit 型「空間で時間を買う」: `views/<hash>/` に完全展開ビューを永続化
 - 保存時に親ビュー + 差分レイヤで O(変更) 展開、再訪問・分岐切替はキャッシュヒット
@@ -211,10 +234,46 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - タイムトラベル後の detached HEAD による記録不安定を解消
 - 記録成功 / 失敗のフィードバックを追加
 
-## [3.1.0]
+## [3.1.0] - 2026-07-04
 
 - オンオフ切替とブランチ単位のシャドウ管理を追加
+- Git の起動を、引数の配列で渡す形にして、コマンドの差し込みを防いだ。shadow の履歴をリモートへ push しないことを文書にした
 
-## [3.0.0]
+## [3.0.0] - 2026-06-29
 
+- 分岐ロジックの正式実装（過去に戻ってから保存すると、枝分かれとして記録する）
 - 初期の公開ライン向け機能一式
+
+> ここから下（2.0.1 以前）は、当時 CHANGELOG を書いていなかったので、2026-11-27 にコミットの記録から書き起こした。
+
+## [2.0.1] - 2026-06-29
+
+### Fixed
+- ブランチが表示されない問題と、ログを出すときのエラー
+
+## [2.0.0] - 2026-06-29
+
+### Changed
+- ブランチの扱い（バックエンド）を作り直し、グラフ（フロントエンド）も分岐を表示するようにした
+
+### Fixed
+- 初めてのコミットのときのエラー、ログを作るときの不具合
+
+## [1.0.1] - 2026-06-23
+
+### Fixed
+- テスト用のファイルが拡張機能に混ざっていたのを取り除いた
+
+## [1.0.0] - 2026-06-23
+
+最初の公開版。
+
+### Added
+- 保存のたびに shadow リポジトリ（`.microgit_shadow`）へ自動でコミットする
+- ブランチへの対応、GUI（コマンド `MicroGit: Export Logs`・`Jump to Commit or Tag`・`Show Graph`・`Pull Shared History`）
+- ファイルを開いていなくても動く、push のときに履歴がついていく
+- GitHub Actions の自動テスト
+
+## [0.0.1] - 2026-06-22
+
+- 最初のひな形（保存で記録し、ログを残せるところまで）

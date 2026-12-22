@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.e2e-shots/
+.store-shots/
+.e2e-tmp/
+vereve-file-history-*.zip

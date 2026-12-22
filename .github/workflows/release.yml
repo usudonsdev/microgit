@@ -1,0 +1,307 @@
+name: Release (Marketplace / Open VSX)
+
+# v<版> のタグを push すると、VSIX を作って 5 つの環境で確かめ（package.yml）、GitHub Release の下書きを作り、
+# 人の承認（GitHub の Environment の「Required reviewers」）を待ってから、VS Code Marketplace と Open VSX に公開する。
+# 公開のあとは、ストアから配られる VSIX が CI で作ったものとバイト単位で同じかを確かめ（scripts/verify-published.mjs）、
+# 両方が通ったら GitHub Release の下書きを公開する（GPL・LGPL の部品のソースを、VSIX と同時に取れるようにするため）。
+#
+# 一度だけの準備（Environment・認証の選び方）と、承認の前に人が確かめることは docs/release.md §9。
+#
+# 手動の実行（workflow_dispatch）:
+#   - タグの上で dry_run=false → タグの push と同じ（公開の失敗のやり直しに使う。--skip-duplicate なので公開済みの方は飛ばす）
+#   - それ以外（ブランチの上、または dry_run=true）→ 公開しない練習（作る・確かめる・認証の設定の確認まで）
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '公開しない練習（タグ以外の上では常に練習になる）'
+        type: boolean
+        default: true
+
+# 同じタグの公開を重ねない。途中で止めると半端な公開になりうるので、取り消しもしない
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # 公開に使う道具の版を固定する（--oidc は vsce 4 から、ovsx の trusted publishing は 1.5 から。2026-12-15 に npm で確認）
+  VSCE_VERSION: 4.1.1
+  OVSX_VERSION: 1.5.0
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+      dry_run: ${{ steps.v.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # check-versions --strict がタグと履歴を読む
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Decide the version and whether this is a dry run
+        id: v
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          dry_run=true
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::タグ $GITHUB_REF_NAME と package.json の版 $version が合わない"; exit 1
+            fi
+            # タグの push、またはタグの上で dry_run=false を選んだときだけ本番
+            if [ "$GITHUB_EVENT_NAME" = push ] || [ "$INPUT_DRY_RUN" = false ]; then dry_run=false; fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$dry_run" >> "$GITHUB_OUTPUT"
+          echo "版 $version、練習=$dry_run（ref=$GITHUB_REF）"
+      - name: CHANGELOG has the version
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: grep -q "^## \[$VERSION\]" CHANGELOG.md || { echo "::error::CHANGELOG.md に ## [$VERSION] が無い"; exit 1; }
+      - name: Version checks (docs/versioning.md)
+        run: node scripts/check-versions.mjs --strict
+      # 認証の選び方（docs/release.md §9.2）。設定が無いまま公開に進まないよう、最初に止める
+      - name: Check the publishing configuration
+        env:
+          DRY_RUN: ${{ steps.v.outputs.dry_run }}
+          MARKETPLACE_AUTH: ${{ vars.MARKETPLACE_AUTH }}
+          OPENVSX_AUTH: ${{ vars.OPENVSX_AUTH }}
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          HAS_VSCE_PAT: ${{ secrets.VSCE_PAT != '' }}
+          HAS_OVSX_PAT: ${{ secrets.OVSX_PAT != '' }}
+          ALLOW_UNPROTECTED: ${{ vars.ALLOW_UNPROTECTED_PUBLISH }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          problems=0
+          err() { if [ "$DRY_RUN" = true ]; then echo "::warning::$1"; else echo "::error::$1"; problems=1; fi; }
+          case "$MARKETPLACE_AUTH" in
+            oidc) ;;
+            azure) [ -n "$AZURE_CLIENT_ID" ] && [ -n "$AZURE_TENANT_ID" ] || err "MARKETPLACE_AUTH=azure には変数 AZURE_CLIENT_ID と AZURE_TENANT_ID が要る" ;;
+            # Environment の Secret はこのジョブからは見えない。無くても注意にとどめ、公開のジョブで止める
+            pat) [ "$HAS_VSCE_PAT" = true ] || echo "::notice::MARKETPLACE_AUTH=pat。VSCE_PAT はリポジトリの Secret に見えない（Environment marketplace の Secret に置いたなら問題ない）" ;;
+            *) err "リポジトリの変数 MARKETPLACE_AUTH を oidc・azure・pat のどれかにする（docs/release.md §9.2）" ;;
+          esac
+          case "$OPENVSX_AUTH" in
+            oidc) ;;
+            pat) [ "$HAS_OVSX_PAT" = true ] || echo "::notice::OPENVSX_AUTH=pat。OVSX_PAT はリポジトリの Secret に見えない（Environment open-vsx の Secret に置いたなら問題ない）" ;;
+            *) err "リポジトリの変数 OPENVSX_AUTH を oidc か pat にする（docs/release.md §9.2）" ;;
+          esac
+          # 承認なしで公開されないよう、2 つの Environment に「Required reviewers」があることを確かめる。
+          # Environment が無いままジョブが参照すると、GitHub が保護なしで自動で作ってしまうため
+          for env in marketplace open-vsx; do
+            reviewers=$(gh api "repos/$GITHUB_REPOSITORY/environments/$env" --jq '[.protection_rules[]? | select(.type=="required_reviewers")] | length' 2>/dev/null || echo missing)
+            if [ "$reviewers" = missing ] || [ "$reviewers" = 0 ]; then
+              if [ "$ALLOW_UNPROTECTED" = true ]; then
+                echo "::warning::Environment $env に Required reviewers が無い（ALLOW_UNPROTECTED_PUBLISH=true なので続ける）"
+              else
+                err "Environment $env を作り、Required reviewers を付ける（docs/release.md §9.1）"
+              fi
+            fi
+          done
+          exit $problems
+      - name: What the approver must confirm
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          DRY_RUN: ${{ steps.v.outputs.dry_run }}
+        run: |
+          {
+            echo "## verEve $VERSION の公開（練習=$DRY_RUN）"
+            echo
+            echo "承認（Environment marketplace / open-vsx）の前に確かめること（docs/release.md §2・§9.3）:"
+            echo
+            echo "- [ ] 下書きの GitHub Release の darwin-arm64 VSIX を Apple silicon 実機に入れ、Overlay Status が active=kernel で lastCheckout が成功している（CI では代われない）"
+            echo "- [ ] verify の 5 つの環境が、期待どおりのバックエンドで通っている"
+            echo "- [ ] CHANGELOG の [$VERSION] の内容が正しい（公開日は公開のあとで入れる）"
+            echo "- [ ] Marketplace の版は取り消しても同じ版番号を使い直せない"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: preflight
+    uses: ./.github/workflows/package.yml
+    permissions:
+      contents: read
+      actions: read
+
+  draft-release:
+    needs: [preflight, build]
+    if: needs.preflight.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: third-party-sources
+          path: sources
+      - name: Draft a GitHub Release (or refresh the files of the existing draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          tar -C sources -cf "third-party-sources-$TAG.tar" .
+          cat > notes.md <<EOF
+          verEve $TAG のプラットフォーム別 VSIX。Marketplace と Open VSX には、ここにあるものと同じ VSIX を公開する（release.yml）。
+
+          - vereve-*-win32-x64.vsix / linux-x64 / linux-arm64：カーネル版の部品入り
+          - vereve-*-darwin-arm64.vsix：Apple silicon Mac（Virtualization.framework）
+          - vereve-*-universal.vsix：Intel Mac など、それ以外の環境（Node.js 版だけ）
+          - third-party-sources-$TAG.tar：同梱した GPL・LGPL の部品（Linux カーネル、QEMU、DLL）のソースと、ビルドの設定・手順（THIRD_PARTY_NOTICES.md）
+          - vsix.json：各 VSIX の大きさと sha256
+          EOF
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft > draft.txt 2>/dev/null; then
+            # やり直しのとき。公開済みの Release の VSIX を差し替えると、ストアのものと食い違うので止める
+            if [ "$(cat draft.txt)" != true ]; then
+              echo "::error::Release $TAG はもう公開済み。VSIX は差し替えない"; exit 1
+            fi
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*.vsix dist/vsix.json "third-party-sources-$TAG.tar"
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "verEve $TAG" --notes-file notes.md \
+              dist/*.vsix dist/vsix.json "third-party-sources-$TAG.tar"
+          fi
+
+  publish-marketplace:
+    needs: [preflight, build, draft-release]
+    if: needs.preflight.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    environment: marketplace
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # OIDC（trusted publishing）と Entra ID の連携に使う
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: dist
+      - name: Check the VSIX against vsix.json
+        run: node -e "const c=require('crypto'),fs=require('fs');for(const r of require('./dist/vsix.json')){const h=c.createHash('sha256').update(fs.readFileSync('dist/'+r.file)).digest('hex');if(h!==r.sha256){console.error(r.file+' の sha256 が違う');process.exit(1)}console.log('OK '+r.file)}"
+      - name: Sign in to Microsoft Entra ID
+        if: vars.MARKETPLACE_AUTH == 'azure'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Publish to the VS Code Marketplace
+        env:
+          MARKETPLACE_AUTH: ${{ vars.MARKETPLACE_AUTH }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ "$MARKETPLACE_AUTH" = pat ] && [ -z "$VSCE_PAT" ]; then echo "::error::Secret VSCE_PAT が無い"; exit 1; fi
+          case "$MARKETPLACE_AUTH" in
+            oidc) auth=(--oidc) ;;
+            azure) auth=(--azure-credential) ;;
+            pat) auth=() ;; # vsce が VSCE_PAT を読む
+            *) echo "::error::MARKETPLACE_AUTH が無い"; exit 1 ;;
+          esac
+          # --skip-duplicate: やり直しのとき、公開済みの target を飛ばす
+          npx --yes "@vscode/vsce@$VSCE_VERSION" publish --skip-duplicate "${auth[@]}" --packagePath dist/*.vsix
+      - name: Check what the Marketplace serves
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: node scripts/verify-published.mjs --store marketplace --vsix-json dist/vsix.json --version "$VERSION" --timeout-min 45
+
+  publish-openvsx:
+    needs: [preflight, build, draft-release]
+    if: needs.preflight.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    environment: open-vsx
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: dist
+      - name: Check the VSIX against vsix.json
+        run: node -e "const c=require('crypto'),fs=require('fs');for(const r of require('./dist/vsix.json')){const h=c.createHash('sha256').update(fs.readFileSync('dist/'+r.file)).digest('hex');if(h!==r.sha256){console.error(r.file+' の sha256 が違う');process.exit(1)}console.log('OK '+r.file)}"
+      - name: Publish to Open VSX
+        env:
+          OPENVSX_AUTH: ${{ vars.OPENVSX_AUTH }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          case "$OPENVSX_AUTH" in
+            oidc) auth=(--trusted-publishing); unset OVSX_PAT ;;
+            pat) [ -n "$OVSX_PAT" ] || { echo "::error::Secret OVSX_PAT が無い"; exit 1; }; auth=() ;; # ovsx が OVSX_PAT を読む
+            *) echo "::error::OPENVSX_AUTH が無い"; exit 1 ;;
+          esac
+          npx --yes "ovsx@$OVSX_VERSION" publish --skip-duplicate "${auth[@]}" --packagePath dist/*.vsix
+      - name: Check what Open VSX serves
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: node scripts/verify-published.mjs --store openvsx --vsix-json dist/vsix.json --version "$VERSION" --timeout-min 20
+
+  finalize:
+    needs: [preflight, publish-marketplace, publish-openvsx]
+    if: needs.preflight.outputs.dry_run == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
+      - name: Summary
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          {
+            echo "## verEve $VERSION を公開した"
+            echo
+            echo "- VS Code Marketplace と Open VSX: 配られる VSIX が CI の成果物と一致"
+            echo "- GitHub Release v$VERSION を公開"
+            echo
+            echo "残り（人の作業）: CHANGELOG.md の [$VERSION] に公開日を入れる。docs/release.md に公開の記録を書く"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # 練習のときに、公開の道具が使えることだけを確かめる（ストアには触らない）
+  dry-run:
+    needs: [preflight, build]
+    if: needs.preflight.outputs.dry_run == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: dist
+      - name: Tools and the files that would be published
+        run: |
+          npx --yes "@vscode/vsce@$VSCE_VERSION" --version
+          npx --yes "@vscode/vsce@$VSCE_VERSION" publish --help | grep -E -- '--oidc|--azure-credential|--skip-duplicate'
+          npx --yes "ovsx@$OVSX_VERSION" publish --help | grep -E -- '--trusted-publishing|--skip-duplicate'
+          ls -l dist
+          {
+            echo "## 練習（公開しない）"
+            echo
+            echo '```'
+            cat dist/vsix.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

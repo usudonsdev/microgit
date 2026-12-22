@@ -1,0 +1,43 @@
+# Zenn の記事（articles/）を直して master に入れたら、同じ内容の Qiita の記事も書き換える。
+# 対応表は qiita/items.json、変換は scripts/zenn-to-qiita.mjs、手順と前提は docs/qiita-sync.md。
+name: qiita-sync
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'articles/**'
+      - 'images/**'
+      - 'qiita/items.json'
+      - 'scripts/zenn-to-qiita.mjs'
+      - '.github/workflows/qiita-sync.yml'
+  workflow_dispatch:
+
+# 続けて push したとき、古い内容で新しい内容を上書きしないよう、後から来たものだけを走らせる
+concurrency:
+  group: qiita-sync
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: 変換の確認（API は呼ばない）
+        run: node scripts/zenn-to-qiita.mjs
+      - name: Qiita の記事を書き換える
+        env:
+          QIITA_TOKEN: ${{ secrets.QIITA_TOKEN }}
+        run: |
+          if [ -z "$QIITA_TOKEN" ]; then
+            echo "::error::リポジトリのシークレット QIITA_TOKEN がありません（docs/qiita-sync.md）"
+            exit 1
+          fi
+          node scripts/zenn-to-qiita.mjs --publish

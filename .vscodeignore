@@ -23,6 +23,8 @@ assets/**
 articles/**
 # Zenn の記事の図（リポジトリの直下の images/ は Zenn の決まり）。配らない（#57 で足したのが VSIX に入った）
 images/**
+# Zenn の記事を Qiita に反映する対応表（docs/qiita-sync.md）。配らない
+qiita/**
 markdowns/**
 docs/**
 books/**
@@ -48,3 +50,5 @@ dist/**
 # CI で成果物を落とす場所（package.yml はリポジトリの外に落とすが、手元で同じ名前を使ったときのため）
 artifacts/**
 # 同梱の部品（resources/kernel）は scripts/package-vsix.mjs がターゲットごとに置く。ここでは外さない
+# Drive 版（Web のページ。別の部品で、版は drive-web/package.json）。VSIX には入れない
+drive-web/**

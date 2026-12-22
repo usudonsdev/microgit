@@ -45,9 +45,10 @@ const contributedCommands: string[] = contributes.commands.map((c: { command: st
 const settingKeys: string[] = Object.keys(contributes.configuration.properties);
 
 describe('package.json とソースの一致（改名後の名称）', () => {
-    test('拡張 ID は usudonsdev.vereve、表示名は verEve', () => {
+    // 表示名はストアの検索語を後ろに足している（2026-12-19、docs/release.md §10.3）。名前の部分は verEve のまま
+    test('拡張 ID は usudonsdev.vereve、表示名は verEve で始まる', () => {
         assert.strictEqual(`${pkg.publisher}.${pkg.name}`, 'usudonsdev.vereve');
-        assert.strictEqual(pkg.displayName, 'verEve');
+        assert.strictEqual(pkg.displayName, 'verEve — Local History on every save');
         assert.strictEqual(contributes.configuration.title, 'verEve');
     });
 
@@ -90,8 +91,8 @@ describe('コマンド', () => {
 });
 
 describe('設定キー', () => {
-    test('contributes.configuration のキーは 12 個で、すべて vereve.*', () => {
-        assert.strictEqual(settingKeys.length, 12);
+    test('contributes.configuration のキーは 13 個で、すべて vereve.*', () => {
+        assert.strictEqual(settingKeys.length, 13);
         for (const k of settingKeys) { assert.ok(k.startsWith('vereve.'), k); }
     });
 
