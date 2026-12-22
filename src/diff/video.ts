@@ -90,6 +90,14 @@ export function alignSequences(n: number, m: number, sim: (i: number, j: number)
         }
         return good;
     };
+    /** (a, b) から窓いっぱいまでのうち、同じものの数。run 個続けて違えば次の変更とみなして止める（その先の一致は偶然なので数えない） */
+    const matches = (a: number, b: number) => {
+        const len = Math.min(window, n - a, m - b);
+        let good = 0;
+        let bad = 0;
+        for (let t = 0; t < len && bad < run; t++) { if (sim(a + t, b + t)) { good++; bad = 0; } else { bad++; } }
+        return good;
+    };
     /** 同期点としての値打ち（続けて同じ数）。足りなければ 0 */
     const worth = (a: number, b: number) => {
         const v = stretch(a, b);
@@ -106,7 +114,7 @@ export function alignSequences(n: number, m: number, sim: (i: number, j: number)
         let best: [number, number] | undefined;
         let bestWorth = 0;
         let bestCost = Infinity;
-        let checks = MAX_SYNC_CHECKS; // 確かめる回数の上限（似た場面ばかりの動画で時間を使い切らない）
+        let checks = MAX_SYNC_CHECKS * 5; // 確かめる回数の上限（似た場面ばかりの動画で時間を使い切らない）
         let done = false;
         const rest = (di: number, dj: number) => Math.abs((n - i - di) - (m - j - dj));
         const tryAt = (di: number, dj: number) => {
@@ -128,6 +136,14 @@ export function alignSequences(n: number, m: number, sim: (i: number, j: number)
             if (wa === window) { for (let dj = 0; dj <= wb; dj++) { tryAt(wa, dj); } }
             if (wb === window) { for (let di = 0; di <= wa; di++) { tryAt(di, wb); } }
         } else {
+            // よくある形（消しただけ・足しただけ・同じ長さの差し替え）を、窓の端まで先に調べる。
+            // 旧も新も進める組み合わせは多いので、そちらを先に調べると、似た場面で確かめる回数を使い切る
+            for (let s = 1; s <= Math.max(wa, wb) && !done; s++) {
+                if (s <= wa) { tryAt(s, 0); }
+                if (s <= wb) { tryAt(0, s); }
+                if (s <= wa && s <= wb) { tryAt(s, s); }
+            }
+            checks = MAX_SYNC_CHECKS;
             for (let s = 1; s <= wa + wb && !done && checks > 0; s++) {
                 for (let di = Math.max(0, s - wb); di <= Math.min(wa, s); di++) { tryAt(di, s - di); }
             }
@@ -141,6 +157,21 @@ export function alignSequences(n: number, m: number, sim: (i: number, j: number)
                 const near = Math.abs(v - bestWorth) <= 0.05 * Math.max(v, bestWorth);
                 if (near ? rest(d, d) <= rest(best[0], best[1]) : v > bestWorth) { best = [d, d]; }
                 break;
+            }
+        }
+        if (best && best[0] !== best[1]) {
+            // 動きのゆるい場面では、1〜数コマずれた位置でも長く同じに見える。前後をずらし、窓いっぱいまで見て、同じコマのいちばん多い位置にする
+            const [bi, bj] = best;
+            let top = matches(i + bi, j + bj);
+            for (let k = 1; k <= 2 * run; k++) {
+                for (const e of [-k, k]) {
+                    const di = bj === 0 || bi > bj ? bi + e : bi;
+                    const dj = di === bi ? bj + e : bj;
+                    if (di < 0 || dj < 0 || di + dj === 0 || i + di >= n || j + dj >= m) { continue; }
+                    const v = matches(i + di, j + dj);
+                    // 同点なら、残りの長さがそろうほう
+                    if (v > top || (v === top && rest(di, dj) < rest(best[0], best[1]))) { top = v; best = [di, dj]; }
+                }
             }
         }
         if (best) {

@@ -156,6 +156,14 @@ describe('動画：近い変更・先頭の変更（#2・#3）', () => {
         for (let k = 0; k < a.length; k += 100) { b.push(...a.slice(k, k + 100), ...other(25)); }
         assert.ok(align(a, b).every(([t]) => t === 'inserted'));
     });
+    it('動きのゆるい場面でも、切り取った長さがずれない', () => {
+        // 隣のコマとの差が、多くの場所で閾値より小さい：数コマずれた位置でも「同じ」に見える
+        const slow = Array.from({ length: 1200 }, (_, k) => 60 * Math.sin(k / 100) + 20 * Math.sin(k / 30));
+        assert.deepEqual(align(slow, slow.slice(90)), [['deleted', 0, 90, 0, 0]]);
+        const mid = align(slow, [...slow.slice(0, 500), ...slow.slice(560)]);
+        assert.equal(mid.length, 1, JSON.stringify(mid));
+        assert.equal((mid[0][2] as number) - (mid[0][1] as number), 60);
+    });
     it('先頭への追加・先頭の切り取り・末尾の差し替え', () => {
         assert.deepEqual(align(a, [...other(90), ...a]), [['inserted', 0, 0, 0, 90]]);
         assert.deepEqual(align(a, a.slice(90)), [['deleted', 0, 90, 0, 0]]);
