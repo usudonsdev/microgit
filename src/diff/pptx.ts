@@ -30,6 +30,8 @@ interface Shape {
     turn: string;
     /** 書式の観点ごとの指紋 */
     look: Record<string, string>;
+    /** 文字の書式の並びの、文字の数（どの語が太字か）。文字が同じときだけ比べる */
+    runLens: string;
     /** 画像（p:pic）なら、参照先の部品の中身の指紋 */
     media?: string;
     isPic: boolean;
@@ -58,7 +60,7 @@ interface Deck {
 
 export const pptxDriver: DiffDriver = {
     id: 'pptx',
-    version: 2,
+    version: 3,
     label: 'PowerPoint',
     matches: (path, head) => EXTS.has(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx): Promise<SlidesDiff> {
@@ -198,6 +200,7 @@ function compareSlide(a: Slide, b: Slide, oldIndex: number, newIndex: number, if
         res.notesChange = { oldText: a.notes, newText: b.notes, inline: diffInline(a.notes ?? '', b.notes ?? '') };
     }
     const aspects = changedAspects(a.look, b.look);
+    if (orderChanged(a.shapes, b.shapes)) { aspects.push('図形の重なりの順'); }
     if (aspects.length) { res.aspects = aspects; }
     if (ifChanged === 'modified' && shapes.length === 0 && !res.notesChange && !res.aspects) { res.status = 'unchanged'; }
     return res;
@@ -206,6 +209,20 @@ function compareSlide(a: Slide, b: Slide, oldIndex: number, newIndex: number, if
 /** 指紋の違う観点の名前 */
 function changedAspects(a: Record<string, string>, b: Record<string, string>): string[] {
     return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((k) => (a[k] ?? '') !== (b[k] ?? ''));
+}
+
+/** 両方の版にある図形（id と名前で対応）の、重なりの順（文書の順）が入れ替わったか */
+function orderChanged(a: Shape[], b: Shape[]): boolean {
+    const key = (s: Shape) => `${s.isPic ? 'p' : 's'}:${s.id}:${s.name}`;
+    const at = new Map(a.map((s, i) => [key(s), i]));
+    let last = -1;
+    for (const s of b) {
+        const i = at.get(key(s));
+        if (i === undefined) { continue; }
+        if (i < last) { return true; }
+        last = i;
+    }
+    return false;
 }
 
 function samePos(a: Shape, b: Shape): boolean {
@@ -255,6 +272,7 @@ function compareShapes(a: Shape[], b: Shape[]): ShapeChange[] {
             changed = true;
         }
         const aspects = changedAspects(x.look, y.look);
+        if (x.text === y.text && x.runLens !== y.runLens && !aspects.includes('文字の書式')) { aspects.push('文字の書式'); }
         if (aspects.length) { c.formatAspects = aspects; changed = true; }
         if (!samePos(x, y)) { c.moved = true; changed = true; }
         if (changed) { out.push(c); }
@@ -301,16 +319,22 @@ function readDeck(zip: ZipReader): Deck {
     const pres = parseXml(zip.readText(main)!);
     const list = firstChild(pres, 'sldIdLst');
     const slides: Slide[] = [];
+    // スライドへのリンクは、リンク先の中身ではなく、どのスライドかで比べる（リンク先を編集しただけで、リンク元を変更にしない）
+    const ids = new Map<string, string>();
+    for (const sid of list ? childrenNamed(list, 'sldId') : []) {
+        const t = rels.get(prefixedAttr(sid, 'id') ?? '');
+        if (t) { ids.set(t.target, sid.attrs.id ?? ''); }
+    }
     for (const sid of list ? childrenNamed(list, 'sldId') : []) {
         const rid = prefixedAttr(sid, 'id');
         const target = rid ? rels.get(rid) : undefined;
         if (!target || target.external || !zip.has(target.target)) { continue; }
-        slides.push(readSlide(zip, target.target, known));
+        slides.push(readSlide(zip, target.target, known, ids));
     }
     return { slides, known };
 }
 
-function readSlide(zip: ZipReader, part: string, known: Set<string>): Slide {
+function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: Map<string, string>): Slide {
     known.add(part);
     const relsPath = relsPathOf(part);
     known.add(relsPath);
@@ -320,6 +344,7 @@ function readSlide(zip: ZipReader, part: string, known: Set<string>): Slide {
     const mediaOf = (rid: string) => {
         const r = rels.get(rid);
         if (!r || r.external) { return r ? `外部:${r.target}` : undefined; }
+        if (/\/slide$/.test(r.type)) { return `スライド:${slideIds.get(r.target) ?? r.target}`; }
         if (/\/(image|media|video|audio)$/.test(r.type)) { known.add(r.target); }
         return zip.fingerprint(r.target);
     };
@@ -352,20 +377,44 @@ function readShapes(root: XmlElement, mediaOf: (rid: string) => string | undefin
     const tree = findAll(root, 'spTree')[0];
     if (!tree) { return []; }
     const out: Shape[] = [];
-    const stack: XmlElement[] = tree.children.filter(isElement).reverse();
+    // グループを動かす・拡大すると、中の図形の xfrm はそのままで見た目の位置が変わるので、グループの変換を掛けた位置で比べる
+    interface Xf { sx: number; sy: number; dx: number; dy: number; turn: string }
+    const stack: { el: XmlElement; xf: Xf }[] = tree.children.filter(isElement).reverse().map((el) => ({ el, xf: { sx: 1, sy: 1, dx: 0, dy: 0, turn: '' } }));
     while (stack.length) {
-        const el = stack.pop()!;
+        const { el, xf } = stack.pop()!;
         const ln = localName(el.name);
         if (ln === 'grpSp' || ln === 'AlternateContent' || ln === 'Choice') {
             // グループと互換用の入れ物：中身を順に辿る（AlternateContent は最初の Choice だけ）
             const kids = ln === 'AlternateContent' ? el.children.filter(isElement).filter((c) => localName(c.name) === 'Choice').slice(0, 1) : el.children.filter(isElement);
-            for (let k = kids.length - 1; k >= 0; k--) { stack.push(kids[k]); }
+            let inner = xf;
+            const g = ln === 'grpSp' ? firstChild(el, 'grpSpPr') : undefined;
+            const gx = g ? firstChild(g, 'xfrm') : undefined;
+            if (gx) {
+                const v = (n: string, a: string) => Number(firstChild(gx, n)?.attrs[a] ?? 0) || 0;
+                const sx = v('chExt', 'cx') ? v('ext', 'cx') / v('chExt', 'cx') : 1;
+                const sy = v('chExt', 'cy') ? v('ext', 'cy') / v('chExt', 'cy') : 1;
+                inner = {
+                    sx: xf.sx * sx, sy: xf.sy * sy,
+                    dx: xf.dx + xf.sx * (v('off', 'x') - v('chOff', 'x') * sx), dy: xf.dy + xf.sy * (v('off', 'y') - v('chOff', 'y') * sy),
+                    turn: xf.turn + turnOf(gx),
+                };
+            }
+            for (let k = kids.length - 1; k >= 0; k--) { stack.push({ el: kids[k], xf: inner }); }
             continue;
         }
         if (ln !== 'sp' && ln !== 'pic' && ln !== 'graphicFrame' && ln !== 'cxnSp') { continue; }
-        out.push(readShape(el, ln === 'pic', mediaOf));
+        const s = readShape(el, ln === 'pic', mediaOf);
+        if (s.pos.length) { s.pos = [xf.dx + xf.sx * s.pos[0], xf.dy + xf.sy * s.pos[1], xf.sx * s.pos[2], xf.sy * s.pos[3]]; }
+        s.turn = xf.turn + s.turn;
+        out.push(s);
     }
     return out;
+}
+
+/** 回転と反転 */
+function turnOf(xfrm: XmlElement): string {
+    const t = [xfrm.attrs.rot, xfrm.attrs.flipH, xfrm.attrs.flipV].map((v) => (!v || v === '0' || v === 'false' ? '' : v)).join(',');
+    return t === ',,' ? '' : t;
 }
 
 function readShape(el: XmlElement, isPic: boolean, mediaOf: (rid: string) => string | undefined): Shape {
@@ -382,7 +431,7 @@ function readShape(el: XmlElement, isPic: boolean, mediaOf: (rid: string) => str
         const off = firstChild(xfrm, 'off');
         const ext = firstChild(xfrm, 'ext');
         pos = [off?.attrs.x, off?.attrs.y, ext?.attrs.cx, ext?.attrs.cy].map((v) => Number(v ?? 0) || 0);
-        turn = [xfrm.attrs.rot, xfrm.attrs.flipH, xfrm.attrs.flipV].map((v) => (!v || v === '0' || v === 'false' ? '' : v)).join(',');
+        turn = turnOf(xfrm);
     }
     let media: string | undefined;
     if (isPic) {
@@ -390,7 +439,7 @@ function readShape(el: XmlElement, isPic: boolean, mediaOf: (rid: string) => str
         const rid = blip ? prefixedAttr(blip, 'embed') ?? prefixedAttr(blip, 'link') : undefined;
         media = rid ? mediaOf(rid) : undefined;
     }
-    return { id: cnv?.attrs.id ?? '', name: cnv?.attrs.name ?? '', text: shapeText(el), pos, turn, look: shapeLook(el, spPr, mediaOf), media, isPic, ph };
+    return { id: cnv?.attrs.id ?? '', name: cnv?.attrs.name ?? '', text: shapeText(el), pos, turn, ...shapeLook(el, spPr, mediaOf), media, isPic, ph };
 }
 
 /**
@@ -414,27 +463,32 @@ function normXml(el: XmlElement, mediaOf: (rid: string) => string | undefined): 
 const FILLS = new Set(['solidFill', 'gradFill', 'blipFill', 'pattFill', 'noFill', 'grpFill']);
 
 /** 図形の書式を、観点ごとの指紋に */
-function shapeLook(el: XmlElement, spPr: XmlElement | undefined, mediaOf: (rid: string) => string | undefined): Record<string, string> {
+function shapeLook(el: XmlElement, spPr: XmlElement | undefined, mediaOf: (rid: string) => string | undefined): { look: Record<string, string>; runLens: string } {
     const kids = spPr ? spPr.children.filter(isElement) : [];
     const pick = (f: (ln: string) => boolean) => kids.filter((c) => f(localName(c.name))).map((c) => normXml(c, mediaOf)).join('');
     const style = firstChild(el, 'style');
     // 画像の切り抜き・明るさなど（画像そのものは media で比べる）
     const blipFill = firstChild(el, 'blipFill');
-    // 文字の書式：同じ書式の文字の並びをつないだ (書式, 文字の数) の列。文字の中身の変更は text で見るので、書式の並びだけを比べる
+    // 文字の書式：同じ書式の文字の並びをつないだ列。文字の中身の変更は text で見るので、look では書式の並びだけを比べる。
+    // 文字が同じときは、並びごとの文字の数（lens）も比べる（太字にする語を変えた、を見つける）
     const runs: string[] = [];
+    const lens: number[] = [];
     for (const p of findAll(el, 'p')) {
         const ppr = firstChild(p, 'pPr');
         runs.push(`P${ppr ? normXml(ppr, mediaOf) : ''}`);
+        lens.push(0);
         for (const r of p.children.filter(isElement)) {
             const ln = localName(r.name);
             if (ln !== 'r' && ln !== 'fld') { continue; }
             const rpr = firstChild(r, 'rPr');
             const k = rpr ? normXml(rpr, mediaOf).replace('<a:rPr/>', '') : '';
-            if (runs[runs.length - 1] !== k) { runs.push(k); }
+            if (runs[runs.length - 1] !== k) { runs.push(k); lens.push(0); }
+            lens[lens.length - 1] += findAll(r, 't').reduce((n, t) => n + textContent(t).length, 0);
         }
     }
     const tbl = findAll(el, 'tbl')[0];
-    return {
+    const bodyPr = findAll(el, 'bodyPr')[0];
+    const look = {
         '塗りつぶし': pick((n) => FILLS.has(n)),
         '線': pick((n) => n === 'ln'),
         '形': pick((n) => n === 'prstGeom' || n === 'custGeom'),
@@ -442,8 +496,11 @@ function shapeLook(el: XmlElement, spPr: XmlElement | undefined, mediaOf: (rid: 
         '図形のスタイル': style ? normXml(style, mediaOf) : '',
         '画像の調整': blipFill ? normXml(blipFill, () => '') : '',
         '文字の書式': runs.join('\u0001'),
+        // 自動の縮小の割合（fontScale など）は、文字の量で変わる計算の結果なので外す
+        '文字の配置': bodyPr ? normXml(bodyPr, mediaOf).replace(/ (?:fontScale|lnSpcReduction)="[^"]*"/g, '') : '',
         '表の書式': tbl ? [...findAll(tbl, 'tblPr'), ...findAll(tbl, 'gridCol'), ...findAll(tbl, 'tcPr')].map((e) => normXml(e, mediaOf)).join('') : '',
     };
+    return { look, runLens: lens.join(',') };
 }
 
 /** 図形の文字。段落（a:p）を改行でつなぐ。表（a:tbl）のセルの段落も同じ */

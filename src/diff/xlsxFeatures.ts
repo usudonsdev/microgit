@@ -21,7 +21,14 @@ export interface FeatureItem {
     text: string;
     /** 比べる指紋（text より細かい。text が同じでも sig が違えば変更） */
     sig: string;
+    /** 位置と大きさ（EMU。左上・右下のセルの中のずれ）。POS_TOLERANCE までの違いは同じとみなす */
+    pos?: number[];
 }
+
+/** 保存のたびの丸めの揺れ（LibreOffice は 360 EMU ずつ変える）を変更にしない。1270 EMU は 0.1 ポイント */
+const POS_TOLERANCE = 1270;
+/** 場所が「グラフ 1」のような並び順の番号の種類。1 つ消すと番号がずれるので、中身を先に対応づける */
+const ORDINAL_KINDS = new Set<FeatureKind>(['chart', 'image', 'shape']);
 
 /** シートの XML のうち、セルの部分（sheetData）を除いた残りがこれより大きければ読まない（DOM にするため） */
 const MAX_TAIL = 32 * 1024 * 1024;
@@ -97,6 +104,24 @@ export function sheetItems(tail: string, zip: ZipReader, part: string, dxfs: rea
             boolAttr(v.attrs.showErrorMessage) ? [v.attrs.errorTitle, v.attrs.error].filter(Boolean).join('：') : '',
         ].filter(Boolean).join(' / ');
         add('validation', mapRanges(v.attrs.sqref ?? '', map), `${DV_TYPES[type] ?? type} ${cond}${note ? `（${note}）` : ''}`.trim());
+    }
+    // 拡張（x14）：Excel は、別のシートを参照する入力規則や新しい条件付き書式をここに書く
+    const ext = firstChild(root, 'extLst');
+    if (ext) {
+        const rest: string[] = [];
+        for (const e of childrenNamed(ext, 'ext')) {
+            const dvx = firstChild(e, 'dataValidations');
+            for (const v of dvx ? childrenNamed(dvx, 'dataValidation') : []) {
+                const type = v.attrs.type ?? 'none';
+                const fs = ['formula1', 'formula2'].map((n) => { const x = firstChild(v, n); return x ? map(textContent(x)) : ''; });
+                const sq = firstChild(v, 'sqref');
+                const cond = type === 'list' || type === 'custom' || type === 'none' ? fs[0] : condition(v.attrs.operator ?? 'between', fs);
+                add('validation', mapRanges(sq ? textContent(sq) : '', map), `${DV_TYPES[type] ?? type} ${cond}`.trim());
+            }
+            if (!dvx) { rest.push(serialize(e).replace(/ (?:[A-Za-z0-9]+:)?(?:uid|id)="[^"]*"/g, '')); }
+        }
+        // 中身は読まないが、変わったことは出す。式の番地は移せないので、行・列の挿入だけでも出ることがある
+        if (rest.length) { add('setting', '拡張の設定', '（中身は読んでいない）', rest.join('')); }
     }
     const links = firstChild(root, 'hyperlinks');
     for (const h of links ? childrenNamed(links, 'hyperlink') : []) {
@@ -191,6 +216,12 @@ function drawingItems(zip: ZipReader, part: string, map: MapFormula): FeatureIte
         const num = (n: string) => Number(from && firstChild(from, n) ? textContent(firstChild(from, n)!) : NaN);
         const cell = from && Number.isInteger(num('row')) && Number.isInteger(num('col')) ? map(a1(num('row') + 1, num('col') + 1)) : '';
         const at = cell && !cell.includes('#REF!') ? cell : '';
+        // 右下のセル（大きさ）と、セルの中のずれ
+        const to = firstChild(anchor, 'to');
+        const val = (e: XmlElement | undefined, n: string) => { const x = e ? firstChild(e, n) : undefined; return x ? Number(textContent(x)) || 0 : 0; };
+        const end = to ? map(a1(val(to, 'row') + 1, val(to, 'col') + 1)) : '';
+        const ext = firstChild(anchor, 'ext');
+        const pos = [val(from, 'colOff'), val(from, 'rowOff'), val(to, 'colOff'), val(to, 'rowOff'), Number(ext?.attrs.cx ?? 0) || 0, Number(ext?.attrs.cy ?? 0) || 0];
         const name = [...descendants(anchor)].find((e) => localName(e.name) === 'cNvPr')?.attrs.name ?? '';
         const ref = (local: string, attr: string) => {
             const e = findAll(anchor, local)[0];
@@ -201,7 +232,7 @@ function drawingItems(zip: ZipReader, part: string, map: MapFormula): FeatureIte
         const push = (kind: FeatureKind, label: string, text: string, sig: string) => {
             count[kind] = (count[kind] ?? 0) + 1;
             // 名前は保存のたびに変わりうるので、場所は種類ごとの番号にする
-            out.push({ kind, where: `${label} ${count[kind]}`, text: `${text}${at ? `（${at}）` : ''}`, sig: `${sig}\u0001${at}` });
+            out.push({ kind, where: `${label} ${count[kind]}`, text: `${text}${at ? `（${at}）` : ''}`, sig: `${sig}\u0001${at}\u0001${end}`, pos });
         };
         const chart = ref('chart', 'id');
         const image = ref('blip', 'embed');
@@ -209,13 +240,22 @@ function drawingItems(zip: ZipReader, part: string, map: MapFormula): FeatureIte
             const c = readChart(parseXml(zip.readText(chart)!), map);
             push('chart', 'グラフ', c.text, `${c.text}\u0001${c.look}`);
         } else if (image) {
-            push('image', '画像', name, zip.fingerprint(image) ?? '');
+            push('image', '画像', name, `${zip.fingerprint(image) ?? ''}\u0001${lookOf(anchor)}`);
         } else {
             const text = richText(anchor);
-            push('shape', '図形', text || name, text || name);
+            push('shape', '図形', text || name, `${text || name}\u0001${lookOf(anchor)}`);
         }
     }
     return out;
+}
+
+/** 画像・図形の見た目（塗り・線・形・文字の書式など）の指紋。名前・番号・関係の番号と、位置（anchor で見る）は外す */
+function lookOf(anchor: XmlElement): string {
+    const body = anchor.children.filter(isElement).find((e) => /^(sp|pic|grpSp|cxnSp|graphicFrame)$/.test(localName(e.name)));
+    if (!body) { return ''; }
+    return serialize(body)
+        .replace(/<(?:\w+:)?cNvPr\b[^<>]*>/g, '').replace(/ r:(?:embed|link|id)="[^"]*"/g, '')
+        .replace(/<a:(?:off|ext|chOff|chExt) [^<>]*>/g, '').replace(/ (?:lang|altLang|dirty|err|noProof)="[^"]*"/g, '');
 }
 
 /** グラフの種類・題・系列（参照するセルの範囲）。look は、数値の写しを除いた見た目の設定の指紋 */
@@ -242,8 +282,15 @@ function readChart(root: XmlElement, map: MapFormula): { text: string; look: str
     const titleEl = firstChild(chart, 'title');
     const title = titleEl ? richText(titleEl) : '';
     const text = `${kinds.join('・') || 'グラフ'}グラフ${title ? `「${title}」` : ''}${series.length ? ` 系列：${series.join(' / ')}` : ''}`;
-    // 見た目：色など。数値の写し・式・言語・LibreOffice が毎回変える細かい値は外す
-    const look = findAll(root, 'spPr').map((e) => [...descendants(e)].filter((d) => /Clr$|Fill$/.test(localName(d.name))).map((d) => `${localName(d.name)}${(d.attrs.val ?? '').toLowerCase()}`).join(',')).join(';');
+    // それ以外の設定（軸・凡例・積み上げ・色など）は、数値の写しと式（上で比べる）・言語・拡張を外した全体の指紋で比べる
+    const look = serialize(root)
+        .replace(/<c:(numCache|strCache|multiLvlStrCache)>[\s\S]*?<\/c:\1>/g, '')
+        .replace(/<c:f>[^<]*<\/c:f>/g, '')
+        .replace(/<c:lang [^<>]*>|<c:date1904 [^<>]*>|<c:externalData[\s\S]*?<\/c:externalData>/g, '')
+        // 軸の番号は保存のたびに振り直される
+        .replace(/<c:(?:axId|crossAx) [^<>]*>/g, '').replace(/ sourceLinked="[^"]*"/g, '')
+        .replace(/ (?:lang|altLang|dirty|err|xmlns:\w+)="[^"]*"/g, '')
+        .replace(/srgbClr val="([0-9a-fA-F]{6})"/g, (_m, c: string) => `srgbClr val="${c.toUpperCase()}"`);
     return { text, look };
 }
 
@@ -270,13 +317,14 @@ export function compareItems(a: readonly FeatureItem[], b: readonly FeatureItem[
     const out: FeatureChange[] = [];
     let ra = [...a];
     let rb = [...b];
-    const match = (key: (x: FeatureItem) => string, onMatch: (o: FeatureItem, n: FeatureItem) => void) => {
+    const match = (key: (x: FeatureItem) => string | undefined, onMatch: (o: FeatureItem, n: FeatureItem) => void) => {
         const byKey = new Map<string, FeatureItem[]>();
-        for (const x of ra) { const k = key(x); const l = byKey.get(k); if (l) { l.push(x); } else { byKey.set(k, [x]); } }
+        for (const x of ra) { const k = key(x); if (k === undefined) { continue; } const l = byKey.get(k); if (l) { l.push(x); } else { byKey.set(k, [x]); } }
         for (const l of byKey.values()) { l.reverse(); }
         const usedA = new Set<FeatureItem>();
         rb = rb.filter((n) => {
-            const o = byKey.get(key(n))?.pop();
+            const k = key(n);
+            const o = k === undefined ? undefined : byKey.get(k)?.pop();
             if (!o) { return true; }
             usedA.add(o);
             onMatch(o, n);
@@ -285,12 +333,19 @@ export function compareItems(a: readonly FeatureItem[], b: readonly FeatureItem[
         ra = ra.filter((x) => !usedA.has(x));
     };
     const S = '\u0002';
-    match((x) => [x.kind, x.where, x.sig].join(S), () => undefined);
-    match((x) => [x.kind, x.where].join(S), (o, n) => out.push({
+    const samePos = (o: FeatureItem, n: FeatureItem) => !o.pos || !n.pos || o.pos.every((v, k) => Math.abs(v - n.pos![k]) <= POS_TOLERANCE);
+    const modified = (o: FeatureItem, n: FeatureItem) => out.push({
         kind: n.kind, status: 'modified', where: n.where, old: o.text, new: n.text,
-        ...(o.text === n.text ? { note: '見た目の設定が変わった' } : {}),
-    }));
-    match((x) => [x.kind, x.sig].join(S), (o, n) => out.push({ kind: n.kind, status: 'modified', where: n.where, oldWhere: o.where, old: o.text, new: n.text }));
+        ...(o.text === n.text ? { note: o.sig === n.sig || sameLook(o, n) ? '位置・大きさが変わった' : '見た目の設定が変わった' } : {}),
+    });
+    /** 指紋の最初の部分（場所を除いたもの）が同じか */
+    const sameLook = (o: FeatureItem, n: FeatureItem) => ORDINAL_KINDS.has(n.kind) && o.sig.split('\u0001').slice(0, -2).join() === n.sig.split('\u0001').slice(0, -2).join();
+    const onSame = (o: FeatureItem, n: FeatureItem) => { if (!samePos(o, n)) { modified(o, n); } };
+    match((x) => [x.kind, x.where, x.sig].join(S), onSame);
+    // 並び順の番号の種類は、番号が変わっても中身が同じなら同じもの（前のグラフを消すと番号がずれる）
+    match((x) => (ORDINAL_KINDS.has(x.kind) ? [x.kind, x.sig].join(S) : undefined), onSame);
+    match((x) => [x.kind, x.where].join(S), modified);
+    match((x) => (ORDINAL_KINDS.has(x.kind) ? undefined : [x.kind, x.sig].join(S)), (o, n) => out.push({ kind: n.kind, status: 'modified', where: n.where, oldWhere: o.where, old: o.text, new: n.text }));
     for (const n of rb) { out.push({ kind: n.kind, status: 'added', where: n.where, new: n.text }); }
     for (const o of ra) { out.push({ kind: o.kind, status: 'deleted', where: o.where, old: o.text }); }
     return out;

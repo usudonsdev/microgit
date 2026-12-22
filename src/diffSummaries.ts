@@ -36,11 +36,16 @@ export interface DiffSummariesDeps {
     /** 新しい要約がそろった（画面を更新する） */
     onReady(): void;
     delayMs?: number;
+    /** 計算のしかたの版（差分ドライバの版）。変わったら、残してある要約を使わず計算し直す */
+    version?: string;
 }
+
+/** 失敗したもの（例外）を試し直す回数の上限 */
+const MAX_TRIES = 3;
 
 export class DiffSummaries {
     private readonly map = new Map<string, string>();
-    private readonly tried = new Set<string>();
+    private readonly tried = new Map<string, number>();
     private queue: SummaryRequest[] = [];
     private running = false;
     private disposed = false;
@@ -51,7 +56,7 @@ export class DiffSummaries {
 
     /** 計算済みの要約を入れる（利用者が「差分」を開いたとき） */
     set(hash: string, summary: string): void {
-        if (this.map.get(hash) === summary) { return; }
+        if (this.disposed || this.map.get(hash) === summary) { return; }
         this.map.delete(hash);
         this.map.set(hash, summary);
         while (this.map.size > MAX_SUMMARIES) { this.map.delete(this.map.keys().next().value!); }
@@ -61,7 +66,7 @@ export class DiffSummaries {
     /** まだ無いものを計算の列に入れる。前の列は置き換える（いま見えている履歴の分だけ計算する） */
     request(reqs: readonly SummaryRequest[]): void {
         if (this.disposed) { return; }
-        this.queue = reqs.filter((r) => !this.map.has(r.hash) && !this.tried.has(r.hash));
+        this.queue = reqs.filter((r) => !this.map.has(r.hash) && (this.tried.get(r.hash) ?? 0) < MAX_TRIES);
         if (this.queue.length && !this.running) { void this.run(); }
     }
 
@@ -76,8 +81,15 @@ export class DiffSummaries {
             while (!this.disposed && this.queue.length) {
                 if (this.deps.busy()) { await wait(); continue; }
                 const req = this.queue.shift()!;
-                this.tried.add(req.hash);
-                const s = await this.deps.compute(req).catch(() => undefined);
+                let s: string | undefined;
+                try {
+                    s = await this.deps.compute(req);
+                    this.tried.set(req.hash, MAX_TRIES); // 出せないと分かったものは、もう試さない
+                } catch {
+                    // ブランチの切り替えの途中など、そのときだけの失敗かもしれないので、次の更新でもう一度試す
+                    this.tried.set(req.hash, (this.tried.get(req.hash) ?? 0) + 1);
+                }
+                if (this.disposed) { return; }
                 if (s) { this.set(req.hash, s); found = true; }
             }
         } finally { this.running = false; }
@@ -89,17 +101,20 @@ export class DiffSummaries {
         try { text = fs.readFileSync(this.file, 'utf8'); } catch { return; }
         for (const line of text.split('\n')) {
             try {
-                const [h, s] = JSON.parse(line) as [unknown, unknown];
+                const [h, s, v] = JSON.parse(line) as [unknown, unknown, unknown];
+                if (v !== (this.deps.version ?? '')) { continue; }
                 if (typeof h === 'string' && typeof s === 'string') { this.map.set(h, s); }
             } catch { /* 壊れた行は捨てる */ }
         }
     }
 
     private save(): void {
+        // .microgit/ はブランチごとに退避される。無いときに作り直すと、戻すときの邪魔になるので書かない
+        if (!fs.existsSync(path.dirname(path.dirname(this.file)))) { return; }
         try {
             fs.mkdirSync(path.dirname(this.file), { recursive: true });
             const tmp = `${this.file}.${process.pid}.tmp`;
-            fs.writeFileSync(tmp, [...this.map].map((e) => JSON.stringify(e)).join('\n'));
+            fs.writeFileSync(tmp, [...this.map].map(([h, s]) => JSON.stringify([h, s, this.deps.version ?? ''])).join('\n'));
             fs.renameSync(tmp, this.file);
         } catch { /* 残せなくても、計算し直せばよい */ }
     }

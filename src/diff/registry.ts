@@ -22,6 +22,9 @@ export const DRIVERS: readonly DiffDriver[] = [
     binaryDriver,
 ];
 
+/** 全ドライバの版をつないだもの。変わったら、残してある要約（diffSummaries.ts）を計算し直す */
+export const DRIVERS_VERSION = DRIVERS.map((d) => `${d.id}${d.version}`).join(',');
+
 /** path と、旧版か新版の先頭（最大 4 KiB）から、使うドライバを選ぶ */
 export function selectDriver(path: string, head: Buffer): DiffDriver {
     for (const d of DRIVERS) {

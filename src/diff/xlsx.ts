@@ -15,7 +15,7 @@
  */
 import { otherPartChanges, looksLikeZip, ZipReader } from './zip';
 import { childrenNamed, decodeEntities, firstChild, parseRels, parseXml, textContent, XmlElement, localName, isElement } from './xml';
-import { alignGrids, cellKey, colName, diffGrids, Grid, GridAlignment, plainSheetQuotes, setComparisonFormula, shiftFormula, parseA1 } from './table';
+import { alignGrids, cellKey, colName, diffGrids, Grid, GridAlignment, dropOwnSheet, plainSheetQuotes, sheetQualifier, setComparisonFormula, shiftFormula, parseA1 } from './table';
 import { alignmentText, borderText, boolAttr, dateKind, DateKind, fillText, fontText, normNumFmt, protectionText, serialToText } from './xlsxFormat';
 import { compareItems, featureParts, nameItems, sheetItems } from './xlsxFeatures';
 import { CellSnapshot, DiffContext, DiffDriver, DiffInput, DiffLimitError, DiffFormatError, FeatureChange, SheetDiff, TableDiff, baseOf, extOf } from './types';
@@ -159,7 +159,8 @@ function siText(si: XmlElement): string {
  * 閉じタグが見つからなければ、そこで終わる
  */
 function* scanElements(text: string, name: string): Generator<[string, string]> {
-    const open = new RegExp(`<(?:\\w+:)?${name}\\b([^>]*?)(/?)>`, 'g');
+    // 属性の中に < は書けないので、< をまたがない（開きタグの終わりが無いものが並んでいても、毎回先まで読まない）
+    const open = new RegExp(`<(?:\\w+:)?${name}\\b([^<>]*?)(/?)>`, 'g');
     const close = new RegExp(`</(?:\\w+:)?${name}>`, 'g');
     let m: RegExpExecArray | null;
     while ((m = open.exec(text))) {
@@ -174,11 +175,24 @@ function* scanElements(text: string, name: string): Generator<[string, string]> 
 
 const MAX_ROWS = 1_048_576;
 const MAX_COLS = 16_384;
-const RE_F = /<(?:\w+:)?f\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:\w+:)?f>)/;
-const RE_V = /<(?:\w+:)?v\b[^>]*>([\s\S]*?)<\/(?:\w+:)?v>/;
-const RE_IS = /<(?:\w+:)?is\b[^>]*>([\s\S]*?)<\/(?:\w+:)?is>/;
-const RE_T = /<(?:\w+:)?t\b[^>]*>([\s\S]*?)<\/(?:\w+:)?t>/g;
-const RE_MERGE = /<(?:\w+:)?mergeCell\b[^>]*\bref\s*=\s*"([^"]+)"/g;
+/** 最初の name の要素。閉じタグが無ければ undefined。start・end は要素全体の位置 */
+function firstElement(text: string, name: string): { attrs: string; inner: string; start: number; end: number } | undefined {
+    let re = FIRST_RE.get(name);
+    if (!re) {
+        re = [new RegExp(`<(?:\\w+:)?${name}\\b([^<>]*?)(/?)>`, 'g'), new RegExp(`</(?:\\w+:)?${name}>`, 'g')];
+        FIRST_RE.set(name, re);
+    }
+    const [open, close] = re;
+    open.lastIndex = 0;
+    const m = open.exec(text);
+    if (!m) { return undefined; }
+    if (m[2] === '/') { return { attrs: m[1], inner: '', start: m.index, end: open.lastIndex }; }
+    close.lastIndex = open.lastIndex;
+    const c = close.exec(text);
+    if (!c) { return undefined; }
+    return { attrs: m[1], inner: text.slice(open.lastIndex, c.index), start: m.index, end: close.lastIndex };
+}
+const FIRST_RE = new Map<string, [RegExp, RegExp]>();
 
 function attr(s: string, name: string): string | undefined {
     const m = new RegExp(`(?:^|\\s)${name}\\s*=\\s*("([^"]*)"|'([^']*)')`).exec(s);
@@ -194,9 +208,9 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
     let rows = 0;
     let cols = 0;
     let rowNo = 0;
-    const sd = /<(?:\w+:)?sheetData\b[^>]*?(?:\/>|>([\s\S]*?)<\/(?:\w+:)?sheetData>)/.exec(xml);
-    const data = sd?.[1] ?? '';
-    const tail = sd ? xml.slice(0, sd.index) + xml.slice(sd.index + sd[0].length) : xml;
+    const sd = firstElement(xml, 'sheetData');
+    const data = sd?.inner ?? '';
+    const tail = sd ? xml.slice(0, sd.start) + xml.slice(sd.end) : xml;
     const hiddenRows: number[] = [];
     for (const [rowAttrs, body] of scanElements(data, 'row')) {
         const rAttr = attr(rowAttrs, 'r');
@@ -216,10 +230,10 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
             const t = attr(cm[1], 't') ?? 'n';
             const s = attr(cm[1], 's');
             const snap: CellSnapshot = { t };
-            const fm = RE_F.exec(inner);
+            const fm = firstElement(inner, 'f');
             if (fm) {
-                const fAttrs = fm[1];
-                let f = decodeEntities(fm[2] ?? '');
+                const fAttrs = fm.attrs;
+                let f = decodeEntities(fm.inner);
                 const ft = attr(fAttrs, 't');
                 const si = attr(fAttrs, 'si');
                 if (ft === 'shared' && si !== undefined) {
@@ -230,19 +244,20 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
                 }
                 if (f) { snap.f = f; }
             }
-            const vm = RE_V.exec(inner);
+            const vm = firstElement(inner, 'v');
             if (t === 'inlineStr') {
-                const im = RE_IS.exec(inner);
+                const im = firstElement(inner, 'is');
                 if (im) {
                     let txt = '';
-                    RE_T.lastIndex = 0;
-                    let tm: RegExpExecArray | null;
-                    while ((tm = RE_T.exec(im[1].replace(/<(?:\w+:)?rPh\b[\s\S]*?<\/(?:\w+:)?rPh>/g, '')))) { txt += decodeEntities(tm[1]); }
+                    // ふりがな（rPh）の中の文字は外す
+                    let rest = im.inner;
+                    for (let ph = firstElement(rest, 'rPh'); ph; ph = firstElement(rest, 'rPh')) { rest = rest.slice(0, ph.start) + rest.slice(ph.end); }
+                    for (const [, x] of scanElements(rest, 't')) { txt += decodeEntities(x); }
                     snap.v = txt;
                 }
                 snap.t = 's';
             } else if (vm) {
-                const raw = decodeEntities(vm[1]);
+                const raw = decodeEntities(vm.inner);
                 if (t === 's') {
                     const idx = parseInt(raw, 10);
                     snap.v = book.shared[idx] ?? '';
@@ -278,9 +293,10 @@ function readSheet(book: Book, part: string, ctx: DiffContext, budget: { cells: 
         }
     }
     const merges: string[] = [];
-    RE_MERGE.lastIndex = 0;
-    let mm: RegExpExecArray | null;
-    while ((mm = RE_MERGE.exec(tail))) { merges.push(mm[1]); }
+    for (const [a] of scanElements(firstElement(tail, 'mergeCells')?.inner ?? '', 'mergeCell')) {
+        const ref = attr(a, 'ref');
+        if (ref) { merges.push(ref); }
+    }
     const grid: Grid = {
         rows,
         cols,
@@ -304,34 +320,48 @@ interface SheetPair { o?: SheetInfo; n?: SheetInfo; os: SheetData; ns: SheetData
 function prepareForeignRefs(pairs: SheetPair[]): (f: string, self?: SheetPair) => string {
     const moved = pairs.filter((p) => p.o && p.n && (p.al.shifted || p.o.name !== p.n.name));
     // 対応づけをやり直すと al が入れ替わるので、最初の対応づけを使い続ける（やり直しても行・列の挿入の数は変わらない）
-    const maps = moved.map((p) => ({ p, al: p.al, name: p.o!.name, rename: p.o!.name !== p.n!.name ? p.n!.name : undefined }));
-    const foreign = (f: string, self?: SheetPair): string => {
-        if (!f.includes('!')) { return f; }
+    const maps = moved.map((p, k) => ({ p, al: p.al, name: p.o!.name, to: p.n!.name, mark: `\uE000${k}\uE000` }));
+    // 1 回で全部のシートを移す。シートの名前を入れ替えた（A ↔ B）とき、移した先の名前をもう一度移さないように、
+    // いったん仮の名前（使われない文字）にしてから、最後に新しい名前にする（レビュー 2 の #8）
+    const mapAll = (f: string, self?: SheetPair): string => {
         let s = f;
+        if (self?.o) { s = self.al.mapFormula(dropOwnSheet(s, self.o.name)); }
+        if (!s.includes('!')) { return s; }
         for (const m of maps) {
-            if (m.p !== self) { s = m.al.mapFormula(s, { sheetName: m.name, renameSheet: m.rename, qualifiedOnly: true }); }
+            if (m.p !== self) { s = m.al.mapFormula(s, { sheetName: m.name, renameSheet: m.mark, qualifiedOnly: true }); }
         }
-        return s;
+        return s.replace(/\uE000(\d+)\uE000!/g, (_x, k: string) => sheetQualifier(maps[Number(k)]?.to ?? ''));
     };
-    if (maps.length === 0) { return foreign; }
+    if (maps.length === 0) { return mapAll; }
     for (const p of pairs) {
         if (!p.o || !p.n) { continue; }
         let touched = false;
         for (const c of p.os.grid.cells.values()) {
             if (!c.f || !c.f.includes('!')) { continue; }
-            const f = foreign(c.f, p);
-            if (f !== c.f) { setComparisonFormula(c, f); touched = true; }
+            // 自分のシートの行・列の移動は table.ts が行うので、ここでは他のシートの分だけ
+            const own = dropOwnSheet(c.f, p.o.name);
+            const f = foreignOnly(own, p);
+            setComparisonFormula(c, f);
+            if (f !== own) { touched = true; }
         }
         if (touched) { p.al = alignGrids(p.os.grid, p.ns.grid); }
     }
-    return foreign;
+    return mapAll;
+
+    function foreignOnly(f: string, self: SheetPair): string {
+        let s = f;
+        for (const m of maps) {
+            if (m.p !== self) { s = m.al.mapFormula(s, { sheetName: m.name, renameSheet: m.mark, qualifiedOnly: true }); }
+        }
+        return s.replace(/\uE000(\d+)\uE000!/g, (_x, k: string) => sheetQualifier(maps[Number(k)]?.to ?? ''));
+    }
 }
 
 /** 列の幅と、非表示の行・列。行・列の挿入があるときは番号がずれるので比べない（呼ぶ側） */
 function layoutItems(s: SheetData): { widths: string; hidden: string } {
     const widths: string[] = [];
     const hidden: string[] = [];
-    const cols = /<(?:\w+:)?cols\b[^>]*>([\s\S]*?)<\/(?:\w+:)?cols>/.exec(s.tail)?.[1] ?? '';
+    const cols = firstElement(s.tail, 'cols')?.inner ?? '';
     for (const [a] of scanElements(cols, 'col')) {
         const min = Number(attr(a, 'min'));
         const max = Number(attr(a, 'max'));
@@ -360,7 +390,9 @@ function rangesOf(nums: number[]): string {
 /** セル以外の部分の差分 */
 function sheetFeatures(p: SheetPair, oldBook: Book, newBook: Book, foreign: (f: string, self?: SheetPair) => string, warnings: string[]): FeatureChange[] {
     if (!p.o || !p.n) { return []; }
-    const mapOld = (f: string) => foreign(p.al.mapFormula(f, { sheetName: p.o!.name, renameSheet: p.o!.name !== p.n!.name ? p.n!.name : undefined }), p);
+    // 自分のシートの名前は、旧も新も外してから比べる
+    const mapOld = (f: string) => plainSheetQuotes(foreign(f, p));
+    const mapNew = (f: string) => plainSheetQuotes(dropOwnSheet(f, p.n!.name));
     const items = (book: Book, info: SheetInfo, s: SheetData, map: (f: string) => string) => {
         const list = sheetItems(s.tail, book.zip, info.part, book.dxfs, map, warnings);
         if (!p.al.shifted) {
@@ -368,14 +400,16 @@ function sheetFeatures(p: SheetPair, oldBook: Book, newBook: Book, foreign: (f: 
             if (l.widths) { list.push({ kind: 'setting', where: '列の幅', text: l.widths, sig: l.widths }); }
             if (l.hidden) { list.push({ kind: 'setting', where: '非表示の行・列', text: l.hidden, sig: l.hidden }); }
         }
+        const show = info.state && info.state !== 'visible' ? (info.state === 'veryHidden' ? '非表示（マクロからだけ戻せる）' : '非表示') : '表示';
+        list.push({ kind: 'setting', where: 'シートの表示', text: show, sig: show });
         return list;
     };
-    return compareItems(items(oldBook, p.o, p.os, (f) => plainSheetQuotes(mapOld(f))), items(newBook, p.n, p.ns, plainSheetQuotes));
+    return compareItems(items(oldBook, p.o, p.os, mapOld), items(newBook, p.n, p.ns, mapNew));
 }
 
 export const xlsxDriver: DiffDriver = {
     id: 'xlsx',
-    version: 2,
+    version: 3,
     label: 'Excel ブック',
     matches: (path, head) => ['xlsx', 'xlsm', 'xltx', 'xltm'].includes(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<TableDiff> {

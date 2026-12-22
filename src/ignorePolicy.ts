@@ -10,16 +10,42 @@
  * VS Code に依存しない（単体テストから直接呼ぶ）。
  */
 import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
 
 /**
  * rels（親リポジトリの直下からの / 区切りの相対パス）のうち、無視の対象のものを返す。
  * Git を起動できない・リポジトリでないなど判定できないときは undefined（呼ぶ側は「対象外ではない」として扱い、ログに残す）
+ * サブモジュールの中のパスが混ざると Git は 1 回の呼び出し全体を失敗にするので、そのときはフォルダごとに、そのフォルダの中で聞き直す
  */
 export function checkIgnoredPaths(repoRoot: string, rels: readonly string[]): Set<string> | undefined {
     if (rels.length === 0) { return new Set(); }
+    const whole = askIgnored(repoRoot, rels);
+    if (whole) { return whole; }
+    const byDir = new Map<string, string[]>();
+    for (const r of rels) {
+        const d = path.posix.dirname(r);
+        const list = byDir.get(d);
+        if (list) { list.push(r); } else { byDir.set(d, [r]); }
+    }
+    const out = new Set<string>();
+    let answered = false;
+    for (const [d, list] of byDir) {
+        const cwd = path.join(repoRoot, ...d.split('/'));
+        if (!fs.existsSync(cwd)) { continue; }
+        const got = askIgnored(cwd, list.map((r) => path.posix.basename(r)));
+        if (!got) { continue; }
+        answered = true;
+        for (const name of got) { out.add(d === '.' ? name : `${d}/${name}`); }
+    }
+    return answered ? out : undefined;
+}
+
+/** cwd からの相対パスについて git check-ignore に 1 回聞く。判定できなければ undefined */
+function askIgnored(cwd: string, rels: readonly string[]): Set<string> | undefined {
     try {
         const out = execFileSync('git', ['-c', 'core.quotepath=false', 'check-ignore', '-z', '--stdin'], {
-            cwd: repoRoot,
+            cwd,
             input: rels.join('\0') + '\0',
             encoding: 'utf8',
             stdio: ['pipe', 'pipe', 'pipe'],

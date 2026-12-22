@@ -225,6 +225,50 @@ suite('verEve Overlay backend (save → jump)', function () {
         }
     });
 
+    // 外の保存の記録と、過去へ戻る操作・まとめて先に記録する処理との組み合わせ（docs/external-saves.md §3.10）
+    test('外のツールが同じ中身を書き直しても巻き戻らず、過去へ戻る最中の保存も記録し、書き出し中のファイルは消さない', async function () {
+        this.timeout(90_000);
+        await vscode.workspace.getConfiguration().update('vereve.externalSaves.enabled', true, vscode.ConfigurationTarget.Workspace);
+        await new Promise((r) => setTimeout(r, 1500));
+        const at = (rel: string) => path.join(root, 'mix', rel);
+        const writeAndWait = async (rel: string, text: string) => { const b = await lastSave(); fs.writeFileSync(at(rel), text); return waitForNewHead(b, 20_000); };
+        try {
+            fs.mkdirSync(path.join(root, 'mix'), { recursive: true });
+            const first = await writeAndWait('report.csv', 'a,1\n');
+            await writeAndWait('report.csv', 'a,2\n');
+            await editAndSave('mix/other.txt', 'あとから保存したファイル\n');
+            // 外のツールが、以前と同じ中身に書き直す。HEAD を戻すと other.txt がワークスペースから消える
+            const again = await writeAndWait('report.csv', 'a,1\n');
+            assert.notStrictEqual(again, first, '外の保存で過去へ巻き戻った');
+            assert.ok(fs.existsSync(at('other.txt')), 'ほかのファイルが消えた');
+            assert.strictEqual(fs.readFileSync(at('report.csv'), 'utf8'), 'a,1\n');
+
+            // 書き出しの途中のファイル（記録より新しい中身）は、過去へ戻っても書き換えない・消さない
+            const out = fs.openSync(at('report.csv'), 'a');
+            fs.writeSync(out, 'b,1\n');
+            await new Promise((r) => setTimeout(r, 500)); // 通知は届くが、書き終わりの判定（1 秒）はまだ
+            const jump = vscode.commands.executeCommand('vereve.jumpToCommit', first);
+            fs.writeFileSync(at('during.txt'), '戻る最中の保存\n');
+            await jump;
+            fs.writeSync(out, 'b,2\n');
+            fs.closeSync(out);
+            assert.strictEqual(fs.readFileSync(at('report.csv'), 'utf8'), 'a,1\nb,1\nb,2\n', '書き出し中のファイルが失われた');
+            // 続けて戻っても、直前に verEve が書いたファイルを「使用中」と取り違えない
+            const show = (rel: string) => { try { return execFileSync('git', ['-C', shadow, 'show', `HEAD:mix/${rel}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return undefined; } };
+            const deadline = Date.now() + 20_000;
+            while (Date.now() < deadline && !(show('during.txt') && show('report.csv')?.includes('b,2'))) { await new Promise((r) => setTimeout(r, 300)); }
+            assert.strictEqual(show('during.txt'), '戻る最中の保存\n', '過去へ戻る最中の保存が記録されていない');
+            assert.strictEqual(show('report.csv'), 'a,1\nb,1\nb,2\n');
+            await vscode.commands.executeCommand('vereve.jumpToCommit', again);
+            assert.ok(fs.existsSync(at('other.txt')));
+            await vscode.commands.executeCommand('vereve.jumpToCommit', first);
+            assert.ok(!fs.existsSync(at('other.txt')), '続けて戻ったとき、前の時点のファイルが残った');
+            assert.strictEqual(fs.readFileSync(at('report.csv'), 'utf8'), 'a,1\n');
+        } finally {
+            await vscode.workspace.getConfiguration().update('vereve.externalSaves.enabled', undefined, vscode.ConfigurationTarget.Workspace);
+        }
+    });
+
     // 保存 1 回の処理の段階ごとの時間（#37）。MICROGIT_TEST_SAVE_BENCH=<回数> のときだけ走る計測
     // （MICROGIT_TEST_SAVE_BENCH_OUT=<パス> で、1 回ごとの記録を JSON に書く）
     const benchSaves = Number(process.env.MICROGIT_TEST_SAVE_BENCH ?? '0');

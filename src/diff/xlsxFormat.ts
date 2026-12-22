@@ -97,10 +97,10 @@ export function protectionText(p: XmlElement | undefined): string {
     return nonDefaults(p, { locked: '1' });
 }
 
-/** 数値の書式。yyyy\-mm\-dd と yyyy-mm-dd は同じ見た目なので、記号の前の \ を外してならす */
+/** 数値の書式。yyyy\-mm\-dd と yyyy-mm-dd は同じ見た目なので、記号の前の \ を外してならす（\. と \, は意味が変わるので外さない） */
 export function normNumFmt(code: string): string {
     if (/^general$/i.test(code.trim())) { return 'General'; }
-    return code.replace(/\\([-/ .,:()])/g, '$1');
+    return code.replace(/\\([-/ :()])/g, '$1');
 }
 
 /** 書式の要素（styles.xml の dxf）の見た目を 1 行に（条件付き書式の表示用） */
@@ -124,7 +124,7 @@ export function dateKind(fmt: string): DateKind | undefined {
     if (!fmt || fmt === 'General') { return undefined; }
     const first = fmt.split(';')[0];
     if (/\[(h+|m+|s+)\]/i.test(first)) { return 'elapsed'; }
-    const s = first.replace(/"[^"]*"/g, '').replace(/\\./g, '').replace(/\[[^\]]*\]/g, '').replace(/[_*]./g, '').replace(/AM\/PM|A\/P/gi, 'h');
+    const s = first.replace(/"[^"]*"/g, '').replace(/\\./g, '').replace(/\[[^\]]*\]/g, '').replace(/[_*]./g, '').replace(/general/gi, '').replace(/AM\/PM|A\/P/gi, 'h');
     if (/[#0?@]/.test(s.replace(/[sS]\.0+/g, 's'))) { return undefined; }
     const time = /[hs]/i.test(s);
     const date = /[ydge]/i.test(s) || (/m/i.test(s) && !time);

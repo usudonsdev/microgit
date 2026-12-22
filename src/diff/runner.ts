@@ -149,6 +149,8 @@ function runWorker(wreq: WorkerRequest, req: ComputeRequest, driverId: string, d
 }
 
 function writeCache(dir: string, file: string, result: StructuredDiff): void {
+    // .microgit/ がブランチの切り替えで退避されているあいだは書かない（作り直すと、戻すときの邪魔になる）
+    if (!fs.existsSync(path.dirname(dir))) { return; }
     try {
         fs.mkdirSync(dir, { recursive: true });
         const tmp = `${file}.${process.pid}.tmp`;

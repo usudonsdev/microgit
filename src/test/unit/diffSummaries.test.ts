@@ -50,7 +50,10 @@ describe('差分の要約', () => {
             assert.equal(s.get('bad'), undefined);
             s.request(reqs);
             await new Promise((r) => setTimeout(r, 40));
-            assert.deepEqual(calls, ['a', 'bad', 'b']);
+            assert.deepEqual(calls, ['a', 'bad', 'b', 'bad'], '例外は、次の更新で試し直す');
+            for (let k = 0; k < 4; k++) { s.request(reqs); await new Promise((r) => setTimeout(r, 40)); }
+            assert.equal(calls.filter((c) => c === 'bad').length, 3, '試し直すのは 3 回まで');
+            assert.equal(new DiffSummaries(file, { ...deps, version: '2' }).get('b'), undefined, '計算のしかたの版が違えば使わない');
             fs.appendFileSync(file, '\n壊れた行');
             assert.equal(new DiffSummaries(file, deps).get('b'), '要約 b');
         } finally { fs.rmSync(dir, { recursive: true, force: true }); }

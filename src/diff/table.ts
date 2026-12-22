@@ -90,7 +90,7 @@ const MAX_SHEET_ROWS = 1_048_576;
 /** 識別子・数値・名前の並び（参照でなければ、まとめて読み飛ばす） */
 const RE_WORD = /[A-Za-z0-9_.$\u0080-\uffff]+/y;
 
-function sheetQualifier(name: string): string {
+export function sheetQualifier(name: string): string {
     return /^[A-Za-z_\u0080-\uffff][A-Za-z0-9_.\u0080-\uffff]*$/.test(name) ? `${name}!` : `'${name.replace(/'/g, "''")}'!`;
 }
 
@@ -271,6 +271,26 @@ interface AxisMap {
     newToOld: Map<number, number>;
 }
 
+/**
+ * 式の参照を移すための対応。行の対応づけに加えて、隣り合う「消えた並び」と「足された並び」の数が同じなら、同じ位置とみなす。
+ * 1 行の中身を全部書き換えると、比べる上では「1 行削除 + 1 行追加」だが、参照は動かない（レビュー 2 の #4）。
+ * 本当に行を消して足したなら、Excel の新しい式は #REF! になるので、式の変更として出る
+ */
+function buildRefMap(ops: PairedOp[]): AxisMap {
+    const m = buildAxisMap(ops);
+    for (let i = 0; i < ops.length;) {
+        const del: number[] = [];
+        const ins: number[] = [];
+        for (; i < ops.length; i++) {
+            const o = ops[i];
+            if (o.op === 'del') { del.push(o.a + 1); } else if (o.op === 'ins') { ins.push(o.b + 1); } else { break; }
+        }
+        if (del.length === ins.length) { del.forEach((a, k) => { m.oldToNew.set(a, ins[k]); m.newToOld.set(ins[k], a); }); }
+        i++;
+    }
+    return m;
+}
+
 function buildAxisMap(ops: PairedOp[]): AxisMap {
     const oldToNew = new Map<number, number>();
     const newToOld = new Map<number, number>();
@@ -365,12 +385,21 @@ function colKeys(g: Grid, rows: number[]): string[] {
  * 指紋に使うセルの文字列。式は相対の形（R[-1]C[0] のような、そのセルからの差）にして、行・列がずれても同じ指紋にする
  */
 const relCache = new WeakMap<CellSnapshot, string>();
-/** 比べるときに使う式（他のシートへの参照を、そのシートの挿入・削除・改名に合わせて移したもの）。表示は元の式のまま */
+/**
+ * 比べるときに使う式（他のシートへの参照を、そのシートの挿入・削除・改名に合わせて移したもの）。表示は元の式のまま。
+ * 自分のシートの名前は外してある。残っているシート名は全部ほかのシートの新しい名前なので、自分の参照として書き換えない
+ */
 const comparisonFormula = new WeakMap<CellSnapshot, string>();
 
 export function setComparisonFormula(c: CellSnapshot, f: string): void {
     comparisonFormula.set(c, f);
     relCache.delete(c);
+}
+
+/** 自分のシートの名前の付いた参照から、名前を外す（売上!A1 → A1） */
+export function dropOwnSheet(f: string, sheetName: string | undefined): string {
+    if (!sheetName || !f.includes('!')) { return f; }
+    return rewriteRefs(f, (r, c) => ({ r, c }), { sheetName, qualifiedOnly: true, dropOwnSheet: true, mapCol: (c) => c, mapRow: (r) => r });
 }
 
 function formulaOf(c: CellSnapshot): string | undefined { return comparisonFormula.get(c) ?? c.f; }
@@ -387,7 +416,7 @@ function relCellText(c: CellSnapshot, r: number, col: number, sheetName?: string
 
 function relCellTextUncached(c: CellSnapshot, r: number, col: number, sheetName?: string): string {
     const rel = rewriteRefs(formulaOf(c) ?? '', (rr, cc, absR, absC) => ({ r: absR ? rr : rr - r + 1_000_000, c: absC ? cc : cc - col + 10_000 }),
-        { sheetName, dropOwnSheet: true, mapCol: (cc, abs) => (abs ? cc : cc - col + 10_000), mapRow: (rr, abs) => (abs ? rr : rr - r + 1_000_000) });
+        { sheetName: comparisonFormula.has(c) ? undefined : sheetName, dropOwnSheet: true, mapCol: (cc, abs) => (abs ? cc : cc - col + 10_000), mapRow: (rr, abs) => (abs ? rr : rr - r + 1_000_000) });
     return `${c.t ?? ''}\u0001\u0001${plainSheetQuotes(rel)}`;
 }
 
@@ -450,13 +479,15 @@ export function alignGrids(oldG: Grid, newG: Grid): GridAlignment {
     const rowMap = buildAxisMap(rowOps);
     const colMap = buildAxisMap(colOps);
 
+    const rowRef = buildRefMap(rowOps);
+    const colRef = buildRefMap(colOps);
     const mapAxis: AxisMapper = {
-        col: (c, isEnd, other) => mapEndpoint(colMap, oldG.cols, newG.cols, c, isEnd, other),
-        row: (r, isEnd, other) => mapEndpoint(rowMap, oldG.rows, newG.rows, r, isEnd, other),
+        col: (c, isEnd, other) => mapEndpoint(colRef, oldG.cols, newG.cols, c, isEnd, other),
+        row: (r, isEnd, other) => mapEndpoint(rowRef, oldG.rows, newG.rows, r, isEnd, other),
     };
     const mapOldRef = (r: number, c: number) => {
-        const nr = mapIndex(rowMap, oldG.rows, newG.rows, r);
-        const nc = mapIndex(colMap, oldG.cols, newG.cols, c);
+        const nr = mapIndex(rowRef, oldG.rows, newG.rows, r);
+        const nc = mapIndex(colRef, oldG.cols, newG.cols, c);
         return nr === undefined || nc === undefined ? undefined : { r: nr, c: nc };
     };
     const mapFormula: GridAlignment['mapFormula'] = (f, options = {}) => rewriteRefs(f, mapOldRef, {
@@ -607,13 +638,13 @@ function compareCells(
         if (!oc.f || !n.f) { return { change: 'formula', old: oc, new: n }; }
         // 旧の式は旧のシート名で書かれている。名前を変えたなら、自分のシートの参照の名前も新しい名前にしてから比べる
         const moved = rewriteRefs(formulaOf(oc)!, mapOldRef, {
-            sheetName: oldSheetName ?? sheetName,
-            renameSheet: oldSheetName !== undefined && oldSheetName !== sheetName ? sheetName : undefined,
+            sheetName: comparisonFormula.has(oc) ? undefined : oldSheetName ?? sheetName,
+            dropOwnSheet: true,
             // 列全体・行全体の参照（SUM(B:B)）も、列・行の挿入と削除に合わせて移す（レビュー #7）
             mapCol: (c, _abs, isEnd, other) => mapAxis.col(c, isEnd, other),
             mapRow: (r, _abs, isEnd, other) => mapAxis.row(r, isEnd, other),
         });
-        if (normFormula(moved) !== normFormula(n.f)) { return { change: 'formula', old: oc, new: n }; }
+        if (normFormula(moved) !== normFormula(dropOwnSheet(n.f, sheetName))) { return { change: 'formula', old: oc, new: n }; }
         if ((oc.v ?? '') !== (n.v ?? '') || (oc.t ?? '') !== (n.t ?? '')) { return { change: 'computed', old: oc, new: n }; }
         return styleChange(oc, n, oldG, newG, ok, nk);
     }

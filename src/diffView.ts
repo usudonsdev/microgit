@@ -201,7 +201,7 @@ export const DIFF_HTML = `<!DOCTYPE html>
     });
   }
 
-  const BLOCK_KIND = { heading: '見出し', paragraph: '', 'table-cell': '表', header: 'ヘッダー', footer: 'フッター', footnote: '脚注', endnote: '文末脚注', comment: 'コメント' };
+  const BLOCK_KIND = { heading: '見出し', paragraph: '', 'table-cell': '表', header: 'ヘッダー', footer: 'フッター', footnote: '脚注', endnote: '文末脚注', comment: 'コメント', section: 'ページの設定' };
   function renderDocument(d, out) {
     (d.blocks || []).forEach(function (b) {
       const div = add(out, el('div', 'block b-' + b.type));

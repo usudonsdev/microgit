@@ -89,6 +89,11 @@ export type FindDriftOptions = {
     /** 見ないパス（保存したそのファイル、未保存の編集があるファイル、成果物のフォルダ、安全でないパス、記録の対象外など） */
     skip?: (rel: string) => boolean;
     cache?: WorkspaceHashCache;
+    /**
+     * 読めないファイル（ほかのアプリが掴んでいる・大きすぎる）を知らせる。1 つ読めないだけで全体の確認をやめると、
+     * ほかのファイルの記録の無い変更まで守れなくなるので、飛ばして続ける。呼ぶ側は、このパスを書き換え・削除の対象から外すこと
+     */
+    onUnreadable?: (rel: string, err: unknown) => void;
 };
 
 /**
@@ -106,7 +111,14 @@ export function findWorkspaceDrift(opts: FindDriftOptions): DriftEntry[] {
         if (opts.skip?.(rel)) { return; }
         // サブモジュール（160000）とシンボリックリンク（120000）は保存で記録しないので比べない
         if (entry && entry.mode !== '100644' && entry.mode !== '100755') { return; }
-        const blob = cache.blobOf(path.join(opts.workspaceRoot, ...rel.split('/')));
+        let blob: string | undefined;
+        try {
+            blob = cache.blobOf(path.join(opts.workspaceRoot, ...rel.split('/')));
+        } catch (err: unknown) {
+            if (!opts.onUnreadable) { throw err; }
+            opts.onUnreadable(rel, err);
+            return;
+        }
         if (blob === undefined) { return; }
         if (!entry) { drift.push({ rel, kind: 'added' }); return; }
         if (blob !== entry.blob) { drift.push({ rel, kind: 'modified' }); }

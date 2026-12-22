@@ -40,7 +40,7 @@ import { SaveTimer, SaveTimingLog } from './saveTiming';
 import { firstTagAtHead, readRef, readSymbolicHead, resolveGitDir } from './fastGit/refs';
 import { recoverJournals } from './fastGit/journal';
 import { flushPendingGitWrites, registerPendingFlusher } from './fastGit/pendingWrites';
-import { GitRunner, isSafeGitRef, MicroCommitDelta, MicroCommitInput, MicroCommitOutcome, recordMicroCommitViaGitCli, resetShadowIndex } from './microCommit';
+import { GitRunner, isSafeGitRef, MicroCommitDelta, MicroCommitInput, MicroCommitOutcome, recordMicroCommitViaGitCli, recordPathsViaGitCli, resetShadowIndex } from './microCommit';
 import { DriftEntry, findWorkspaceDrift, readRecordedIndexViaGit, RecordedEntry, recordWorkspaceDrift, WorkspaceHashCache } from './workspaceDrift';
 import { IgnoreCache } from './ignorePolicy';
 import { findInPath, KernelSettings, planLaunch } from './kernel/launchers';
@@ -70,6 +70,7 @@ import { PublishQueue } from './publishQueue';
 import { RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isTransientFileName } from './externalSave';
 import { buildPublishConfirmMessage } from './publishConfirm';
 import { BlobTooLargeError, computeSummary, DiffCommandDeps, registerStructuredDiff } from './diffCommand';
+import { DRIVERS_VERSION } from './diff/registry';
 import { DiffSummaries, savedPathOf, wantsSummary } from './diffSummaries';
 
 /** workspaceState のキー：verEve が有効か（真偽値） */
@@ -644,6 +645,7 @@ function diffSummariesFor(rootPath: string | undefined): DiffSummaries | undefin
             store: new DiffSummaries(path.join(rootPath, MICROGIT_ROOT_NAME, 'diff-cache', 'summaries.jsonl'), {
                 compute: (r) => computeSummary(deps, rootPath, r.hash, r.path),
                 busy: () => pendingSaveJobs > 0,
+                version: DRIVERS_VERSION,
                 onReady: () => { void refreshUi(rootPath); },
             }),
         };
@@ -857,7 +859,7 @@ function enqueueRecordSave(rootPath: string, absPath: string, readSnapshot: () =
             }
             timer.mark('policy'); // 差の確認（ふつうは stat だけ）も policy に数える
             lastSaveOutcome = undefined;
-            const result = await runShadowCommit(rootPath, absPath, snapshot, timer);
+            const result = await runShadowCommit(rootPath, absPath, snapshot, timer, source);
             saveResult = result;
             if ((result === 'created' || result === 'rewound') && useOverlayCheckout()) {
                 // 新しいコミットのときは何もしない。ワークスペースはもう保存した内容で、層は runShadowCommit で
@@ -885,6 +887,8 @@ function enqueueRecordSave(rootPath: string, absPath: string, readSnapshot: () =
             scheduleAfterSaveRefresh(rootPath, result === 'created' || result === 'rewound' ? absPath : undefined);
             timer.skip();
         } finally {
+            // 記録できなかった（失敗・対象外・ブランチの切り替え）なら、覚えた中身を忘れる。同じ中身がもう一度書かれたら記録する
+            if (saveResult !== 'created' && saveResult !== 'unchanged' && saveResult !== 'rewound') { recordedContents.forget(absPath); }
             saveTimings.add(timer.finish(saveResult));
             savesProcessed++;
             pendingSaveJobs = Math.max(0, pendingSaveJobs - 1);
@@ -908,6 +912,8 @@ const EXTERNAL_SETTLE_MS = 1000;
 const EXTERNAL_DIR_SCAN_LIMIT = 1000;
 /** verEve がワークスペースに書いている最中の数（入れ子あり） */
 let workspaceWriteDepth = 0;
+/** withWorkspaceWrites を始めた回数。調べているあいだに過去へ戻る操作があったかを見分ける */
+let workspaceWriteGeneration = 0;
 /** 書き終わったファイルの判定（Git を起動する）を 1 件ずつ流す列。git checkout などで大量の通知が来ても、Git を並列に大量起動しない */
 let externalChain: Promise<void> = Promise.resolve();
 
@@ -918,6 +924,7 @@ let externalChain: Promise<void> = Promise.resolve();
  */
 async function withWorkspaceWrites<T>(fn: () => Promise<T>): Promise<T> {
     workspaceWriteDepth++;
+    workspaceWriteGeneration++;
     try {
         return await fn();
     } finally {
@@ -959,7 +966,8 @@ function configureExternalSaves(context: vscode.ExtensionContext): void {
     };
     const onChange = (uri: vscode.Uri, created: boolean) => {
         if (uri.scheme !== 'file') { return; }
-        if (workspaceWriteDepth > 0) { return; }
+        // verEve がワークスペースに書いているあいだ（過去へ戻る操作）の通知も受け取る。利用者の保存が混ざっているかもしれないため。
+        // 自分で書いた分は、handleSettledExternalFile が「shadow の HEAD と同じ中身」として落とす（レビュー 2 の統合 #3）
         if (!isEnabled()) { return; }
         const absPath = uri.fsPath;
         if (!acceptable(absPath)) { return; }
@@ -1020,9 +1028,12 @@ function disposeExternalSaves(): void {
  * メインの HEAD と同じ中身（git checkout・pull などの書き換え）
  */
 async function handleSettledExternalFile(rootPath: string, absPath: string): Promise<void> {
-    if (!isEnabled() || workspaceWriteDepth > 0) { return; }
+    if (!isEnabled()) { return; }
     const rel = toPosixRelative(rootPath, absPath);
     if (!rel) { return; }
+    // 過去へ戻る操作の途中なら、終わるまで待ってから中身を読む（途中の中身や、戻る前の中身を記録しない）
+    while (workspaceWriteDepth > 0) { await new Promise((r) => setTimeout(r, 100)); }
+    const generation = workspaceWriteGeneration;
     let size: number;
     try {
         const st = fs.statSync(absPath);
@@ -1035,8 +1046,6 @@ async function handleSettledExternalFile(rootPath: string, absPath: string): Pro
         ExtensionLogger.log(`VS Code の外の保存を記録しない（${decision.reason}）: ${rel}`);
         return;
     }
-    if (await isIgnoredByMainRepo(rootPath, rel)) { return; }
-
     let snapshot: Buffer;
     try { snapshot = fs.readFileSync(absPath); } catch { return; }
     const contentHash = createHash('sha1').update(snapshot).digest('hex');
@@ -1049,13 +1058,22 @@ async function handleSettledExternalFile(rootPath: string, absPath: string): Pro
         recordedContents.remember(absPath, contentHash);
         return;
     }
+    if (await isIgnoredByMainRepo(rootPath, rel)) { return; }
+    if (workspaceWriteGeneration !== generation) {
+        // 調べているあいだに過去へ戻る操作があった。読んだ中身は戻る前のものかもしれないので、もう一度はじめから
+        settleWatcher?.notify(absPath);
+        return;
+    }
     enqueueRecordSave(rootPath, absPath, () => snapshot, 'external');
 }
 
 /** メインのリポジトリが無視するファイル（.gitignore など）なら true。判定できなければ false（記録する側に倒す） */
 async function isIgnoredByMainRepo(rootPath: string, rel: string): Promise<boolean> {
     try {
-        await execFileAsync('git', ['check-ignore', '-q', '--', rel], { cwd: rootPath, windowsHide: true });
+        // そのファイルのあるフォルダの中で聞く（サブモジュールの中のファイルは、外側のリポジトリからは判定できない）
+        const parts = rel.split('/');
+        const name = parts.pop()!;
+        await execFileAsync('git', ['check-ignore', '-q', '--', `./${name}`], { cwd: path.join(rootPath, ...parts), windowsHide: true });
         return true; // 終了コード 0 = 無視される
     } catch {
         return false; // 1 = 無視されない、それ以外 = 判定できない
@@ -1577,6 +1595,17 @@ function showSaveStatus(result: SaveStatusResult): void {
  * 1 回の保存を記録する。設定 vereve.fastMicroCommit（既定 true）なら、Git のプロセスを起動しない速い実装
  * （fastMicroCommit.ts）で記録し、前提から外れたときや失敗したときは Git の CLI の実装で記録する（#32）
  */
+/**
+ * VS Code の外の保存を記録する。過去と同じ中身でも HEAD を戻さず、いつも新しいコミットにする。
+ * エディタの保存で「以前と同じ中身」なら利用者の取り消し（Ctrl+Z）とみなして過去へ戻るが、外部のツールが同じ中身を書き直すのは
+ * ふつうのことで（帳票の再生成、git restore）、そこで戻すと、ほかのファイルの新しい保存までワークスペースから消えた（レビュー 2 の統合 #1・#2）
+ */
+function recordExternalCommit(input: MicroCommitInput): MicroCommitOutcome {
+    checkpointShadowSync(input.shadowRepoPath); // Git のコマンドで書くので、ジャーナルを先に確定させる（ADR-0014）
+    recorderStats.last = 'git';
+    return recordPathsViaGitCli(gitRunner, { ...input, relativeFilePaths: [input.relativeFilePath] });
+}
+
 function recordMicroCommit(input: MicroCommitInput): MicroCommitOutcome {
     if (vscode.workspace.getConfiguration().get<boolean>('vereve.fastMicroCommit') !== false) {
         let gitDir = '';
@@ -2103,6 +2132,7 @@ function readRecordedEntries(shadowRepoPath: string): Map<string, RecordedEntry>
  * 記録の対象外（無視の対象）は比べない。差があれば記録して true
  */
 async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Promise<boolean> {
+    untouchablePaths = new Set();
     const shadowRepoPath = shadowWorkTreePath(rootPath);
     if (!fs.existsSync(path.join(shadowRepoPath, '.git'))) { return false; }
     let drift: DriftEntry[];
@@ -2121,7 +2151,15 @@ async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Pro
                 !isSafeRepoRelativePath(rel, rootPath) ||
                 isMicroGitArtifactPath(path.join(rootPath, ...rel.split('/')), rootPath),
             cache: workspaceHashCache,
+            onUnreadable: (rel, err) => {
+                untouchablePaths.add(rel);
+                ExtensionLogger.log(`[記録] 読めないので記録との差を調べられませんでした: ${rel}（${err instanceof Error ? err.message : String(err)}）`, 'WARN');
+            },
         });
+        // 書き出しの途中のファイルは、書き終わってから監視が記録する（途中の壊れた中身を履歴に残さない）。それまで書き換えない
+        const unsettled = new Set(unsettledPaths(rootPath));
+        for (const d of drift) { if (unsettled.has(d.rel)) { untouchablePaths.add(d.rel); } }
+        drift = drift.filter((d) => !unsettled.has(d.rel));
         if (!drift.length) { return false; }
         const ignored = ignoredForRecording(rootPath, drift.map((d) => d.rel));
         drift = drift.filter((d) => !ignored.has(d.rel));
@@ -2186,11 +2224,30 @@ function resetShadowIndexTo(shadowRepoPath: string, commit: string): void {
  */
 function collectSyncSkipPaths(rootPath: string, managed: Iterable<string>): { skip: Set<string>; dirty: Set<string> } {
     const dirty = collectDirtyPaths(rootPath);
-    const ignored = ignoredForRecording(rootPath, [...new Set(managed)]);
+    const list = [...new Set(managed)];
+    const ignored = ignoredForRecording(rootPath, list);
+    // 書き出しの途中のファイル（監視が待っている）と、読めなかったファイルは、中身がまだ履歴に無い。書き換え・削除すると失われるので触らない
+    const busy = untouchablePaths;
+    const kept = list.filter((rel) => busy.has(rel));
+    if (kept.length) {
+        ExtensionLogger.log(`[反映] 書き出しの途中、または読めないため、書き換えず・消さずに残した: ${kept.join('、')}`, 'WARN');
+        void vscode.window.showWarningMessage(`[verEve] ほかのアプリが使用中のファイルは、そのまま残しました：${kept.slice(0, 3).join('、')}${kept.length > 3 ? ` ほか ${kept.length - 3} 件` : ''}`);
+    }
     for (const rel of ignored) {
         ExtensionLogger.log(`[反映] 記録の対象外（無視の対象）のため、書き換えず・消さずに残した: ${rel}`);
     }
-    return { skip: new Set([...dirty, ...ignored]), dirty };
+    return { skip: new Set([...dirty, ...ignored, ...busy]), dirty };
+}
+
+/**
+ * 直前の確認（recordDriftBeforeChange）で、中身が記録と違うのに履歴に残せなかったパス（書き出しの途中・読めない）。
+ * 書き出しの途中かどうかは、記録と中身が違うものだけで見る。過去へ戻る操作で verEve が書いたファイルも、少しのあいだ監視が待つため
+ */
+let untouchablePaths = new Set<string>();
+
+/** 監視が書き終わりを待っているパス（外の保存の記録が有効なときだけ） */
+function unsettledPaths(rootPath: string): string[] {
+    return (settleWatcher?.pendingPaths ?? []).map((p) => toPosixRelative(rootPath, p)).filter((r): r is string => !!r);
 }
 
 /**
@@ -2220,6 +2277,7 @@ async function runShadowCommit(
     savedFilePath: string,
     snapshotContent: Buffer,
     timer?: SaveTimer,
+    source: 'editor' | 'external' = 'editor',
 ): Promise<ShadowCommitResult> {
     const relativeFilePath = toPosixRelative(mainRepoPath, savedFilePath);
     if (!relativeFilePath) {
@@ -2261,7 +2319,8 @@ async function runShadowCommit(
 
     try {
         // Git の部分は microCommit.ts（#32。VS Code に依存しないので、ベンチと差分テストから呼べる）
-        const outcome = recordMicroCommit({
+        const record = source === 'external' ? recordExternalCommit : recordMicroCommit;
+        const outcome = record({
             shadowRepoPath,
             relativeFilePath,
             currentTag: currentMicroBranchTag,

@@ -10,6 +10,8 @@
  * - 変更履歴で削除された文字（w:delText）は文字に入れない。挿入された文字（w:ins）は入れる
  * - 表のセルの段落には場所（表 1 の 2 行 3 列）を付ける。中身を丸ごと書き換えて文字が似ていないセルも、同じ場所なら「変更」にする
  * - 変更履歴（w:ins・w:del）の入った段落で変更があれば、記録した人を付ける
+ * - 表・行・セルの書式（tblPr・trPr・tcPr）は、その最初の段落の書式に含める。リンクの先・フィールドの命令も段落の書式に含める
+ * - ページの設定（本文の sectPr。用紙・向き・余白）は、段落と同じ形の 1 項目（blockKind 'section'）として比べる
  * 信頼できないファイルを読むので、ZIP は上限つきで開く（ZipReader）。上限を超えたら DiffLimitError を投げる（worker.ts が結果に直す）。
  */
 import { BlockChange, DiffDriver, DiffInput, DiffLimits, DiffFormatError, DocumentDiff, baseOf, extOf } from './types';
@@ -42,7 +44,7 @@ interface DocModel {
 
 export const docxDriver: DiffDriver = {
     id: 'docx',
-    version: 2,
+    version: 3,
     label: 'Word 文書',
     matches: (path, head) => EXTS.has(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx): Promise<DocumentDiff> {
@@ -55,7 +57,8 @@ export const docxDriver: DiffDriver = {
 
         if (!oldDoc || !newDoc) {
             // 追加・削除：全部の段落を追加・削除として返す
-            const doc = (newDoc ?? oldDoc)!;
+            const whole = (newDoc ?? oldDoc)!;
+            const doc = { ...whole, paras: whole.paras.filter((p) => p.kind !== 'section') };
             const added = !!newDoc;
             const { blocks, truncated } = capBlocks(doc.paras.map((p, i): BlockChange => added
                 ? { type: 'insert', newIndex: i, newText: p.text, blockKind: p.kind, ...extra(p) }
@@ -100,12 +103,17 @@ function capBlocks(blocks: BlockChange[], limits: DiffLimits): { blocks: BlockCh
 
 function summarize(blocks: BlockChange[], otherCount: number): string {
     const c = { modify: 0, insert: 0, delete: 0, format: 0 };
-    for (const b of blocks) { if (b.type !== 'equal') { c[b.type]++; } }
+    let section = false;
+    for (const b of blocks) {
+        if (b.blockKind === 'section') { section = b.type !== 'equal'; continue; }
+        if (b.type !== 'equal') { c[b.type]++; }
+    }
     const parts: string[] = [];
     if (c.modify) { parts.push(`${c.modify} 段落を変更`); }
     if (c.insert) { parts.push(`${c.insert} 段落を追加`); }
     if (c.delete) { parts.push(`${c.delete} 段落を削除`); }
     if (c.format) { parts.push(`書式の変更 ${c.format} 段落`); }
+    if (section) { parts.push('ページの設定を変更'); }
     if (parts.length === 0) {
         return otherCount ? `段落は同じ。ほかの部品の変更 ${otherCount} 件` : '変更なし（文字と書式は同じ）';
     }
@@ -161,6 +169,7 @@ function compareParas(a: Para[], b: Para[]): BlockChange[] {
     const flushEq = () => { if (eq) { out.push(eq); eq = undefined; } };
     for (const o of ops) {
         if (o.op === 'eq' && a[o.a].fmt === b[o.b].fmt) {
+            if (b[o.b].kind === 'section') { continue; } // 段落の数に入れない
             if (eq) { eq.count!++; } else { eq = { type: 'equal', count: 1, oldIndex: o.a, newIndex: o.b }; }
             continue;
         }
@@ -235,7 +244,13 @@ function readDocument(zip: ZipReader): DocModel {
     }
 
     const body = firstChild(parseXml(zip.readText(main)!), 'body');
-    if (body) { collectParas(body, 'body', undefined, styles, paras); }
+    // 関係の番号（rId）は保存のたびに振り直されうるので、指す先に直してから比べる
+    const target = (id: string) => rels.get(id)?.target ?? '';
+    if (body) {
+        collectParas(body, 'body', undefined, styles, paras, target);
+        const sect = firstChild(body, 'sectPr');
+        if (sect) { paras.push({ area: 'section', kind: 'section', text: 'ページの設定', fmt: fmtKey(sect, target) }); }
+    }
 
     const subs: { part: string; kind: string }[] = [];
     for (const r of rels.values()) {
@@ -249,14 +264,17 @@ function readDocument(zip: ZipReader): DocModel {
         const root = parseXml(zip.readText(s.part)!);
         // 区分は部品の名前（header1.xml と header2.xml の段落を取り違えない）
         const area = s.part.split('/').pop()!;
+        const partRels = parseRels(zip.readText(relsPathOf(s.part)), dirOf(s.part));
+        known.add(relsPathOf(s.part));
+        const partTarget = (id: string) => partRels.get(id)?.target ?? '';
         if (s.kind === 'footnote' || s.kind === 'endnote') {
             for (const note of root.children) {
                 // 区切り線などの決まった注は飛ばす
                 if (!isElement(note) || (note.attrs['w:type'] && note.attrs['w:type'] !== 'normal')) { continue; }
-                collectParas(note, area, s.kind, styles, paras);
+                collectParas(note, area, s.kind, styles, paras, partTarget);
             }
         } else {
-            collectParas(root, area, s.kind, styles, paras);
+            collectParas(root, area, s.kind, styles, paras, partTarget);
         }
     }
     return { paras, known };
@@ -277,7 +295,9 @@ function readHeadingStyles(xml: string | undefined, out: Map<string, boolean>): 
  * 要素の中の段落を文書の順に集める（再帰を使わない）。表（w:tbl）の中はセルの段落として、
  * 内容の入れ物（w:sdt・w:customXml など）の中はそのまま辿る。段落の中の段落（テキストボックス）は外の段落の文字に含める
  */
-function collectParas(root: XmlElement, area: string, fixedKind: string | undefined, styles: Map<string, boolean>, out: Para[]): void {
+function collectParas(root: XmlElement, area: string, fixedKind: string | undefined, styles: Map<string, boolean>, out: Para[], target: (id: string) => string): void {
+    /** 次の段落の書式に含める、表・行・セルの書式 */
+    let pendingFmt = '';
     /** 表・行の数え上げ（文書の順に辿るので、来た順に番号を付ければよい） */
     interface Pos { table: number; rows: { n: number }; row: number; cells: { n: number }; cell: number }
     let tables = 0;
@@ -288,15 +308,17 @@ function collectParas(root: XmlElement, area: string, fixedKind: string | undefi
         if (!isElement(el)) { continue; }
         const ln = localName(el.name);
         if (ln === 'p') {
-            const { text, fmt, heading, revisions } = readPara(el, styles);
+            const { text, fmt, heading, revisions } = readPara(el, styles, target);
             const kind = fixedKind ?? (pos ? 'table-cell' : heading ? 'heading' : 'paragraph');
             out.push({
-                area, kind, text, fmt,
+                area, kind, text, fmt: pendingFmt + fmt,
                 ...(pos ? { loc: `表 ${pos.table} の ${pos.row} 行 ${pos.cell} 列` } : {}),
                 ...(revisions.length ? { revisions } : {}),
             });
+            pendingFmt = '';
             continue;
         }
+        if (ln === 'tblPr' || ln === 'trPr' || ln === 'tcPr') { pendingFmt += fmtKey(el, target); }
         if (ln === 'sectPr' || ln === 'tblPr' || ln === 'tblGrid' || ln === 'trPr' || ln === 'tcPr' || ln === 'sdtPr' || ln === 'Fallback') { continue; }
         let now = pos;
         if (ln === 'tbl') {
@@ -313,12 +335,12 @@ function collectParas(root: XmlElement, area: string, fixedKind: string | undefi
 /** 保存のたびに変わる属性（書式の比較では無視する） */
 const VOLATILE_ATTR = / (?:w:rsid[A-Za-z]*|w14:paraId|w14:textId)="[^"]*"/g;
 
-function fmtKey(el: XmlElement | undefined): string {
-    return el ? serialize(el).replace(VOLATILE_ATTR, '') : '';
+function fmtKey(el: XmlElement | undefined, target: (id: string) => string = (id) => id): string {
+    return el ? serialize(el).replace(VOLATILE_ATTR, '').replace(/ r:(?:id|embed|link|pict)="([^"]*)"/g, (_m, id: string) => ` ref="${target(id)}"`) : '';
 }
 
 /** 段落の文字と書式の指紋 */
-function readPara(p: XmlElement, styles: Map<string, boolean>): { text: string; fmt: string; heading: boolean; revisions: string[] } {
+function readPara(p: XmlElement, styles: Map<string, boolean>, target: (id: string) => string): { text: string; fmt: string; heading: boolean; revisions: string[] } {
     const revisions = new Set<string>();
     const ppr = firstChild(p, 'pPr');
     const style = ppr ? firstChild(ppr, 'pStyle')?.attrs['w:val'] ?? '' : '';
@@ -340,8 +362,14 @@ function readPara(p: XmlElement, styles: Map<string, boolean>): { text: string; 
         let childWrap = wrap;
         switch (ln) {
             case 'pPr': case 'rPr': case 'proofErr': case 'lastRenderedPageBreak': case 'bookmarkStart': case 'bookmarkEnd':
-            case 'instrText': case 'Fallback':
+            case 'Fallback':
                 continue;
+            case 'instrText': add('命令', textContent(el)); continue;
+            case 'hyperlink': {
+                const id = el.attrs['r:id'];
+                childWrap = `リンク:${id ? target(id) : ''}#${el.attrs['w:anchor'] ?? ''}`;
+                break;
+            }
             case 't': { const s = textContent(el); text += s; add(wrap + rk, s); continue; }
             case 'tab': text += '\t'; add(wrap + rk, '\t'); continue;
             case 'br': case 'cr': text += '\n'; add(wrap + rk, '\n'); continue;
@@ -349,14 +377,14 @@ function readPara(p: XmlElement, styles: Map<string, boolean>): { text: string; 
             case 'delText': add(`del${rk}`, textContent(el)); continue;
             case 'drawing': case 'pict': case 'object':
                 // 図・埋め込み：中のテキストボックスの文字は辿って読み、図そのものは指紋に入れる
-                add(`obj:${fmtKey(el).slice(0, 4096)}`, '');
+                add(`obj:${fmtKey(el, target)}`, '');
                 break;
-            case 'r': childRk = fmtKey(firstChild(el, 'rPr')); break;
+            case 'r': childRk = fmtKey(firstChild(el, 'rPr'), target); break;
             case 'ins': childWrap = 'ins'; revisions.add(`${el.attrs['w:author'] || '名前なし'}（挿入）`); break;
             case 'del': revisions.add(`${el.attrs['w:author'] || '名前なし'}（削除）`); break;
         }
         for (let k = el.children.length - 1; k >= 0; k--) { stack.push({ el: el.children[k], rk: childRk, wrap: childWrap }); }
     }
-    const fmt = `${fmtKey(ppr)}\u0001${segs.map((s) => `${s.k}\u0002${s.t}`).join('\u0003')}`;
+    const fmt = `${fmtKey(ppr, target)}\u0001${segs.map((s) => `${s.k}\u0002${s.t}`).join('\u0003')}`;
     return { text, fmt, heading, revisions: [...revisions] };
 }

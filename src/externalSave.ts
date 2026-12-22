@@ -85,6 +85,9 @@ export class SettleWatcher {
         if (prev) { this.deps.clearTimer(prev.timer); this.pending.delete(absPath); }
     }
 
+    /** まだ書き終わっていない（待っている）パス。過去へ戻る操作は、これらを書き換えない・消さない */
+    get pendingPaths(): string[] { return [...this.pending.keys()]; }
+
     /** 待っているパスの数（テストと状態の表示用） */
     get pendingCount(): number { return this.pending.size; }
 
