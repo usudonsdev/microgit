@@ -52,6 +52,17 @@ describe('Excel：見落とし（#1・#7・#9・#10）', () => {
         assert.equal(size.sheets[0].features?.[0].note, '位置・大きさが変わった');
         assert.equal((await xlsx(chart(''), chart('', '9', '2'))).status, 'unchanged');
     });
+    it('グラフの範囲の中に行を足しても、伸びた・大きさを保った、のどちらも変更にしない', async () => {
+        const rows = (n: number) => Array.from({ length: n }, (_, i) => [`行${i}`, i]) as (string | number)[][];
+        const at = (r: (string | number)[][], to: number) => ({ ...chart('', String(to)), ...Object.fromEntries(Object.entries(book([{ name: 'S', rows: r, tail: '<drawing r:id="d"/>' }])).filter(([k]) => k.endsWith('s0.xml'))) });
+        const more = [...rows(12).slice(0, 4), ['足した', 99], ...rows(12).slice(4)] as (string | number)[][];
+        for (const to of [9, 10]) {
+            const d = await xlsx(at(rows(12), 9), at(more, to));
+            assert.deepEqual(d.sheets[0].rowOps, [{ type: 'insert', at: 5, count: 1 }]);
+            assert.equal(d.sheets[0].features, undefined, `to=${to}`);
+        }
+        assert.equal((await xlsx(at(rows(12), 9), at(more, 15))).sheets[0].features?.length, 1);
+    });
     it('シートを非表示にした・拡張の入力規則を変えた', async () => {
         const d = await xlsx(book([{ name: 'S', rows: [[1]] }, { name: 'T', rows: [[1]] }]), book([{ name: 'S', rows: [[1]] }, { name: 'T', rows: [[1]], state: 'hidden' }]));
         assert.deepEqual(d.sheets[1].features, [{ kind: 'setting', status: 'modified', where: 'シートの表示', old: '表示', new: '非表示' }]);
@@ -104,6 +115,12 @@ describe('Word：見落とし（#6）', () => {
         assert.deepEqual(kinds(await word(doc(link), doc(link, 'http://b'))), [['format', 'ここ']]);
         const cell = (c: string) => `<w:tbl><w:tr><w:tc><w:tcPr><w:shd w:fill="${c}"/></w:tcPr>${p('x')}</w:tc><w:tc>${p('y')}</w:tc></w:tr></w:tbl>`;
         assert.deepEqual(kinds(await word(doc(cell('FF0000')), doc(cell('00FF00')))), [['format', '表 1 の 1 行 1 列']]);
+        // 先頭に行を足しても、元のセルは変更にしない。幅が変わっただけのセルも変更にしない
+        const row = (t: string, w: number) => `<w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="${w}"/></w:tcPr>${p(t)}</w:tc></w:tr>`;
+        const tbl = (rows: string, style = 'A') => `<w:tbl><w:tblPr><w:tblStyle w:val="${style}"/><w:tblW w:w="${rows.length}"/></w:tblPr>${rows}</w:tbl>`;
+        assert.deepEqual(kinds(await word(doc(tbl(row('x', 1) + row('y', 1))), doc(tbl(row('新', 2) + row('x', 2) + row('y', 2))))), [['insert', '表 1 の 1 行 1 列']]);
+        const styled = await word(doc(tbl(row('x', 1))), doc(tbl(row('x', 1), 'B')));
+        assert.deepEqual([kinds(styled), styled.summary], [[['format', '表 1']], '表の書式の変更 1 個']);
         const d = await word(doc(p('a') + '<w:sectPr><w:pgSz w:w="1" w:h="2"/></w:sectPr>'), doc(p('a') + '<w:sectPr><w:pgSz w:w="2" w:h="1" w:orient="landscape"/></w:sectPr>'));
         assert.equal(d.summary, 'ページの設定を変更');
         assert.deepEqual(d.blocks[0], { type: 'equal', count: 1, oldIndex: 0, newIndex: 0 });

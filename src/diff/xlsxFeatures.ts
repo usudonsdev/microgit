@@ -23,6 +23,11 @@ export interface FeatureItem {
     sig: string;
     /** 位置と大きさ（EMU。左上・右下のセルの中のずれ）。POS_TOLERANCE までの違いは同じとみなす */
     pos?: number[];
+    /**
+     * 右下のセル：[行・列の挿入に合わせて移した番地, 元の番地]。グラフの範囲の中に行を足したとき、一緒に伸びる設定なら前者、
+     * 大きさを保つ設定なら後者になる。どちらも利用者が大きさを変えたのではない
+     */
+    ends?: string[];
 }
 
 /** 保存のたびの丸めの揺れ（LibreOffice は 360 EMU ずつ変える）を変更にしない。1270 EMU は 0.1 ポイント */
@@ -219,7 +224,8 @@ function drawingItems(zip: ZipReader, part: string, map: MapFormula): FeatureIte
         // 右下のセル（大きさ）と、セルの中のずれ
         const to = firstChild(anchor, 'to');
         const val = (e: XmlElement | undefined, n: string) => { const x = e ? firstChild(e, n) : undefined; return x ? Number(textContent(x)) || 0 : 0; };
-        const end = to ? map(a1(val(to, 'row') + 1, val(to, 'col') + 1)) : '';
+        const rawEnd = to ? a1(val(to, 'row') + 1, val(to, 'col') + 1) : '';
+        const ends = [to ? map(rawEnd) : '', rawEnd];
         const ext = firstChild(anchor, 'ext');
         const pos = [val(from, 'colOff'), val(from, 'rowOff'), val(to, 'colOff'), val(to, 'rowOff'), Number(ext?.attrs.cx ?? 0) || 0, Number(ext?.attrs.cy ?? 0) || 0];
         const name = [...descendants(anchor)].find((e) => localName(e.name) === 'cNvPr')?.attrs.name ?? '';
@@ -232,7 +238,7 @@ function drawingItems(zip: ZipReader, part: string, map: MapFormula): FeatureIte
         const push = (kind: FeatureKind, label: string, text: string, sig: string) => {
             count[kind] = (count[kind] ?? 0) + 1;
             // 名前は保存のたびに変わりうるので、場所は種類ごとの番号にする
-            out.push({ kind, where: `${label} ${count[kind]}`, text: `${text}${at ? `（${at}）` : ''}`, sig: `${sig}\u0001${at}\u0001${end}`, pos });
+            out.push({ kind, where: `${label} ${count[kind]}`, text: `${text}${at ? `（${at}）` : ''}`, sig: `${sig}\u0001${at}`, pos, ends });
         };
         const chart = ref('chart', 'id');
         const image = ref('blip', 'embed');
@@ -333,13 +339,13 @@ export function compareItems(a: readonly FeatureItem[], b: readonly FeatureItem[
         ra = ra.filter((x) => !usedA.has(x));
     };
     const S = '\u0002';
-    const samePos = (o: FeatureItem, n: FeatureItem) => !o.pos || !n.pos || o.pos.every((v, k) => Math.abs(v - n.pos![k]) <= POS_TOLERANCE);
+    const samePos = (o: FeatureItem, n: FeatureItem) => (!o.ends || !n.ends || o.ends.includes(n.ends[1])) && (!o.pos || !n.pos || o.pos.every((v, k) => Math.abs(v - n.pos![k]) <= POS_TOLERANCE));
     const modified = (o: FeatureItem, n: FeatureItem) => out.push({
         kind: n.kind, status: 'modified', where: n.where, old: o.text, new: n.text,
         ...(o.text === n.text ? { note: o.sig === n.sig || sameLook(o, n) ? '位置・大きさが変わった' : '見た目の設定が変わった' } : {}),
     });
     /** 指紋の最初の部分（場所を除いたもの）が同じか */
-    const sameLook = (o: FeatureItem, n: FeatureItem) => ORDINAL_KINDS.has(n.kind) && o.sig.split('\u0001').slice(0, -2).join() === n.sig.split('\u0001').slice(0, -2).join();
+    const sameLook = (o: FeatureItem, n: FeatureItem) => ORDINAL_KINDS.has(n.kind) && o.sig.split('\u0001').slice(0, -1).join() === n.sig.split('\u0001').slice(0, -1).join();
     const onSame = (o: FeatureItem, n: FeatureItem) => { if (!samePos(o, n)) { modified(o, n); } };
     match((x) => [x.kind, x.where, x.sig].join(S), onSame);
     // 並び順の番号の種類は、番号が変わっても中身が同じなら同じもの（前のグラフを消すと番号がずれる）

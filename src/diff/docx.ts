@@ -10,7 +10,9 @@
  * - 変更履歴で削除された文字（w:delText）は文字に入れない。挿入された文字（w:ins）は入れる
  * - 表のセルの段落には場所（表 1 の 2 行 3 列）を付ける。中身を丸ごと書き換えて文字が似ていないセルも、同じ場所なら「変更」にする
  * - 変更履歴（w:ins・w:del）の入った段落で変更があれば、記録した人を付ける
- * - 表・行・セルの書式（tblPr・trPr・tcPr）は、その最初の段落の書式に含める。リンクの先・フィールドの命令も段落の書式に含める
+ * - セルの書式（tcPr）は、その最初の段落の書式に含める。表の書式（tblPr）は表ごとに比べる（表の数が同じときだけ）。
+ *   幅（tcW・tblW）と行の書式（trPr）は比べない：列や行を足しただけで、ほかのセルまで変わったことになるため
+ * - リンクの先・フィールドの命令も段落の書式に含める
  * - ページの設定（本文の sectPr。用紙・向き・余白）は、段落と同じ形の 1 項目（blockKind 'section'）として比べる
  * 信頼できないファイルを読むので、ZIP は上限つきで開く（ZipReader）。上限を超えたら DiffLimitError を投げる（worker.ts が結果に直す）。
  */
@@ -38,6 +40,8 @@ interface Para {
 
 interface DocModel {
     paras: Para[];
+    /** 本文の表ごとの書式 */
+    tables: string[];
     /** 解釈した部品（otherParts から除く） */
     known: Set<string>;
 }
@@ -68,6 +72,11 @@ export const docxDriver: DiffDriver = {
         }
 
         const blocks = compareParas(oldDoc.paras, newDoc.paras);
+        if (oldDoc.tables.length === newDoc.tables.length) {
+            newDoc.tables.forEach((f, i) => {
+                if (f !== oldDoc.tables[i]) { blocks.push({ type: 'format', newText: '表の書式', blockKind: 'table', location: `表 ${i + 1}` }); }
+            });
+        }
         const capped = capBlocks(blocks, limits);
         const known = (n: string) => oldDoc.known.has(n) || newDoc.known.has(n);
         const otherParts = otherPartChanges(oldZip, newZip, known);
@@ -104,7 +113,9 @@ function capBlocks(blocks: BlockChange[], limits: DiffLimits): { blocks: BlockCh
 function summarize(blocks: BlockChange[], otherCount: number): string {
     const c = { modify: 0, insert: 0, delete: 0, format: 0 };
     let section = false;
+    let tables = 0;
     for (const b of blocks) {
+        if (b.blockKind === 'table') { tables++; continue; }
         if (b.blockKind === 'section') { section = b.type !== 'equal'; continue; }
         if (b.type !== 'equal') { c[b.type]++; }
     }
@@ -113,6 +124,7 @@ function summarize(blocks: BlockChange[], otherCount: number): string {
     if (c.insert) { parts.push(`${c.insert} 段落を追加`); }
     if (c.delete) { parts.push(`${c.delete} 段落を削除`); }
     if (c.format) { parts.push(`書式の変更 ${c.format} 段落`); }
+    if (tables) { parts.push(`表の書式の変更 ${tables} 個`); }
     if (section) { parts.push('ページの設定を変更'); }
     if (parts.length === 0) {
         return otherCount ? `段落は同じ。ほかの部品の変更 ${otherCount} 件` : '変更なし（文字と書式は同じ）';
@@ -234,6 +246,7 @@ function readDocument(zip: ZipReader): DocModel {
     const known = new Set<string>([main]);
     const styles = new Map<string, boolean>();
     const paras: Para[] = [];
+    const tables: string[] = [];
     const mainRels = relsPathOf(main);
     known.add(mainRels);
     const rels = parseRels(zip.readText(mainRels), dirOf(main));
@@ -247,7 +260,7 @@ function readDocument(zip: ZipReader): DocModel {
     // 関係の番号（rId）は保存のたびに振り直されうるので、指す先に直してから比べる
     const target = (id: string) => rels.get(id)?.target ?? '';
     if (body) {
-        collectParas(body, 'body', undefined, styles, paras, target);
+        collectParas(body, 'body', undefined, styles, paras, target, tables);
         const sect = firstChild(body, 'sectPr');
         if (sect) { paras.push({ area: 'section', kind: 'section', text: 'ページの設定', fmt: fmtKey(sect, target) }); }
     }
@@ -277,7 +290,7 @@ function readDocument(zip: ZipReader): DocModel {
             collectParas(root, area, s.kind, styles, paras, partTarget);
         }
     }
-    return { paras, known };
+    return { paras, known, tables };
 }
 
 function readHeadingStyles(xml: string | undefined, out: Map<string, boolean>): void {
@@ -295,7 +308,7 @@ function readHeadingStyles(xml: string | undefined, out: Map<string, boolean>): 
  * 要素の中の段落を文書の順に集める（再帰を使わない）。表（w:tbl）の中はセルの段落として、
  * 内容の入れ物（w:sdt・w:customXml など）の中はそのまま辿る。段落の中の段落（テキストボックス）は外の段落の文字に含める
  */
-function collectParas(root: XmlElement, area: string, fixedKind: string | undefined, styles: Map<string, boolean>, out: Para[], target: (id: string) => string): void {
+function collectParas(root: XmlElement, area: string, fixedKind: string | undefined, styles: Map<string, boolean>, out: Para[], target: (id: string) => string, tableFmts: string[] = []): void {
     /** 次の段落の書式に含める、表・行・セルの書式 */
     let pendingFmt = '';
     /** 表・行の数え上げ（文書の順に辿るので、来た順に番号を付ければよい） */
@@ -318,7 +331,8 @@ function collectParas(root: XmlElement, area: string, fixedKind: string | undefi
             pendingFmt = '';
             continue;
         }
-        if (ln === 'tblPr' || ln === 'trPr' || ln === 'tcPr') { pendingFmt += fmtKey(el, target); }
+        if (ln === 'tcPr') { pendingFmt = fmtKey(el, target).replace(WIDTH, ''); }
+        if (ln === 'tblPr' && pos) { tableFmts[pos.table - 1] = fmtKey(el, target).replace(WIDTH, ''); }
         if (ln === 'sectPr' || ln === 'tblPr' || ln === 'tblGrid' || ln === 'trPr' || ln === 'tcPr' || ln === 'sdtPr' || ln === 'Fallback') { continue; }
         let now = pos;
         if (ln === 'tbl') {
@@ -331,6 +345,9 @@ function collectParas(root: XmlElement, area: string, fixedKind: string | undefi
         for (let k = el.children.length - 1; k >= 0; k--) { stack.push({ el: el.children[k], pos: now }); }
     }
 }
+
+/** セルと表の幅。列を足すと全部の列の幅が変わる */
+const WIDTH = /<w:(?:tcW|tblW)\b[^<>]*>/g;
 
 /** 保存のたびに変わる属性（書式の比較では無視する） */
 const VOLATILE_ATTR = / (?:w:rsid[A-Za-z]*|w14:paraId|w14:textId)="[^"]*"/g;

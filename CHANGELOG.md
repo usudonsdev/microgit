@@ -22,6 +22,7 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - **README・ストアの説明文・設定の説明の、プラットフォームごとの説明を書き直した**（Linux は `unshare -Urm` でホストのカーネルの OverlayFS を使い VM なし、Windows x64 は同梱の QEMU で Linux VM（WHPX が無ければ TCG）、Apple silicon Mac は Virtualization.framework で Linux VM、それ以外は Node.js 版。Node.js 版に切り替わる条件と理由、計測値の測り方、方式の確かめ方と選び方）。`package.json` の `description` を、何をする拡張かが一文で分かる文にした。動作は変えていない
 - **`vereve.kernel.qemuPath` と `vereve.diff.ffmpegPath` は、利用者の設定でだけ決められるようにした**（`"scope": "machine"`）。開いたフォルダの `.vscode/settings.json` から任意の実行ファイルを指せないようにするため。ワークスペースの設定に書いていた場合は、利用者の設定（ユーザー設定）に書き直す
 - 過去へ戻るとき、ほかのアプリが使用中で読めないファイルは書き換えず、そのまま残して知らせる。1 つ読めないだけで、ほかのファイルの記録の無い変更の確認をやめていたのも直した。サブモジュールのあるリポジトリで、無視の対象（`.env` など）を見分けられないことがあったのを直した
+- **無視の対象のフォルダにある追跡中のファイル（`git add -f` した `dist/app.js` など）の、エディタを通らない変更が、過去へ戻ったときに失われることがあったのを直した**
 
 ### Performance
 - **Node.js 版でファイルを写すとき、Linux でファイルシステムが対応していれば、中身を写さずにクローン（reflink）で済ませるよう明示した**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`。過去のビューづくり・merge への層の重ね合わせ・ハードリンクできないときの複写・作業ツリーへの書き戻し）。実際の効果は小さい：btrfs では通常の複写（`copy_file_range`）がもともとクローンになっていた（実測）。macOS と Windows では libuv がこのフラグを使わないので変わらない。結果はどの環境でもふつうの複写と同じ。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)

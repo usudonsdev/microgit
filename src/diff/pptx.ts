@@ -214,6 +214,9 @@ function changedAspects(a: Record<string, string>, b: Record<string, string>): s
 /** 両方の版にある図形（id と名前で対応）の、重なりの順（文書の順）が入れ替わったか */
 function orderChanged(a: Shape[], b: Shape[]): boolean {
     const key = (s: Shape) => `${s.isPic ? 'p' : 's'}:${s.id}:${s.name}`;
+    // 番号も名前も同じ図形が複数あると、どれがどれか決められないので、順を見ない
+    const unique = (list: Shape[]) => new Set(list.map(key)).size === list.length;
+    if (!unique(a) || !unique(b)) { return false; }
     const at = new Map(a.map((s, i) => [key(s), i]));
     let last = -1;
     for (const s of b) {

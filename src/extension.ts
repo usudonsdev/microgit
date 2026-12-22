@@ -1046,6 +1046,9 @@ async function handleSettledExternalFile(rootPath: string, absPath: string): Pro
         ExtensionLogger.log(`VS Code の外の保存を記録しない（${decision.reason}）: ${rel}`);
         return;
     }
+    // 先に聞く：ビルドの出力が大量に来たときに、1 件ごとに中身を読んで何度も Git を起動しないため
+    if (await isIgnoredByMainRepo(rootPath, rel)) { return; }
+
     let snapshot: Buffer;
     try { snapshot = fs.readFileSync(absPath); } catch { return; }
     const contentHash = createHash('sha1').update(snapshot).digest('hex');
@@ -1058,7 +1061,6 @@ async function handleSettledExternalFile(rootPath: string, absPath: string): Pro
         recordedContents.remember(absPath, contentHash);
         return;
     }
-    if (await isIgnoredByMainRepo(rootPath, rel)) { return; }
     if (workspaceWriteGeneration !== generation) {
         // 調べているあいだに過去へ戻る操作があった。読んだ中身は戻る前のものかもしれないので、もう一度はじめから
         settleWatcher?.notify(absPath);
