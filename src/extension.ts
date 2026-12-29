@@ -7,7 +7,7 @@
  * 隠しリポジトリを読む Git の呼び出しは、runGit 系（shadowStore.ts の同種の関数を含む）か flushPendingGitWrites を通す（速い記録が貯めた書き出しを、その手前で吐き出させるため。ADR-0015）。
  * 内部コマンド vereve.internal.* は、テストと計測のためのもので、package.json には出さない。
  */
-import { execFile, execFileSync, spawn } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { promisify } from 'util';
 import * as fs from 'fs';
@@ -69,8 +69,9 @@ import { durabilityGitArgs, getDurability, setDurability } from './durability';
 import { PublishQueue } from './publishQueue';
 import { RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isTransientFileName } from './externalSave';
 import { buildPublishConfirmMessage } from './publishConfirm';
-import { BlobTooLargeError, computeSummary, DiffCommandDeps, registerStructuredDiff } from './diffCommand';
+import { BlobTooLargeError, computeSummary, DiffCommandDeps, loadCommitDiff, registerStructuredDiff, saveVersionCopy } from './diffCommand';
 import { DRIVERS_VERSION } from './diff/registry';
+import { writeCommandOutput } from './blobFile';
 import { DiffSummaries, savedPathOf, wantsSummary } from './diffSummaries';
 
 /** workspaceState のキー：verEve が有効か（真偽値） */
@@ -336,6 +337,10 @@ export function activate(context: vscode.ExtensionContext) {
     };
     registerStructuredDiff(context, diffDeps);
     structuredDiffDeps = diffDeps;
+    verEveUi.setDiffProvider({
+        load: (hash, rel, signal) => loadCommitDiff(diffDeps, hash, rel, signal),
+        saveCopy: (hash, rel, side) => saveVersionCopy(diffDeps, hash, rel, side),
+    });
     context.subscriptions.push({ dispose: () => { diffSummaries?.store.dispose(); diffSummaries = undefined; structuredDiffDeps = undefined; } });
 
     // VS Code の外で保存されたファイルの記録（vereve.externalSaves.*、docs/external-saves.md）。既定は無効
@@ -552,6 +557,8 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('vereve.internal.lastSave', () => ({ processed: savesProcessed, head: lastSaveOutcome?.head })),
         // 保存の列の終わりを待ち、予約中の後片付けを今すぐ行う
         vscode.commands.registerCommand('vereve.internal.flushAfterSave', async () => { await saveChain; await flushAfterSaveRefresh(); }),
+        // 履歴の図で保存を選んだときの差分
+        vscode.commands.registerCommand('vereve.internal.loadCommitDiff', (hash: string, rel?: string) => loadCommitDiff(diffDeps, hash, rel, new AbortController().signal)),
         // 履歴の一覧に出す差分の要約（計算済みなら）
         vscode.commands.registerCommand('vereve.internal.diffSummary', (hash: string) => diffSummaries?.store.get(hash)),
         // 保存ごとの段階の時間を返す。clear が真なら、返したあとで消す
@@ -1491,24 +1498,7 @@ async function readShadowBlob(cwd: string, rev: string, relPath: string): Promis
 async function writeShadowBlobToFile(cwd: string, rev: string, relPath: string, dest: string): Promise<{ sha256: string; size: number } | undefined> {
     if (!isSafeGitRef(rev) || relPath.includes('\0')) { return undefined; }
     flushPendingGitWrites(cwd);
-    return new Promise((resolve) => {
-        const child = spawn('git', ['cat-file', 'blob', `${rev}:${relPath}`], { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
-        const out = fs.createWriteStream(dest);
-        const hash = createHash('sha256');
-        let size = 0;
-        let failed = false;
-        const fail = () => { if (!failed) { failed = true; child.kill(); out.destroy(); resolve(undefined); } };
-        child.stdout.on('data', (b: Buffer) => { hash.update(b); size += b.length; });
-        child.stdout.pipe(out);
-        child.on('error', fail);
-        out.on('error', fail);
-        child.on('close', (code) => {
-            if (failed) { return; }
-            if (code !== 0) { fail(); return; }
-            out.on('close', () => resolve({ sha256: hash.digest('hex'), size }));
-            out.end();
-        });
-    });
+    return writeCommandOutput('git', ['cat-file', 'blob', `${rev}:${relPath}`], cwd, dest);
 }
 
 async function tryRunGitAsync(cwd: string, args: string[]): Promise<string | undefined> {
@@ -2491,6 +2481,7 @@ async function getMicroGraphData(shadowRepoPath: string): Promise<Array<{
     tags: string[];
     subject: string;
     timestamp: string;
+    time: number;
     mainHead?: string;
 }>> {
     try {
@@ -2523,6 +2514,7 @@ async function getMicroGraphData(shadowRepoPath: string): Promise<Array<{
                 tags,
                 subject,
                 timestamp: new Date(parseInt(timestampStr, 10) * 1000).toLocaleString(),
+                time: parseInt(timestampStr, 10) * 1000,
                 mainHead,
             };
         });

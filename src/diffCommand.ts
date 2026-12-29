@@ -217,7 +217,81 @@ async function pickCommit(deps: DiffCommandDeps, shadow: string): Promise<string
     return pick?.hash;
 }
 
-interface ChangedFile { path: string; status: 'A' | 'M' | 'D' }
+/** 保存 1 つの差分（履歴の図で選んだとき）。message があれば、差分の代わりに見せる */
+export interface CommitDiff {
+    files: ChangedFile[];
+    path?: string;
+    diff?: StructuredDiff;
+    message?: string;
+}
+
+/** 保存 hash の、ファイル relPath（無ければ最初のファイル）の差分。通知は出さない。signal で止められる */
+export async function loadCommitDiff(deps: DiffCommandDeps, hash: string, relPath: string | undefined, signal: AbortSignal): Promise<CommitDiff> {
+    const root = deps.rootPath();
+    if (!root || !SAFE_REV.test(hash)) { return { files: [], message: 'この保存は開けません。' }; }
+    const shadow = deps.shadowPath(root);
+    const files = await changedFiles(deps, shadow, hash);
+    const target = files.find((f) => f.path === relPath) ?? files[0];
+    if (!target) { return { files, message: 'この保存で変わったファイルはありません。' }; }
+    const parent = await firstParent(deps, shadow, hash);
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'vereve-blob-'));
+    try {
+        const ext = path.posix.extname(target.path).replace(/[^.A-Za-z0-9]/g, '');
+        const fetch = async (rev: string, name: string): Promise<DiffSource | undefined> => {
+            if (signal.aborted) { return undefined; }
+            const file = path.join(work, `${name}${ext}`);
+            const meta = await deps.writeBlob(shadow, rev, target.path, file);
+            return meta ? { file, sha256: meta.sha256 } : undefined;
+        };
+        const oldSource = parent && target.status !== 'A' ? await fetch(parent, 'old') : undefined;
+        const newSource = target.status !== 'D' ? await fetch(hash, 'new') : undefined;
+        if (signal.aborted) { return { files, path: target.path, message: '取り消しました。' }; }
+        if (!oldSource && !newSource) { return { files, path: target.path, message: 'この版の中身を読めませんでした。' }; }
+        const cfg = vscode.workspace.getConfiguration();
+        const diff = await computeDiff({
+            path: target.path, oldSource, newSource, signal,
+            cacheDir: path.join(root, MICROGIT_ROOT_NAME, 'diff-cache'),
+            tools: resolveTools(cfg.get<string>('vereve.diff.ffmpegPath', '')),
+            timeoutMs: Math.max(5, cfg.get<number>('vereve.diff.timeoutSeconds', 120)) * 1000,
+        });
+        if (diff.kind !== 'error' && files.length === 1) { deps.onComputed?.(hash, diff); }
+        return { files, path: target.path, diff, ...(diff.kind === 'error' ? { message: diff.summary } : {}) };
+    } finally {
+        try { fs.rmSync(work, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* OS が片付ける */ }
+    }
+}
+
+/**
+ * 保存 hash のときのファイル（side が old なら 1 つ前の版）を、選んだ場所に別のファイルとして取り出す。
+ * フォルダ全体を戻さずに、昔の版をふだんのアプリで開いて見比べたい人のため
+ */
+export async function saveVersionCopy(deps: DiffCommandDeps, hash: string, relPath: string, side: 'old' | 'new'): Promise<void> {
+    const root = deps.rootPath();
+    if (!root || !SAFE_REV.test(hash)) { return; }
+    const shadow = deps.shadowPath(root);
+    if (!(await changedFiles(deps, shadow, hash)).some((f) => f.path === relPath)) { return; }
+    const rev = side === 'old' ? await firstParent(deps, shadow, hash) : hash;
+    if (!rev) { return; }
+    const at = new Date(Number((await deps.git(shadow, ['log', '-1', '--format=%ct', rev])).trim()) * 1000);
+    const two = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}${two(at.getMinutes())}`;
+    const ext = path.posix.extname(relPath);
+    const name = `${path.posix.basename(relPath, ext)}（${stamp} の版）${ext}`;
+    const dest = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file(path.join(root, ...relPath.split('/').slice(0, -1), name)), title: '版のコピーを保存' });
+    if (!dest || dest.scheme !== 'file') { return; }
+    // 途中で失敗しても、選んだ場所にあったファイルを壊さないように、隣に書いてから置き換える
+    const tmp = `${dest.fsPath}.${process.pid}.tmp`;
+    try {
+        if (!(await deps.writeBlob(shadow, rev, relPath, tmp))) { throw new Error('この版の中身を読めませんでした'); }
+        fs.renameSync(tmp, dest.fsPath);
+    } finally {
+        fs.rmSync(tmp, { force: true });
+    }
+    const open = await vscode.window.showInformationMessage(`[verEve] ${path.basename(dest.fsPath)} に保存しました。`, 'アプリで開く', 'フォルダを開く');
+    if (open === 'アプリで開く') { await vscode.env.openExternal(dest); } else if (open) { await vscode.commands.executeCommand('revealFileInOS', dest); }
+}
+
+export interface ChangedFile { path: string; status: 'A' | 'M' | 'D' }
 
 /** その保存で変わったファイル（最初の親との差。最初の保存なら全部が追加） */
 async function changedFiles(deps: DiffCommandDeps, shadow: string, hash: string): Promise<ChangedFile[]> {

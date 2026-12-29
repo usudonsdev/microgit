@@ -84,7 +84,7 @@ describe('docx の差分', () => {
         const r = await run(docx(para('本文', { rsid: '00A1' })), docx(para('本文', { rsid: '00B2' })));
         assert.equal(r.status, 'unchanged');
         assert.equal(r.summary, '変更なし（文字と書式は同じ）');
-        assert.deepEqual(r.blocks, [{ type: 'equal', count: 1, oldIndex: 0, newIndex: 0 }]);
+        assert.deepEqual(r.blocks, [{ type: 'equal', count: 1, oldIndex: 0, newIndex: 0, context: [{ text: '本文' }] }]);
     });
 
     it('同じ書式の文字の並びの分け方が違うだけなら unchanged', async () => {

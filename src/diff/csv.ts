@@ -6,7 +6,8 @@
  * - RFC 4180 の引用（"..."、"" は " 1 文字）。改行を含むセルも読む
  * 値はすべて文字列として比べる（型は推測しない）。
  */
-import { diffGrids, cellKey, Grid } from './table';
+import { buildSheetPreview } from './sheetPreview';
+import { alignGrids, diffGrids, cellKey, Grid } from './table';
 import { CellSnapshot, DiffContext, DiffDriver, DiffInput, DiffLimitError, TableDiff, baseOf, extOf } from './types';
 
 export function decodeText(b: Buffer): string {
@@ -86,7 +87,7 @@ function toGrid(rows: string[][]): Grid {
 
 export const csvDriver: DiffDriver = {
     id: 'csv',
-    version: 1,
+    version: 2,
     label: 'CSV',
     matches: (path) => ['csv', 'tsv', 'tab'].includes(extOf(path)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<TableDiff> {
@@ -98,7 +99,8 @@ export const csvDriver: DiffDriver = {
         };
         const og = read(input.oldBytes);
         const ng = read(input.newBytes);
-        const d = diffGrids(og, ng, ctx.limits.maxChanges);
+        const al = alignGrids(og, ng);
+        const d = diffGrids(og, ng, ctx.limits.maxChanges, undefined, undefined, al);
         const { changed, ...rest } = d;
         const name = input.path.split('/').pop() ?? input.path;
         const isAddDel = base.status !== 'modified';
@@ -108,6 +110,7 @@ export const csvDriver: DiffDriver = {
             oldIndex: input.oldBytes ? 0 : undefined,
             newIndex: input.newBytes ? 0 : undefined,
             ...rest,
+            preview: buildSheetPreview(og, ng, al, rest.cells),
             rowOps: isAddDel ? [] : rest.rowOps,
             colOps: isAddDel ? [] : rest.colOps,
         };

@@ -242,11 +242,11 @@ describe('画像の差分ドライバ', () => {
         const del = (await run(encodePng(gradient(10, 10)), undefined)) as ImageDiff;
         assert.equal(del.status, 'deleted');
     });
-    it('縮小画像は 480 画素に収まる', async () => {
+    it('縮小画像は 900×700 に収まる', async () => {
         const r = (await run(encodePng(gradient(1000, 300)), encodePng(gradient(1000, 300)))) as ImageDiff;
         const p = decodePng(Buffer.from(r.previews!.new!.split(',')[1], 'base64'), 1e7);
-        assert.equal(p.width, 480);
-        assert.equal(p.height, 144);
+        assert.equal(p.width, 900);
+        assert.equal(p.height, 270);
     });
     it('散らばった変更は矩形 50 個までにまとめる', () => {
         const w = 1000, h = 1000;

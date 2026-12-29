@@ -123,7 +123,7 @@ describe('Word：見落とし（#6）', () => {
         assert.deepEqual([kinds(styled), styled.summary], [[['format', '表 1']], '表の書式の変更 1 個']);
         const d = await word(doc(p('a') + '<w:sectPr><w:pgSz w:w="1" w:h="2"/></w:sectPr>'), doc(p('a') + '<w:sectPr><w:pgSz w:w="2" w:h="1" w:orient="landscape"/></w:sectPr>'));
         assert.equal(d.summary, 'ページの設定を変更');
-        assert.deepEqual(d.blocks[0], { type: 'equal', count: 1, oldIndex: 0, newIndex: 0 });
+        assert.deepEqual(d.blocks[0], { type: 'equal', count: 1, oldIndex: 0, newIndex: 0, context: [{ text: 'a' }] });
     });
 });
 

@@ -165,6 +165,31 @@ export interface AxisOp {
     count: number;
 }
 
+/** 表の形で見せるときの 1 つのセル（sheetPreview.ts） */
+export interface SheetPreviewCell {
+    /** 新版の、画面に出る形の値（桁区切り・%・日付を付けたもの） */
+    t: string;
+    /** 旧版の値（新版と違うときだけ） */
+    o?: string;
+    /** 変更の種類。無ければ変わっていない */
+    k?: CellChange['change'];
+    /** 変わった書式の観点 */
+    a?: string[];
+    /** 新版の式・（違うときだけ）旧版の式 */
+    f?: string;
+    of?: string;
+    /** 数値（右寄せにする） */
+    num?: boolean;
+}
+
+/** 表の形で見せるデータ：変わった所の前後だけを切り出したもの。o・n は旧・新の行や列の番号（1 始まり） */
+export interface SheetPreview {
+    cols: { o?: number; n?: number; op?: 'ins' | 'del'; gap?: boolean }[];
+    rows: { o?: number; n?: number; op?: 'ins' | 'del'; gap?: boolean; cells: SheetPreviewCell[] }[];
+    /** 変更が多いので、途中までしか入っていない */
+    cut?: boolean;
+}
+
 /** セル以外の部分の種類 */
 export type FeatureKind = 'conditionalFormat' | 'validation' | 'link' | 'comment' | 'chart' | 'image' | 'shape' | 'name' | 'setting';
 
@@ -197,6 +222,8 @@ export interface SheetDiff {
     mergesRemoved?: string[];
     /** 条件付き書式・入力規則・コメント・グラフなど、セル以外の変更 */
     features?: FeatureChange[];
+    /** 表の形で見せるデータ */
+    preview?: SheetPreview;
     /** 新版の大きさ（表示用） */
     newRows?: number;
     newCols?: number;
@@ -227,6 +254,8 @@ export interface BlockChange {
     inline?: InlinePart[];
     /** equal のときの段落の数 */
     count?: number;
+    /** equal のとき、最初と最後の段落（前後の文脈として見せる）。count が 1 なら 1 つ */
+    context?: { text: string; kind?: string; location?: string }[];
     /** 段落の種類（見出し・表のセル・本文など） */
     blockKind?: string;
     /** 表のセルの場所（新版。例：表 1 の 2 行 3 列） */
@@ -235,8 +264,18 @@ export interface BlockChange {
     revisions?: string[];
 }
 
+/** 表の形で見せる、変わった表。cells[行][列]。k が無いセルは変わっていない */
+export interface DocumentTable {
+    /** 何番目の表か（1 始まり。location の「表 1」と同じ） */
+    no: number;
+    rows: { parts: InlinePart[]; k?: 'insert' | 'delete' | 'modify' | 'format' }[][];
+    cut?: boolean;
+}
+
 export interface DocumentDiff extends DiffBase {
     kind: 'document';
+    /** 変更のある表（途中の変わらないセルも含む） */
+    tables?: DocumentTable[];
     blocks: BlockChange[];
 }
 
@@ -254,7 +293,29 @@ export interface ShapeChange {
     formatAspects?: string[];
 }
 
+/** スライドの形で見せるときの 1 つの図形。位置と大きさは、スライドの幅・高さに対する割合（0〜1） */
+export interface SlideBox {
+    x: number; y: number; w: number; h: number;
+    text?: string;
+    /** 文字の大きさ（スライドの幅に対する割合） */
+    size?: number;
+    bold?: boolean;
+    align?: 'center' | 'right';
+    /** 単色の塗り・文字の色（#RRGGBB） */
+    fill?: string;
+    color?: string;
+    image?: string;
+    kind: 'text' | 'image' | 'table' | 'other';
+    /** この図形の変更。無ければ変わっていない */
+    change?: 'added' | 'deleted' | 'modified';
+}
+
+export interface SlidePicture { ratio: number; boxes: SlideBox[] }
+
 export interface SlideChange {
+    /** 前後のスライドの絵（変わったスライドだけ） */
+    before?: SlidePicture;
+    after?: SlidePicture;
     status: 'added' | 'deleted' | 'modified' | 'unchanged' | 'moved';
     oldIndex?: number;
     newIndex?: number;
@@ -341,8 +402,13 @@ export interface VideoDiff extends DiffBase {
 // ---------- テキスト・その他 ----------
 
 /** テキストのファイル。表示は VS Code の差分エディタに任せる */
+/** テキストの 1 行。eq は変わらない行、gap は省いた行の数 */
+export interface TextLine { op: 'eq' | 'ins' | 'del' | 'gap'; text: string; o?: number; n?: number }
+
 export interface TextDiff extends DiffBase {
     kind: 'text';
+    /** 変わった行と前後 3 行（履歴の図の画面で見せる） */
+    lines?: TextLine[];
 }
 
 /** 解釈できないバイト列 */

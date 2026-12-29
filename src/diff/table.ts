@@ -451,9 +451,25 @@ function similarKeys(a: string[], b: string[]): (i: number, j: number) => boolea
     };
 }
 
+/**
+ * 似ていなくても、隣り合う「消えた並び」と「足された並び」がどちらも 1 つだけなら、同じ行（列）の書き換えとみなす。
+ * 1 つのセルだけの行の書き換えを「1 行削除、1 行挿入」と言われても、表を見ている人には分からないため
+ */
+function pairRewritten(ops: PairedOp[]): PairedOp[] {
+    const out: PairedOp[] = [];
+    for (let i = 0; i < ops.length;) {
+        const run: PairedOp[] = [];
+        while (i < ops.length && (ops[i].op === 'del' || ops[i].op === 'ins')) { run.push(ops[i++]); }
+        const [x, y] = run[0]?.op === 'del' ? run : [run[1], run[0]];
+        if (run.length === 2 && x.op === 'del' && y.op === 'ins') { out.push({ op: 'mod', a: x.a, b: y.b }); } else { out.push(...run); }
+        if (i < ops.length) { out.push(ops[i++]); }
+    }
+    return out;
+}
+
 function alignAxis(a: string[], b: string[]): PairedOp[] {
     const ops = diffSequences(a, b, 3000);
-    return pairRuns(ops, similarKeys(a, b));
+    return pairRewritten(pairRuns(ops, similarKeys(a, b)));
 }
 
 /** 2 つの表の行・列の対応づけ。mapFormula は、旧の式・範囲の中の参照を新の番地へ移す */

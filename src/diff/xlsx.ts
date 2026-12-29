@@ -17,6 +17,7 @@ import { otherPartChanges, looksLikeZip, ZipReader } from './zip';
 import { childrenNamed, decodeEntities, firstChild, parseRels, parseXml, textContent, XmlElement, localName, isElement } from './xml';
 import { alignGrids, cellKey, colName, diffGrids, Grid, GridAlignment, dropOwnSheet, plainSheetQuotes, sheetQualifier, setComparisonFormula, shiftFormula, parseA1 } from './table';
 import { alignmentText, borderText, boolAttr, dateKind, DateKind, fillText, fontText, normNumFmt, protectionText, serialToText } from './xlsxFormat';
+import { buildSheetPreview } from './sheetPreview';
 import { compareItems, featureParts, nameItems, sheetItems } from './xlsxFeatures';
 import { CellSnapshot, DiffContext, DiffDriver, DiffInput, DiffLimitError, DiffFormatError, FeatureChange, SheetDiff, TableDiff, baseOf, extOf } from './types';
 
@@ -409,7 +410,7 @@ function sheetFeatures(p: SheetPair, oldBook: Book, newBook: Book, foreign: (f: 
 
 export const xlsxDriver: DiffDriver = {
     id: 'xlsx',
-    version: 3,
+    version: 4,
     label: 'Excel ブック',
     matches: (path, head) => ['xlsx', 'xlsm', 'xltx', 'xltm'].includes(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<TableDiff> {
@@ -453,6 +454,7 @@ export const xlsxDriver: DiffDriver = {
             const status: SheetDiff['status'] = !o ? 'added' : !n ? 'deleted'
                 : o.name !== n.name ? 'renamed'
                 : d.changed || features.length > 0 || o.index !== n.index ? 'modified' : 'unchanged';
+            const preview = o && n ? buildSheetPreview(p.os.grid, p.ns.grid, p.al, d.cells) : buildSheetPreview(p.os.grid, p.ns.grid, alignGrids(p.os.grid, p.ns.grid), d.cells);
             const { changed: _changed, ...rest } = d;
             sheets.push({
                 name: n?.name ?? o!.name,
@@ -462,6 +464,7 @@ export const xlsxDriver: DiffDriver = {
                 newIndex: n?.index,
                 ...rest,
                 features: features.length ? features : undefined,
+                preview,
                 // 追加・削除されたシートは、行の挿入・削除として出さない（シートごとの追加・削除で足りる）
                 rowOps: !o || !n ? [] : rest.rowOps,
                 colOps: !o || !n ? [] : rest.colOps,

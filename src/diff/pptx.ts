@@ -12,9 +12,10 @@
  * - 位置と大きさは POS_TOLERANCE までの違いを同じとみなす（LibreOffice は保存のたびに大きさが 360 EMU ずつ変わる）
  * 信頼できないファイルを読むので、ZIP は上限つきで開く（ZipReader）。上限を超えたら DiffLimitError を投げる（worker.ts が結果に直す）。
  */
-import { DiffDriver, DiffFormatError, DiffInput, DiffLimits, ShapeChange, SlideChange, SlidesDiff, baseOf, extOf } from './types';
+import { DiffDriver, DiffFormatError, DiffInput, DiffLimits, ShapeChange, SlideBox, SlideChange, SlidePicture, SlidesDiff, baseOf, extOf } from './types';
 import { ZipReader, looksLikeZip, otherPartChanges } from './zip';
 import { XmlElement, childrenNamed, descendants, findAll, firstChild, isElement, localName, parseRels, parseXml, serialize, textContent } from './xml';
+import { mediaUri } from './slidePreview';
 import { SeqOp, diffInline, diffSequences, pairRuns, similarity } from './seq';
 
 const EXTS = new Set(['pptx', 'pptm', 'potx']);
@@ -26,6 +27,8 @@ interface Shape {
     text: string;
     /** 位置と大きさ（a:xfrm）：x・y・幅・高さ（EMU） */
     pos: number[];
+    /** 位置が書いていないとき、レイアウトから分かった位置（絵のためだけ。比べない） */
+    place?: number[];
     /** 回転と反転 */
     turn: string;
     /** 書式の観点ごとの指紋 */
@@ -36,6 +39,10 @@ interface Shape {
     media?: string;
     isPic: boolean;
     ph?: string;
+    /** プレースホルダの番号（レイアウトの同じ番号の場所を使う） */
+    phIdx?: string;
+    /** スライドの形で見せるときの見た目 */
+    view: { fill?: string; color?: string; size?: number; bold?: boolean; align?: 'center' | 'right'; mediaPart?: string; table?: boolean };
 }
 
 interface Slide {
@@ -53,14 +60,25 @@ interface Slide {
 /** 位置・大きさの違いをこれまで同じとみなす（EMU。12700 で 1 ポイント）。保存のたびの丸めの揺れを変更にしない */
 const POS_TOLERANCE = 1270;
 
+/** 図形ごとの変更（スライドの絵に印を付ける） */
+type Marks = ('added' | 'deleted' | 'modified' | undefined)[];
+
+/** スライドの絵を作る枚数・1 枚の図形の数・画像の合計の上限 */
+const MAX_PICTURES = 20;
+const MAX_BOXES = 80;
+const PICTURE_BYTES = 4 * 1024 * 1024;
+
 interface Deck {
+    zip: ZipReader;
+    /** スライドの大きさ（EMU） */
+    size: { w: number; h: number };
     slides: Slide[];
     known: Set<string>;
 }
 
 export const pptxDriver: DiffDriver = {
     id: 'pptx',
-    version: 3,
+    version: 4,
     label: 'PowerPoint',
     matches: (path, head) => EXTS.has(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx): Promise<SlidesDiff> {
@@ -74,11 +92,13 @@ export const pptxDriver: DiffDriver = {
         if (!oldDeck || !newDeck) {
             const deck = (newDeck ?? oldDeck)!;
             const added = !!newDeck;
+            const oneBudget = { bytes: PICTURE_BYTES };
             const all = deck.slides.map((s, i): SlideChange => ({
                 status: added ? 'added' : 'deleted',
                 ...(added ? { newIndex: i } : { oldIndex: i }),
                 ...(s.title ? { title: s.title } : {}),
                 shapes: [],
+                ...(i < MAX_PICTURES ? { [added ? 'after' : 'before']: pictureOf(deck, s, [], oneBudget, limits) } : {}),
             }));
             const truncated = all.length > limits.maxChanges;
             const slides = truncated ? all.slice(0, limits.maxChanges) : all;
@@ -86,7 +106,7 @@ export const pptxDriver: DiffDriver = {
             return { ...base, kind: 'slides', summary, slides, ...truncInfo(truncated, base.warnings, limits) };
         }
 
-        const all = compareDecks(oldDeck.slides, newDeck.slides);
+        const all = compareDecks(oldDeck, newDeck, limits);
         const { slides, truncated } = capSlides(all, limits);
         const known = (n: string) => oldDeck.known.has(n) || newDeck.known.has(n);
         const otherParts = otherPartChanges(oldZip, newZip, known);
@@ -149,7 +169,46 @@ function summarize(all: SlideChange[], otherCount: number): string {
 
 // ---------- 比較 ----------
 
-function compareDecks(a: Slide[], b: Slide[]): SlideChange[] {
+/** スライドを、図形を実際の位置に置いた小さな絵にする */
+function pictureOf(deck: Deck, s: Slide, marks: Marks, budget: { bytes: number }, limits: DiffLimits): SlidePicture {
+    const { w, h } = deck.size;
+    const boxes: SlideBox[] = [];
+    s.shapes.slice(0, MAX_BOXES).forEach((x, i) => {
+        // 位置の無い図形（レイアウトにも無い）は置けない
+        const pos = x.pos.length === 4 ? x.pos : x.place;
+        if (!pos) { return; }
+        const v = x.view;
+        const image = v.mediaPart ? mediaUri(deck.zip, v.mediaPart, budget, limits.maxPixels) : undefined;
+        boxes.push({
+            x: pos[0] / w, y: pos[1] / h, w: pos[2] / w, h: pos[3] / h,
+            ...(x.text ? { text: x.text.slice(0, 600) } : {}),
+            ...(v.size ? { size: (v.size * 127) / w } : {}), // 100 分の 1 ポイント → EMU → 幅に対する割合
+            ...(v.bold ? { bold: true } : {}), ...(v.align ? { align: v.align } : {}),
+            ...(v.fill ? { fill: v.fill } : {}), ...(v.color ? { color: v.color } : {}), ...(image ? { image } : {}),
+            kind: x.isPic ? 'image' : v.table ? 'table' : x.text || x.ph ? 'text' : 'other',
+            ...(marks[i] ? { change: marks[i] } : {}),
+        });
+    });
+    return { ratio: h / w, boxes };
+}
+
+function compareDecks(oldDeck: Deck, newDeck: Deck, limits: DiffLimits): SlideChange[] {
+    const a = oldDeck.slides;
+    const b = newDeck.slides;
+    const budget = { bytes: PICTURE_BYTES };
+    let pictures = 0;
+    /** 変わったスライドに、前後の絵を付ける */
+    const withPictures = (c: SlideChange, marks: [Marks, Marks]): SlideChange => {
+        if (c.status === 'unchanged' || pictures >= MAX_PICTURES) { return c; }
+        pictures++;
+        if (c.oldIndex !== undefined && c.status !== 'moved') { c.before = pictureOf(oldDeck, a[c.oldIndex], marks[0], budget, limits); }
+        if (c.newIndex !== undefined) { c.after = pictureOf(newDeck, b[c.newIndex], marks[1], budget, limits); }
+        return c;
+    };
+    const compareSlide = (x: Slide, y: Slide, i: number, j: number, s: 'modified' | 'moved') => {
+        const { change, marks } = compareSlides(x, y, i, j, s);
+        return withPictures(change, marks);
+    };
     const ops = diffSequences(a.map((s) => s.key), b.map((s) => s.key));
     // 並べ替え：消えたスライドと同じ指紋のスライドが別の位置に足されていたら、1 件の moved にする
     const insByKey = new Map<string, number[]>();
@@ -182,9 +241,9 @@ function compareDecks(a: Slide[], b: Slide[]): SlideChange[] {
         if (o.op === 'eq' || o.op === 'mod') {
             out.push(compareSlide(a[o.a], b[o.b], o.a, o.b, 'modified'));
         } else if (o.op === 'del') {
-            out.push({ status: 'deleted', oldIndex: o.a, ...(a[o.a].title ? { title: a[o.a].title } : {}), shapes: [] });
+            out.push(withPictures({ status: 'deleted', oldIndex: o.a, ...(a[o.a].title ? { title: a[o.a].title } : {}), shapes: [] }, [[], []]));
         } else {
-            out.push({ status: 'added', newIndex: o.b, ...(b[o.b].title ? { title: b[o.b].title } : {}), shapes: [] });
+            out.push(withPictures({ status: 'added', newIndex: o.b, ...(b[o.b].title ? { title: b[o.b].title } : {}), shapes: [] }, [[], []]));
         }
     }
     emitMovedBefore(Infinity);
@@ -192,8 +251,8 @@ function compareDecks(a: Slide[], b: Slide[]): SlideChange[] {
 }
 
 /** 対応づけた 2 枚のスライドを比べる。何も変わっていなければ unchanged（図形の一覧は空） */
-function compareSlide(a: Slide, b: Slide, oldIndex: number, newIndex: number, ifChanged: 'modified' | 'moved'): SlideChange {
-    const shapes = compareShapes(a.shapes, b.shapes);
+function compareSlides(a: Slide, b: Slide, oldIndex: number, newIndex: number, ifChanged: 'modified' | 'moved'): { change: SlideChange; marks: [Marks, Marks] } {
+    const { list: shapes, marks } = compareShapes(a.shapes, b.shapes);
     const title = b.title ?? a.title;
     const res: SlideChange = { status: ifChanged, oldIndex, newIndex, ...(title ? { title } : {}), shapes };
     if ((a.notes ?? '') !== (b.notes ?? '')) {
@@ -203,7 +262,7 @@ function compareSlide(a: Slide, b: Slide, oldIndex: number, newIndex: number, if
     if (orderChanged(a.shapes, b.shapes)) { aspects.push('図形の重なりの順'); }
     if (aspects.length) { res.aspects = aspects; }
     if (ifChanged === 'modified' && shapes.length === 0 && !res.notesChange && !res.aspects) { res.status = 'unchanged'; }
-    return res;
+    return { change: res, marks };
 }
 
 /** 指紋の違う観点の名前 */
@@ -232,7 +291,8 @@ function samePos(a: Shape, b: Shape): boolean {
     return a.turn === b.turn && a.pos.length === b.pos.length && a.pos.every((v, i) => Math.abs(v - b.pos[i]) <= POS_TOLERANCE);
 }
 
-function compareShapes(a: Shape[], b: Shape[]): ShapeChange[] {
+function compareShapes(a: Shape[], b: Shape[]): { list: ShapeChange[]; marks: [Marks, Marks] } {
+    const marks: [Marks, Marks] = [[], []];
     const matchOf = new Map<number, number>(); // 新 → 旧
     const used = new Set<number>();
     // 鍵（id か名前）ごとに、まだ使っていない旧の図形の番号を並べておく。図形ごとに旧を全部見ない（O(n²) にしない。レビュー #1）
@@ -261,6 +321,7 @@ function compareShapes(a: Shape[], b: Shape[]): ShapeChange[] {
         const y = b[j];
         const i = matchOf.get(j);
         if (i === undefined) {
+            marks[1][j] = 'added';
             out.push({ status: 'added', name: y.name, ...(y.text ? { newText: y.text } : {}) });
             continue;
         }
@@ -278,12 +339,12 @@ function compareShapes(a: Shape[], b: Shape[]): ShapeChange[] {
         if (x.text === y.text && x.runLens !== y.runLens && !aspects.includes('文字の書式')) { aspects.push('文字の書式'); }
         if (aspects.length) { c.formatAspects = aspects; changed = true; }
         if (!samePos(x, y)) { c.moved = true; changed = true; }
-        if (changed) { out.push(c); }
+        if (changed) { out.push(c); marks[0][i] = 'modified'; marks[1][j] = 'modified'; }
     }
     for (let i = 0; i < a.length; i++) {
-        if (!used.has(i)) { out.push({ status: 'deleted', name: a[i].name, ...(a[i].text ? { oldText: a[i].text } : {}) }); }
+        if (!used.has(i)) { marks[0][i] = 'deleted'; out.push({ status: 'deleted', name: a[i].name, ...(a[i].text ? { oldText: a[i].text } : {}) }); }
     }
-    return out;
+    return { list: out, marks };
 }
 
 // ---------- 読み込み ----------
@@ -324,6 +385,8 @@ function readDeck(zip: ZipReader): Deck {
     const slides: Slide[] = [];
     // スライドへのリンクは、リンク先の中身ではなく、どのスライドかで比べる（リンク先を編集しただけで、リンク元を変更にしない）
     const ids = new Map<string, string>();
+    const masters = new Map<string, Shape[]>();
+    const theme = themeColors(zip);
     for (const sid of list ? childrenNamed(list, 'sldId') : []) {
         const t = rels.get(prefixedAttr(sid, 'id') ?? '');
         if (t) { ids.set(t.target, sid.attrs.id ?? ''); }
@@ -332,12 +395,14 @@ function readDeck(zip: ZipReader): Deck {
         const rid = prefixedAttr(sid, 'id');
         const target = rid ? rels.get(rid) : undefined;
         if (!target || target.external || !zip.has(target.target)) { continue; }
-        slides.push(readSlide(zip, target.target, known, ids));
+        slides.push(readSlide(zip, target.target, known, ids, masters, theme));
     }
-    return { slides, known };
+    const sz = firstChild(pres, 'sldSz');
+    const size = { w: Number(sz?.attrs.cx) || 9_144_000, h: Number(sz?.attrs.cy) || 6_858_000 };
+    return { slides, known, zip, size };
 }
 
-function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: Map<string, string>): Slide {
+function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: Map<string, string>, masters: Map<string, Shape[]>, theme: Map<string, string>): Slide {
     known.add(part);
     const relsPath = relsPathOf(part);
     known.add(relsPath);
@@ -351,13 +416,26 @@ function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: M
         if (/\/(image|media|video|audio)$/.test(r.type)) { known.add(r.target); }
         return zip.fingerprint(r.target);
     };
-    const shapes = readShapes(root, mediaOf);
+    const shapes = readShapes(root, mediaOf, theme);
+    for (const x of shapes) {
+        const m = x.view.mediaPart ? rels.get(x.view.mediaPart) : undefined;
+        x.view.mediaPart = m && !m.external ? m.target : undefined;
+    }
+    // 位置の書いていないプレースホルダは、レイアウト、無ければマスターの同じ場所にある（絵を描くときの位置だけに使う）
+    const inherited = placeholderShapes(zip, rels, masters, theme);
+    for (const x of shapes) {
+        if (x.ph === undefined || (x.pos.length === 4 && x.view.size && x.view.align)) { continue; }
+        const base = inherited.filter((y) => y.ph !== undefined && ((x.phIdx !== undefined && y.phIdx === x.phIdx) || samePlaceholder(x.ph!, y.ph)));
+        if (x.pos.length !== 4) { x.place = base.find((y) => y.pos.length === 4)?.pos; }
+        x.view.size ??= base.find((y) => y.view.size)?.view.size ?? (/title/i.test(x.ph) ? 4000 : 2000);
+        x.view.align ??= base.find((y) => y.view.align)?.view.align;
+    }
     let notes: string | undefined;
     for (const r of rels.values()) {
         if (r.external || !/\/notesSlide$/.test(r.type) || !zip.has(r.target)) { continue; }
         known.add(r.target);
         known.add(relsPathOf(r.target));
-        const ns = readShapes(parseXml(zip.readText(r.target)!), () => undefined);
+        const ns = readShapes(parseXml(zip.readText(r.target)!), () => undefined, theme);
         notes = ns.filter((s) => s.ph === 'body').map((s) => s.text).join('\n');
         break;
     }
@@ -376,7 +454,82 @@ function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: M
 }
 
 /** p:spTree の中の図形を、文書の順に平らに集める（グループは中身を展開。再帰を使わない） */
-function readShapes(root: XmlElement, mediaOf: (rid: string) => string | undefined): Shape[] {
+function samePlaceholder(a: string, b: string): boolean {
+    const n = (x: string) => (x === 'ctrTitle' ? 'title' : x === 'obj' || x === 'subTitle' ? 'body' : x);
+    return n(a) === n(b);
+}
+
+/** スライドのレイアウトとマスターの図形（レイアウトが先） */
+function placeholderShapes(zip: ZipReader, slideRels: ReturnType<typeof parseRels>, cache: Map<string, Shape[]>, theme: Map<string, string>): Shape[] {
+    const out: Shape[] = [];
+    let rels = slideRels;
+    for (const kind of [/\/slideLayout$/, /\/slideMaster$/]) {
+        const r = [...rels.values()].find((x) => !x.external && kind.test(x.type));
+        if (!r || !zip.has(r.target)) { break; }
+        let shapes = cache.get(r.target);
+        if (!shapes) {
+            const root = parseXml(zip.readText(r.target)!);
+            shapes = readShapes(root, () => undefined, theme);
+            // マスターの既定の文字（題名は中央、など）
+            const styles = firstChild(root, 'txStyles');
+            for (const x of styles ? shapes : []) {
+                const l = firstChild(firstChild(styles!, /title/i.test(x.ph ?? '') ? 'titleStyle' : 'bodyStyle') ?? styles!, 'lvl1pPr');
+                if (!l || x.ph === undefined) { continue; }
+                x.view.align ??= l.attrs.algn === 'ctr' ? 'center' : l.attrs.algn === 'r' ? 'right' : undefined;
+                x.view.size ??= Number(firstChild(l, 'defRPr')?.attrs.sz) || undefined;
+            }
+            cache.set(r.target, shapes);
+        }
+        out.push(...shapes);
+        rels = parseRels(zip.readText(relsPathOf(r.target)), dirOf(r.target));
+    }
+    return out;
+}
+
+/** テーマの色（accent1 など → #RRGGBB）。絵のためだけに使う */
+function themeColors(zip: ZipReader): Map<string, string> {
+    const out = new Map<string, string>();
+    const part = zip.names().filter((n) => /^ppt\/theme\/theme\d+\.xml$/.test(n)).sort()[0];
+    const xml = part ? zip.readText(part) : undefined;
+    const scheme = xml ? findAll(parseXml(xml), 'clrScheme')[0] : undefined;
+    for (const c of scheme ? scheme.children.filter(isElement) : []) {
+        const v = c.children.find(isElement);
+        const hex = v?.attrs.lastClr ?? v?.attrs.val ?? '';
+        if (/^[0-9a-fA-F]{6}$/.test(hex)) { out.set(localName(c.name), `#${hex}`); }
+    }
+    for (const [a, b] of [['tx1', 'dk1'], ['bg1', 'lt1'], ['tx2', 'dk2'], ['bg2', 'lt2']]) { const v = out.get(b); if (v) { out.set(a, v); } }
+    return out;
+}
+
+/** 単色（srgbClr・schemeClr）を #RRGGBB に。濃さの調整は無視する */
+function solidColor(parent: XmlElement | undefined, theme: Map<string, string>): string | undefined {
+    const c = parent?.children.find(isElement);
+    if (!c) { return undefined; }
+    const v = c.attrs.val ?? '';
+    if (localName(c.name) === 'srgbClr') { return /^[0-9a-fA-F]{6}$/.test(v) ? `#${v}` : undefined; }
+    return localName(c.name) === 'schemeClr' ? theme.get(v) : undefined;
+}
+
+/** スライドの絵に使う見た目 */
+function shapeView(el: XmlElement, spPr: XmlElement | undefined, isPic: boolean, theme: Map<string, string>): Shape['view'] {
+    const rpr = findAll(el, 'rPr')[0] ?? findAll(el, 'defRPr')[0];
+    const ppr = findAll(el, 'pPr')[0] ?? findAll(el, 'lvl1pPr')[0];
+    const styled = firstChild(el, 'style');
+    const noFill = spPr ? firstChild(spPr, 'noFill') : undefined;
+    const blip = isPic ? findAll(el, 'blip')[0] : undefined;
+    const algn = ppr?.attrs.algn;
+    return {
+        fill: solidColor(spPr ? firstChild(spPr, 'solidFill') : undefined, theme) ?? (noFill || !styled ? undefined : solidColor(firstChild(styled, 'fillRef'), theme)),
+        color: solidColor(rpr ? firstChild(rpr, 'solidFill') : undefined, theme) ?? (styled ? solidColor(firstChild(styled, 'fontRef'), theme) : undefined),
+        size: Number(rpr?.attrs.sz) || undefined,
+        bold: rpr?.attrs.b === '1' || rpr?.attrs.b === 'true' || undefined,
+        align: algn === 'ctr' ? 'center' : algn === 'r' ? 'right' : undefined,
+        mediaPart: blip ? prefixedAttr(blip, 'embed') : undefined,
+        table: findAll(el, 'tbl').length > 0 || undefined,
+    };
+}
+
+function readShapes(root: XmlElement, mediaOf: (rid: string) => string | undefined, theme: Map<string, string>): Shape[] {
     const tree = findAll(root, 'spTree')[0];
     if (!tree) { return []; }
     const out: Shape[] = [];
@@ -406,7 +559,7 @@ function readShapes(root: XmlElement, mediaOf: (rid: string) => string | undefin
             continue;
         }
         if (ln !== 'sp' && ln !== 'pic' && ln !== 'graphicFrame' && ln !== 'cxnSp') { continue; }
-        const s = readShape(el, ln === 'pic', mediaOf);
+        const s = readShape(el, ln === 'pic', mediaOf, theme);
         if (s.pos.length) { s.pos = [xf.dx + xf.sx * s.pos[0], xf.dy + xf.sy * s.pos[1], xf.sx * s.pos[2], xf.sy * s.pos[3]]; }
         s.turn = xf.turn + s.turn;
         out.push(s);
@@ -420,7 +573,7 @@ function turnOf(xfrm: XmlElement): string {
     return t === ',,' ? '' : t;
 }
 
-function readShape(el: XmlElement, isPic: boolean, mediaOf: (rid: string) => string | undefined): Shape {
+function readShape(el: XmlElement, isPic: boolean, mediaOf: (rid: string) => string | undefined, theme: Map<string, string>): Shape {
     const nv = el.children.find((c): c is XmlElement => isElement(c) && localName(c.name).startsWith('nv'));
     const cnv = nv ? firstChild(nv, 'cNvPr') : undefined;
     const nvPr = nv ? firstChild(nv, 'nvPr') : undefined;
@@ -442,7 +595,7 @@ function readShape(el: XmlElement, isPic: boolean, mediaOf: (rid: string) => str
         const rid = blip ? prefixedAttr(blip, 'embed') ?? prefixedAttr(blip, 'link') : undefined;
         media = rid ? mediaOf(rid) : undefined;
     }
-    return { id: cnv?.attrs.id ?? '', name: cnv?.attrs.name ?? '', text: shapeText(el), pos, turn, ...shapeLook(el, spPr, mediaOf), media, isPic, ph };
+    return { id: cnv?.attrs.id ?? '', name: cnv?.attrs.name ?? '', text: shapeText(el), pos, turn, ...shapeLook(el, spPr, mediaOf), media, isPic, ph, phIdx: phEl?.attrs.idx, view: shapeView(el, spPr, isPic, theme) };
 }
 
 /**

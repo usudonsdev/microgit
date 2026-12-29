@@ -29,8 +29,8 @@ const LOSSY_EXTS = new Set(['jpg', 'jpeg', 'webp']);
 /** 返す矩形の数の上限 */
 const MAX_REGIONS = 50;
 /** 表示用の縮小画像の最大の幅・高さ */
-const PREVIEW_MAX_W = 480;
-const PREVIEW_MAX_H = 480;
+const PREVIEW_MAX_W = 900;
+const PREVIEW_MAX_H = 700;
 
 // ---------- 外部のツール ----------
 
@@ -314,7 +314,7 @@ const preview = (i: RgbaImage) => pngDataUri(downscale(i, PREVIEW_MAX_W, PREVIEW
 
 export const imageDriver: DiffDriver = {
     id: 'image',
-    version: 1,
+    version: 2,
     label: '画像',
     matches: (p) => EXTS.has(extOf(p)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<ImageDiff | ErrorDiff> {

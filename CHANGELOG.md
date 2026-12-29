@@ -18,6 +18,8 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - 有効 / 無効の状態（workspaceState）は、拡張機能ごとの保存領域が別になるため引き継がれない。フォルダごとにもう一度オンにする
 
 ### Changed
+- **履歴の図を、ブランチの図と差分を並べた画面に作り直した**（2026-12-29）。左は新しい順の保存（ブランチごとの列と色、ファイルの種類、要約、日ごとの区切り、ブランチでの絞り込み、ファイル名での検索）、右は選んだ保存の差分。**点を押しただけでは過去へ戻らなくなった**（戻すのは「この時点に戻す」ボタン）。サイドバーの「差分」ボタンもこの画面を開く
+- **差分の見せ方を、そのファイルを使う人の見え方に寄せた**（2026-12-29）。Excel・CSV は行と列の見出しがある表、Word は紙面と表、PowerPoint は前後のスライドの絵、画像は前後を重ねてつまみで比べる、テキストは行の差分。「重ねて・前・後」を切り替えられる。番地つきの一覧は下に畳んだ
 - **巻き戻し・ジャンプで、未保存の編集があるファイルを書き換えない**（診断 S-15 の続き。設計方針 §2.1.1 の B）。以前は、ディスクを書き換えたうえでエディタを読み直さないだけだったため、保存すると巻き戻しの結果が消えた。除外したファイルは通知と verEve Output で知らせる。保存すると、その内容が新しい記録になる
 - **README・ストアの説明文・設定の説明の、プラットフォームごとの説明を書き直した**（Linux は `unshare -Urm` でホストのカーネルの OverlayFS を使い VM なし、Windows x64 は同梱の QEMU で Linux VM（WHPX が無ければ TCG）、Apple silicon Mac は Virtualization.framework で Linux VM、それ以外は Node.js 版。Node.js 版に切り替わる条件と理由、計測値の測り方、方式の確かめ方と選び方）。`package.json` の `description` を、何をする拡張かが一文で分かる文にした。動作は変えていない
 - **`vereve.kernel.qemuPath` と `vereve.diff.ffmpegPath` は、利用者の設定でだけ決められるようにした**（`"scope": "machine"`）。開いたフォルダの `.vscode/settings.json` から任意の実行ファイルを指せないようにするため。ワークスペースの設定に書いていた場合は、利用者の設定（ユーザー設定）に書き直す
@@ -28,6 +30,7 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - **Node.js 版でファイルを写すとき、Linux でファイルシステムが対応していれば、中身を写さずにクローン（reflink）で済ませるよう明示した**（`fs.constants.COPYFILE_FICLONE`。新しい `cloneOrCopyFile`。過去のビューづくり・merge への層の重ね合わせ・ハードリンクできないときの複写・作業ツリーへの書き戻し）。実際の効果は小さい：btrfs では通常の複写（`copy_file_range`）がもともとクローンになっていた（実測）。macOS と Windows では libuv がこのフラグを使わないので変わらない。結果はどの環境でもふつうの複写と同じ。経緯は [docs/translayfs-evaluation.md](docs/translayfs-evaluation.md)
 
 ### Added
+- **履歴の図の「この版のコピーを保存…」**（2026-12-29）：フォルダを戻さずに、選んだ保存（または 1 つ前の保存）の版のファイルだけを別の名前で取り出す
 - **構造を理解した差分（試験的）**：コマンド `verEve: Show Structured Diff` とサイドバーの「差分」ボタン。保存とその 1 つ前の保存のあいだで、xlsx（セル・式・式の結果だけ・書式・行列の挿入削除・シート・結合セル・条件付き書式・入力規則・リンク・コメント・グラフ・名前の定義など）、CSV、docx（段落・語の単位・書式だけ・表のセルの場所・変更履歴の人）、pptx（スライド・図形・図形の書式・ノート・画像の差し替え）、画像（変わった範囲と差の画像）、動画（差し替え・追加・削除の区間と音声。ffmpeg が必要）の変更を表示する。計算は別プロセスで、時間とメモリの上限つき、結果は `.microgit/diff-cache/` にキャッシュ。サイドバーの履歴に差分の要約も出す（`vereve.diff.summaryInHistory`）。設定 `vereve.diff.ffmpegPath`・`vereve.diff.timeoutSeconds`（[docs/structured-diff-implementation.md](docs/structured-diff-implementation.md)）
 - **VS Code の外で保存されたファイルの記録（試験的、既定はオフ）**：設定 `vereve.externalSaves.enabled` で、ワークスペースのファイルを監視し、Excel・画像や動画の編集ソフト・外部のツールが保存したファイルも記録する。書き終わり（大きさと更新時刻が 1 秒変わらない）を待ち、一時ファイル・ロックファイル、`.gitignore` で無視されるファイル、メインの HEAD と同じ中身（`git checkout` などの書き換え）、過去に戻る操作が書いたファイル、エディタの保存との二重は記録しない。`vereve.externalSaves.maxFileSizeMb`（既定 100）を超えるファイルも記録しない。xlsx のセル差分など構造を理解した差分の第 0 段階（[docs/external-saves.md](docs/external-saves.md)、[docs/structured-diff.md](docs/structured-diff.md)）
 - **ストアのページ（Marketplace・Open VSX）向けの掲載情報**（2026-12-19）：ストア用のアイコン `media/vereve.png`（256×256。元は `assets/vereve-icon.svg`）、英語を先にした短い説明、検索用の `keywords`（`local history` など 12 個）、ストアの説明文（`README-marketplace.md`）の英語版（日本語の説明の前に置いた）。表示名を `verEve — Local History on every save` にした（検索語を後ろに足した。設定の見出しやコマンドの接頭辞は `verEve` のまま）。拡張機能の動きは変わらない。理由は [docs/release.md](docs/release.md) §10
@@ -40,6 +43,7 @@ All notable changes to the "verEve" extension (formerly "MicroGit") will be docu
 - 「Publish Micro History」は、origin へ送る前に確認ダイアログ（origin の URL と、全ブランチの `refs/microgit/*` を送ること）を出すようにした。
 
 ### Fixed（総合レビュー 2026-12 の 5.12。データが消える 3 件）
+- 差分の計算が、版の中身の書き出しで固まることがあったのを直した（2026-12-29。ファイルがプロセスより先に閉じると待ち続けていた。CI で見つかった）
 - **エディタを通らない変更（ターミナルの AI エージェント・`git pull`・整形ツール）が消えないようにした**（Blocker）。以前は、そのあと別のファイルを以前と同じ中身に戻して保存すると、HEAD が過去へ戻り、ワークスペースの全ファイルが過去の中身で書き直されて、その変更が履歴のどこにも無いまま消えた。保存を記録する前と、過去へ戻る前に、記録と中身が違うファイルを先に 1 つの記録（`micro: recorded changes made outside the editor …`）として残す。記録できないときは、その保存の記録・ジャンプをやめて知らせる。設計方針 §2.1.2
 - **過去へ戻ったあとの保存が、戻る前の他のファイルの中身を記録していた**のを直した（High）。戻るときに隠しリポジトリの index も戻った先に合わせる（同じ中身に戻した保存で、Overlay がワークスペースを書き直したときも）
 - **同じ時点へ 2 回戻ると、そのあいだに同じバイト数で書き換えたファイルが戻らなかった**のを直した（High。Node.js 版の同期のキャッシュが、ワークスペース側の大きさしか見ていなかった）

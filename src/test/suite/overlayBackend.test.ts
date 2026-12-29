@@ -211,6 +211,13 @@ suite('verEve Overlay backend (save → jump)', function () {
             // 履歴の一覧に出す要約にも入る
             assert.strictEqual(await vscode.commands.executeCommand('vereve.internal.diffSummary', c2), sd.summary);
 
+            // 履歴の図で保存を選ぶと差分が返り、フォルダは戻らない（戻すのは「この時点に戻す」だけ）
+            const picked = await vscode.commands.executeCommand<{ files: { path: string }[]; path: string; diff: { kind: string; sheets: { preview?: { rows: unknown[] } }[] } }>('vereve.internal.loadCommitDiff', c2);
+            assert.deepStrictEqual([picked.path, picked.files.length, picked.diff.kind], ['ext/data.csv', 1, 'table']);
+            assert.strictEqual(picked.diff.sheets[0].preview?.rows.length, 3);
+            await vscode.commands.executeCommand('vereve.showGraph');
+            assert.strictEqual(shadowHead(), c2);
+
             // 4. エディタで保存したファイルは、監視の通知で二重に記録しない
             await editAndSave('ext/note.txt', 'editor save\n');
             await assertNoNewRecord('エディタの保存のあと');

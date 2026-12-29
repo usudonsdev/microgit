@@ -131,6 +131,7 @@ function runWorker(wreq: WorkerRequest, req: ComputeRequest, driverId: string, d
         const timeoutMs = req.timeoutMs ?? 120_000;
         const timer = setTimeout(() => finish(fail('timeout', `${Math.round(timeoutMs / 1000)} 秒で終わらなかった`, `時間がかかりすぎるので打ち切った（${Math.round(timeoutMs / 1000)} 秒）`)), timeoutMs);
         const onAbort = () => finish(fail('timeout', '取り消した', '取り消した'));
+        if (req.signal?.aborted) { onAbort(); return; }
         req.signal?.addEventListener('abort', onAbort);
         child.on('message', (m: StructuredDiff | { fatal: string }) => {
             if ('fatal' in m) { finish(fail('internal', m.fatal, `比べられなかった（${m.fatal}）`)); return; }

@@ -152,6 +152,37 @@ export function serialToText(raw: string, kind: DateKind, date1904: boolean): st
     return kind === 'date' && sec === 0 ? date : `${date} ${time}`;
 }
 
+/**
+ * 数値を、書式を付けた形に（よく使う形だけ：桁区切り・小数の桁・%・前後に付く文字）。分からない書式なら undefined。
+ * 表の形で見せるときに使う。比べるのは元の値
+ */
+export function formatNumber(raw: string, fmt: string | undefined): string | undefined {
+    const n = Number(raw);
+    if (raw.trim() === '' || !Number.isFinite(n)) { return undefined; }
+    if (!fmt || fmt === 'General') { return String(Number(n.toPrecision(11))); }
+    const sections = fmt.split(';');
+    const neg = n < 0 && sections.length > 1 && sections[1] !== '';
+    const s = (neg ? sections[1] : sections[0]).replace(/\[\$([^\]-]*)[^\]]*\]/g, '"$1"').replace(/\[[^\]]*\]/g, '').replace(/_./g, '').replace(/\*./g, '');
+    const m = /^((?:"[^"]*"|\\.|[^0#?"\\])*)([#0?,]+(?:\.([0#?]+))?)((?:"[^"]*"|\\.|[^0#?"\\])*)$/.exec(s);
+    if (!m || /[eE/@]/.test(m[1].replace(/"[^"]*"/g, '') + m[4].replace(/"[^"]*"/g, '')) || /,$/.test(m[2].split('.')[0])) { return undefined; }
+    const plain = (x: string) => x.replace(/"([^"]*)"/g, '$1').replace(/\\(.)/g, '$1');
+    const percent = /%/.test(m[4].replace(/"[^"]*"/g, '')) || /%/.test(m[1].replace(/"[^"]*"/g, ''));
+    const dec = m[3] ?? '';
+    const v = Math.abs(n) * (percent ? 100 : 1);
+    const body = v.toLocaleString('en-US', {
+        minimumFractionDigits: Math.min(20, (dec.match(/0/g) ?? []).length), maximumFractionDigits: Math.min(20, dec.length),
+        useGrouping: m[2].includes(','), minimumIntegerDigits: Math.min(21, Math.max(1, (m[2].split('.')[0].match(/0/g) ?? []).length)),
+    });
+    return `${n < 0 && !neg ? '-' : ''}${plain(m[1])}${body}${plain(m[4])}`;
+}
+
+/** 画面に出る形の値（日付・桁区切り・%） */
+export function displayValue(c: { v?: string; d?: string; t?: string; style?: string }): string {
+    if (c.d) { return c.d; }
+    if (c.v === undefined) { return ''; }
+    return (c.t ?? 'n') === 'n' ? formatNumber(c.v, c.style) ?? c.v : c.v;
+}
+
 /** 要素の子孫の文字のうち、名前が local の要素の中身をつなぐ（段落は改行で区切る） */
 export function richText(el: XmlElement): string {
     let s = '';
