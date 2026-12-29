@@ -64,6 +64,27 @@ describe('使う人の見え方に寄せたデータ', () => {
             ['1,235', '12.5%', '¥1,200', '(5)', '3個', '007', '¥0.10', '0.3']);
         assert.deepEqual([f('12', '# ?/?'), f('abc', '0'), f('1', '0.00E+00')], [undefined, undefined, undefined]);
     });
+    it('桁の多い数を丸めず、割り算の書式・0 の書式・四捨五入を Excel に合わせる', () => {
+        const f = (v: string, s?: string) => formatNumber(v, s);
+        assert.deepEqual([f('4901234567894'), f('0.1234567890123'), f('0.285', '0%'), f('1.005', '0.00'), f('0', '0;-0;"-"'), f('0', '#,##0_ ;-#,##0;-')],
+            ['4901234567894', '0.1234567890123', '29%', '1.01', '-', '-']);
+        assert.deepEqual([f('1234567', '0.0,"K"'), f('5', '[>=1000]#,##0;0')], [undefined, undefined]);
+    });
+    it('表：画面に出る形が同じでも、変わった値は違いが見える', async () => {
+        const long = 'あ'.repeat(3000);
+        const d = (await csvDriver.diff({ path: 'a.csv', oldBytes: Buffer.from(`x,${long}1\n`), newBytes: Buffer.from(`x,${long}2\n`) }, ctx)) as TableDiff;
+        const cell = d.sheets[0].preview!.rows[0].cells[1];
+        assert.ok(cell.o!.endsWith('1') && cell.t.endsWith('2') && cell.t.startsWith('…'));
+    });
+    it('テキスト：多すぎる変更を「変わらない」と言わず、長い行は違う所を見せ、15 万行でも落ちない', async () => {
+        const run = async (a: string | undefined, b: string) => (await textDriver.diff({ path: 'a.txt', ...(a === undefined ? {} : { oldBytes: Buffer.from(a) }), newBytes: Buffer.from(b) }, ctx)) as TextDiff;
+        const big = await run(undefined, 'x\n'.repeat(3000));
+        assert.deepEqual(big.lines![1500], { op: 'cut', text: '1500 行' });
+        const long = await run(`${'a'.repeat(2500)}1${'b'.repeat(3000)}`, `${'a'.repeat(2500)}2${'b'.repeat(3000)}`);
+        assert.notEqual(long.lines![0].text, long.lines![1].text);
+        assert.ok(long.lines![0].text.startsWith('…') && long.lines![0].text.length < 2010);
+        assert.equal((await run('', 'y\n'.repeat(150_000))).lines!.at(-1)!.op, 'cut');
+    });
     it('表：変わった行の前後と見出しだけを切り出し、消した行も元の位置に置く', async () => {
         const rows = Array.from({ length: 40 }, (_, i) => `品${i},${i}`);
         const after = [...rows];
@@ -92,7 +113,7 @@ describe('使う人の見え方に寄せたデータ', () => {
     it('Word：変わった表を、変わらないセルも含めて表の形で渡す', async () => {
         const d = (await docxDriver.diff({ path: 'a.docx', oldBytes: file('base.docx'), newBytes: file('edit.docx') }, ctx)) as DocumentDiff;
         assert.equal(d.tables?.length, 1);
-        assert.deepEqual(d.tables![0].rows.map((r) => r.map((x) => `${x.k ?? ''}:${x.parts.map((p) => p.text).join('|')}`)), [[':セル00', ':セル01'], [':セル10', 'modify:セル11|変更']]);
+        assert.deepEqual(d.tables![0].rows.map((r) => r.cells.map((x) => `${x.k ?? ''}:${x.parts.map((p) => p.text).join('|')}`)), [[':セル00', ':セル01'], [':セル10', 'modify:セル11|変更']]);
     });
     it('PowerPoint：変わったスライドに、図形を実際の位置に置いた絵を付ける', async () => {
         const d = (await pptxDriver.diff({ path: 'a.pptx', oldBytes: file('base.pptx'), newBytes: file('edit.pptx') }, ctx)) as SlidesDiff;

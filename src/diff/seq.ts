@@ -22,7 +22,7 @@ export function diffSequences<T>(a: readonly T[], b: readonly T[], maxD = 4000):
     const out: SeqOp[] = [];
     for (let i = 0; i < pre; i++) { out.push({ op: 'eq', a: i, b: i }); }
     const mid = myers(a, b, pre, a.length - suf, pre, b.length - suf, maxD);
-    out.push(...mid);
+    for (const o of mid) { out.push(o); } // 引数に広げると、15 万行ほどでスタックがあふれる
     for (let k = suf; k > 0; k--) { out.push({ op: 'eq', a: a.length - k, b: b.length - k }); }
     return out;
 }

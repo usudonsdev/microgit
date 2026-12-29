@@ -45,7 +45,12 @@ interface Shape {
     view: { fill?: string; color?: string; size?: number; bold?: boolean; align?: 'center' | 'right'; mediaPart?: string; table?: boolean };
 }
 
+/** レイアウトかマスターの図形と、背景 */
+type Layer = Shape[] & { bg?: string };
+
 interface Slide {
+    /** 背景の色（絵のためだけに使う） */
+    bg?: string;
     part: string;
     title?: string;
     shapes: Shape[];
@@ -64,7 +69,7 @@ const POS_TOLERANCE = 1270;
 type Marks = ('added' | 'deleted' | 'modified' | undefined)[];
 
 /** スライドの絵を作る枚数・1 枚の図形の数・画像の合計の上限 */
-const MAX_PICTURES = 20;
+const MAX_PICTURES = 40;
 const MAX_BOXES = 80;
 const PICTURE_BYTES = 4 * 1024 * 1024;
 
@@ -78,7 +83,7 @@ interface Deck {
 
 export const pptxDriver: DiffDriver = {
     id: 'pptx',
-    version: 4,
+    version: 5,
     label: 'PowerPoint',
     matches: (path, head) => EXTS.has(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx): Promise<SlidesDiff> {
@@ -189,7 +194,7 @@ function pictureOf(deck: Deck, s: Slide, marks: Marks, budget: { bytes: number }
             ...(marks[i] ? { change: marks[i] } : {}),
         });
     });
-    return { ratio: h / w, boxes };
+    return { ratio: h / w, boxes, ...(s.bg ? { bg: s.bg } : {}) };
 }
 
 function compareDecks(oldDeck: Deck, newDeck: Deck, limits: DiffLimits): SlideChange[] {
@@ -385,7 +390,7 @@ function readDeck(zip: ZipReader): Deck {
     const slides: Slide[] = [];
     // スライドへのリンクは、リンク先の中身ではなく、どのスライドかで比べる（リンク先を編集しただけで、リンク元を変更にしない）
     const ids = new Map<string, string>();
-    const masters = new Map<string, Shape[]>();
+    const masters = new Map<string, Layer>();
     const theme = themeColors(zip);
     for (const sid of list ? childrenNamed(list, 'sldId') : []) {
         const t = rels.get(prefixedAttr(sid, 'id') ?? '');
@@ -402,7 +407,7 @@ function readDeck(zip: ZipReader): Deck {
     return { slides, known, zip, size };
 }
 
-function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: Map<string, string>, masters: Map<string, Shape[]>, theme: Map<string, string>): Slide {
+function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: Map<string, string>, masters: Map<string, Layer>, theme: Map<string, string>): Slide {
     known.add(part);
     const relsPath = relsPathOf(part);
     known.add(relsPath);
@@ -450,7 +455,8 @@ function readSlide(zip: ZipReader, part: string, known: Set<string>, slideIds: M
         '画面の切り替え': findAll(root, 'transition').slice(0, 1).map((e) => normXml(e, mediaOf)).join(''),
         '非表示': root.attrs.show === '0' || root.attrs.show === 'false' ? '1' : '',
     };
-    return { part, title, shapes, notes, key, text, look };
+    const back = backgroundOf(root, theme) ?? inherited.bg;
+    return { ...(back ? { bg: back } : {}), part, title, shapes, notes, key, text, look };
 }
 
 /** p:spTree の中の図形を、文書の順に平らに集める（グループは中身を展開。再帰を使わない） */
@@ -460,8 +466,8 @@ function samePlaceholder(a: string, b: string): boolean {
 }
 
 /** スライドのレイアウトとマスターの図形（レイアウトが先） */
-function placeholderShapes(zip: ZipReader, slideRels: ReturnType<typeof parseRels>, cache: Map<string, Shape[]>, theme: Map<string, string>): Shape[] {
-    const out: Shape[] = [];
+function placeholderShapes(zip: ZipReader, slideRels: ReturnType<typeof parseRels>, cache: Map<string, Layer>, theme: Map<string, string>): Layer {
+    const out: Layer = [];
     let rels = slideRels;
     for (const kind of [/\/slideLayout$/, /\/slideMaster$/]) {
         const r = [...rels.values()].find((x) => !x.external && kind.test(x.type));
@@ -478,9 +484,11 @@ function placeholderShapes(zip: ZipReader, slideRels: ReturnType<typeof parseRel
                 x.view.align ??= l.attrs.algn === 'ctr' ? 'center' : l.attrs.algn === 'r' ? 'right' : undefined;
                 x.view.size ??= Number(firstChild(l, 'defRPr')?.attrs.sz) || undefined;
             }
+            shapes.bg = backgroundOf(root, theme);
             cache.set(r.target, shapes);
         }
-        out.push(...shapes);
+        for (const x of shapes) { out.push(x); }
+        out.bg ??= shapes.bg;
         rels = parseRels(zip.readText(relsPathOf(r.target)), dirOf(r.target));
     }
     return out;
@@ -508,6 +516,16 @@ function solidColor(parent: XmlElement | undefined, theme: Map<string, string>):
     const v = c.attrs.val ?? '';
     if (localName(c.name) === 'srgbClr') { return /^[0-9a-fA-F]{6}$/.test(v) ? `#${v}` : undefined; }
     return localName(c.name) === 'schemeClr' ? theme.get(v) : undefined;
+}
+
+/** 背景の色。グラデーションは最初の色。画像や模様は unknown。書いていなければ undefined（レイアウト・マスターのを使う） */
+function backgroundOf(root: XmlElement, theme: Map<string, string>): string | undefined {
+    const cSld = firstChild(root, 'cSld');
+    const bg = cSld ? firstChild(cSld, 'bg') : undefined;
+    if (!bg) { return undefined; }
+    const pr = firstChild(bg, 'bgPr');
+    const stops = pr ? firstChild(pr, 'gradFill') : undefined;
+    return (pr ? solidColor(firstChild(pr, 'solidFill'), theme) ?? (stops ? solidColor(findAll(stops, 'gs')[0], theme) : undefined) : solidColor(firstChild(bg, 'bgRef'), theme)) ?? 'unknown';
 }
 
 /** スライドの絵に使う見た目 */

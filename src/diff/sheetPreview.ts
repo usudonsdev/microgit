@@ -37,6 +37,15 @@ function choose(count: number, changed: ReadonlySet<number>, max: number, showAl
 
 function clip(s: string): string { return s.length > MAX_TEXT ? `${s.slice(0, MAX_TEXT)}…` : s; }
 
+/** 画面に出る形が同じ 2 つの値（小数の下の桁・長い文字の後ろのほうだけが違う）を、違いの見える形にする */
+function apart(o: string, n: string): [string, string] {
+    if (clip(o) !== clip(n)) { return [clip(o), clip(n)]; }
+    let p = 0;
+    while (p < o.length && p < n.length && o[p] === n[p]) { p++; }
+    const from = Math.max(0, p - 40);
+    return [`…${clip(o.slice(from))}`, `…${clip(n.slice(from))}`];
+}
+
 function textOf(c: CellSnapshot | undefined): string { return c ? clip(displayValue(c)) : ''; }
 
 export function buildSheetPreview(oldG: Grid, newG: Grid, al: GridAlignment, changes: readonly CellChange[]): SheetPreview | undefined {
@@ -87,6 +96,7 @@ export function buildSheetPreview(oldG: Grid, newG: Grid, al: GridAlignment, cha
                 const out: SheetPreviewCell = { t: textOf(nc) };
                 const old = textOf(oc);
                 if (old !== out.t) { out.o = old; }
+                if (ch && ch.change !== 'style' && out.o === undefined && oc && nc && oc.v !== nc.v) { [out.o, out.t] = apart(oc.v ?? '', nc.v ?? ''); }
                 if (ch) { out.k = ch.change; }
                 if (ch?.styleAspects) { out.a = ch.styleAspects; }
                 if (nc?.f) { out.f = clip(nc.f); }

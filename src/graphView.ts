@@ -128,10 +128,11 @@ ${DIFF_RENDER_JS}
     const frag = document.createDocumentFragment();
     rows.forEach(function (r, i) {
       const d = dayOf(r.time);
-      if (d !== day) { day = d; const h = add(frag, el('div', 'day', d)); h.style.paddingLeft = width + 'px'; h.setAttribute('role', 'presentation'); y += DAY; }
+      if (d !== day) { day = d; const h = add(frag, el('div', 'day', d)); h.style.paddingLeft = width + 'px'; h.style.minWidth = width + 320 + 'px'; h.setAttribute('role', 'presentation'); y += DAY; }
       ys[i] = y + ROW / 2; y += ROW;
       const e = add(frag, el('div', 'row' + (matches(r) ? '' : ' dim')));
-      e.style.paddingLeft = width + 'px';
+      // ブランチが多くて図が広いときは、名前を潰さずに横へ送れるようにする
+      e.style.paddingLeft = width + 'px'; e.style.minWidth = width + 320 + 'px';
       e.setAttribute('role', 'option'); e.setAttribute('aria-selected', String(r.hash === selected)); e.dataset.hash = r.hash;
       e.tabIndex = r.hash === selected || (!selected && i === 0) ? 0 : -1;
       const k = kindOf(r.path);
@@ -186,7 +187,7 @@ ${DIFF_RENDER_JS}
       return;
     }
     const l = add(right, el('div', 'empty')); add(l, el('span', 'spin')); l.appendChild(document.createTextNode('差分を計算しています…'));
-    vscode.postMessage({ command: 'select', hash: hash, path: selectedPath || undefined });
+    vscode.postMessage({ command: 'select', hash: hash, path: selectedPath || r.path || undefined });
   }
 
   /** 右の見出しとボタン。m は届いた結果（まだなら null） */

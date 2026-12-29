@@ -410,7 +410,7 @@ function sheetFeatures(p: SheetPair, oldBook: Book, newBook: Book, foreign: (f: 
 
 export const xlsxDriver: DiffDriver = {
     id: 'xlsx',
-    version: 4,
+    version: 5,
     label: 'Excel ブック',
     matches: (path, head) => ['xlsx', 'xlsm', 'xltx', 'xltm'].includes(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<TableDiff> {

@@ -151,4 +151,40 @@ describe('docx の差分', () => {
     it('ZIP でなければ DiffFormatError を投げる', async () => {
         await assert.rejects(run(Buffer.from('not a zip at all'), docx(para('a'))), DiffFormatError);
     });
+
+    // ---------- 表の形で見せるデータ（レビュー 2026-12-29 #1・#2・#5・#6） ----------
+    const tbl = (rows: string[][]) => `<w:tbl>${rows.map((r) => `<w:tr>${r.map((c) => `<w:tc>${para(c)}</w:tc>`).join('')}</w:tr>`).join('')}</w:tbl>`;
+    const show = (r: DocumentDiff) => (r.tables ?? []).map((t) => t.rows.map((x) => (x.gap ? '⋮ ' : '') + x.cells.map((c) => `${c.k ? `${c.k}:` : ''}${c.parts.map((q) => (q.op === 'eq' ? q.text : `[${q.op} ${q.text}]`)).join('')}`).join(' | ')));
+    const base = [['品名', '値段'], ['りんご', '100'], ['バナナ', '200'], ['みかん', '300']];
+
+    it('表の行を消しても、残った行と混ざらない', async () => {
+        const r = await run(docx(tbl(base) + para('終わり')), docx(tbl(base.filter((_, i) => i !== 1)) + para('終わり')));
+        assert.deepEqual(show(r), [['品名 | 値段', 'delete:[del りんご] | delete:[del 100]', 'バナナ | 200', 'みかん | 300']]);
+    });
+    it('表の列を消しても、残った列と混ざらない', async () => {
+        const r = await run(docx(tbl(base.map((x) => [x[0], 'メモ' + x[1], x[1]])) + para('終わり')), docx(tbl(base) + para('終わり')));
+        assert.deepEqual(show(r)[0].slice(0, 2), ['品名 | delete:[del メモ値段] | 値段', 'りんご | delete:[del メモ100] | 100']);
+    });
+    it('表を丸ごと消したら、別の表として見せ、次の表に混ぜない', async () => {
+        const second = tbl([['名前', '住所'], ['山田', '東京']]);
+        const r = await run(docx(tbl(base) + para('間の文') + second), docx(para('間の文') + second));
+        assert.equal(show(r).length, 1);
+        assert.ok(show(r)[0].every((x) => x.startsWith('delete:')));
+        assert.equal(show(r)[0].length, 4);
+    });
+    it('表の前の段落は、表に入れずに前の文脈として残す', async () => {
+        const make = (v: string) => docx(para('はじめに') + para('二つ目') + para('三つ目') + tbl([['a', v], ['c', 'd']]) + para('終わり'));
+        const r = await run(make('りんご'), make('自転車'));
+        assert.deepEqual(r.blocks.map((b) => [b.type, b.table, b.hidden, b.context?.map((c) => `${c.text}:${c.table ?? ''}`)]), [
+            ['equal', undefined, 2, ['はじめに:', 'a:0']], ['modify', 0, undefined, undefined], ['equal', undefined, undefined, ['c:0', '終わり:']]]);
+        assert.deepEqual(show(r), [['a | modify:[del りんご][ins 自転車]', 'c | d']]);
+    });
+    it('大きい表は変わった行の近くを見せ、省いた所の変更は段落として残す', async () => {
+        const big = Array.from({ length: 300 }, (_, i) => [`品${i}`, `値${i}`]);
+        const one = await run(docx(tbl(big)), docx(tbl(big.map((x, i) => (i === 80 ? [x[0], '自転車'] : x)))));
+        assert.deepEqual(show(one)[0], ['品0 | 値0', '⋮ 品79 | 値79', '品80 | modify:[del 値80][ins 自転車]', '品81 | 値81']);
+        const many = await run(docx(tbl(big)), docx(tbl(big.map((x) => [x[0], `${x[1]}円`]))));
+        const shown = many.tables![0].rows.flatMap((x) => x.cells).filter((c) => c.k).length;
+        assert.equal(shown + changes(many).filter((b) => b.table === undefined).length, 300);
+    });
 });

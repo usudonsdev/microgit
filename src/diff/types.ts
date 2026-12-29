@@ -255,7 +255,11 @@ export interface BlockChange {
     /** equal のときの段落の数 */
     count?: number;
     /** equal のとき、最初と最後の段落（前後の文脈として見せる）。count が 1 なら 1 つ */
-    context?: { text: string; kind?: string; location?: string }[];
+    context?: { text: string; kind?: string; table?: number }[];
+    /** equal のとき、最初と最後のほかに、見せていない段落の数（表の形で見せる分は除く） */
+    hidden?: number;
+    /** この変更を見せている表（DocumentDiff.tables の番号）。無ければ段落として見せる */
+    table?: number;
     /** 段落の種類（見出し・表のセル・本文など） */
     blockKind?: string;
     /** 表のセルの場所（新版。例：表 1 の 2 行 3 列） */
@@ -264,11 +268,9 @@ export interface BlockChange {
     revisions?: string[];
 }
 
-/** 表の形で見せる、変わった表。cells[行][列]。k が無いセルは変わっていない */
+/** 表の形で見せる、変わった表。k が無いセルは変わっていない。gap は、前の行とのあいだを省いた印。cut は、一部の行か列を省いた印 */
 export interface DocumentTable {
-    /** 何番目の表か（1 始まり。location の「表 1」と同じ） */
-    no: number;
-    rows: { parts: InlinePart[]; k?: 'insert' | 'delete' | 'modify' | 'format' }[][];
+    rows: { gap?: boolean; cells: { parts: InlinePart[]; k?: 'insert' | 'delete' | 'modify' | 'format' }[] }[];
     cut?: boolean;
 }
 
@@ -310,7 +312,12 @@ export interface SlideBox {
     change?: 'added' | 'deleted' | 'modified';
 }
 
-export interface SlidePicture { ratio: number; boxes: SlideBox[] }
+export interface SlidePicture {
+    ratio: number;
+    boxes: SlideBox[];
+    /** 背景の色。unknown は、画像や模様など色で表せない背景 */
+    bg?: string;
+}
 
 export interface SlideChange {
     /** 前後のスライドの絵（変わったスライドだけ） */
@@ -402,8 +409,8 @@ export interface VideoDiff extends DiffBase {
 // ---------- テキスト・その他 ----------
 
 /** テキストのファイル。表示は VS Code の差分エディタに任せる */
-/** テキストの 1 行。eq は変わらない行、gap は省いた行の数 */
-export interface TextLine { op: 'eq' | 'ins' | 'del' | 'gap'; text: string; o?: number; n?: number }
+/** テキストの 1 行。eq は変わらない行、gap は省いた変わらない行の数、cut は多すぎて出していない行の数 */
+export interface TextLine { op: 'eq' | 'ins' | 'del' | 'gap' | 'cut'; text: string; o?: number; n?: number }
 
 export interface TextDiff extends DiffBase {
     kind: 'text';

@@ -461,7 +461,7 @@ function pairRewritten(ops: PairedOp[]): PairedOp[] {
         const run: PairedOp[] = [];
         while (i < ops.length && (ops[i].op === 'del' || ops[i].op === 'ins')) { run.push(ops[i++]); }
         const [x, y] = run[0]?.op === 'del' ? run : [run[1], run[0]];
-        if (run.length === 2 && x.op === 'del' && y.op === 'ins') { out.push({ op: 'mod', a: x.a, b: y.b }); } else { out.push(...run); }
+        if (run.length === 2 && x.op === 'del' && y.op === 'ins') { out.push({ op: 'mod', a: x.a, b: y.b }); } else { for (const o of run) { out.push(o); } }
         if (i < ops.length) { out.push(ops[i++]); }
     }
     return out;

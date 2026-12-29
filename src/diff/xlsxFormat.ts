@@ -159,20 +159,26 @@ export function serialToText(raw: string, kind: DateKind, date1904: boolean): st
 export function formatNumber(raw: string, fmt: string | undefined): string | undefined {
     const n = Number(raw);
     if (raw.trim() === '' || !Number.isFinite(n)) { return undefined; }
-    if (!fmt || fmt === 'General') { return String(Number(n.toPrecision(11))); }
+    if (!fmt || fmt === 'General') { return Number.isInteger(n) ? (Number.isSafeInteger(n) ? String(n) : raw) : String(Number(n.toPrecision(15))); }
+    if (/\[[<>=]/.test(fmt)) { return undefined; } // 条件つきの書式
     const sections = fmt.split(';');
     const neg = n < 0 && sections.length > 1 && sections[1] !== '';
-    const s = (neg ? sections[1] : sections[0]).replace(/\[\$([^\]-]*)[^\]]*\]/g, '"$1"').replace(/\[[^\]]*\]/g, '').replace(/_./g, '').replace(/\*./g, '');
+    const zero = n === 0 && !!sections[2];
+    const s = (zero ? sections[2] : neg ? sections[1] : sections[0]).replace(/\[\$([^\]-]*)[^\]]*\]/g, '"$1"').replace(/\[[^\]]*\]/g, '').replace(/_./g, '').replace(/\*./g, '');
+    const plain = (x: string) => x.replace(/"([^"]*)"/g, '$1').replace(/\\(.)/g, '$1');
+    const bare = s.replace(/"[^"]*"|\\./g, '');
+    if ((zero || neg) && /^[-+() ]*$/.test(bare)) { return plain(s); } // 0 のときは「-」とだけ出す、など
     const m = /^((?:"[^"]*"|\\.|[^0#?"\\])*)([#0?,]+(?:\.([0#?]+))?)((?:"[^"]*"|\\.|[^0#?"\\])*)$/.exec(s);
     if (!m || /[eE/@]/.test(m[1].replace(/"[^"]*"/g, '') + m[4].replace(/"[^"]*"/g, '')) || /,$/.test(m[2].split('.')[0])) { return undefined; }
-    const plain = (x: string) => x.replace(/"([^"]*)"/g, '$1').replace(/\\(.)/g, '$1');
+    if (m[4].replace(/"[^"]*"/g, '').includes(',')) { return undefined; } // 千の単位で割る書式
     const percent = /%/.test(m[4].replace(/"[^"]*"/g, '')) || /%/.test(m[1].replace(/"[^"]*"/g, ''));
     const dec = m[3] ?? '';
-    const v = Math.abs(n) * (percent ? 100 : 1);
-    const body = v.toLocaleString('en-US', {
+    // 0.285 × 100 が 28.499… になるので、15 桁に丸めてから、文字のまま渡す（数で渡すと 1.005 などの四捨五入が Excel と合わない）
+    const v = String(Number((Math.abs(n) * (percent ? 100 : 1)).toPrecision(15)));
+    const body = n === 0 && !/0/.test(m[2]) ? '' : new Intl.NumberFormat('en-US', {
         minimumFractionDigits: Math.min(20, (dec.match(/0/g) ?? []).length), maximumFractionDigits: Math.min(20, dec.length),
         useGrouping: m[2].includes(','), minimumIntegerDigits: Math.min(21, Math.max(1, (m[2].split('.')[0].match(/0/g) ?? []).length)),
-    });
+    }).format(v as unknown as number);
     return `${n < 0 && !neg ? '-' : ''}${plain(m[1])}${body}${plain(m[4])}`;
 }
 

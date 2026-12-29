@@ -16,7 +16,8 @@
  * - ページの設定（本文の sectPr。用紙・向き・余白）は、段落と同じ形の 1 項目（blockKind 'section'）として比べる
  * 信頼できないファイルを読むので、ZIP は上限つきで開く（ZipReader）。上限を超えたら DiffLimitError を投げる（worker.ts が結果に直す）。
  */
-import { BlockChange, DiffDriver, DiffInput, DiffLimits, DiffFormatError, DocumentDiff, DocumentTable, InlinePart, baseOf, extOf } from './types';
+import { buildTables, TableItem } from './docTables';
+import { BlockChange, DiffDriver, DiffInput, DiffLimits, DiffFormatError, DocumentDiff, baseOf, extOf } from './types';
 import { ZipReader, looksLikeZip, otherPartChanges } from './zip';
 import { XmlElement, XmlNode, childrenNamed, firstChild, isElement, localName, parseRels, parseXml, serialize, textContent } from './xml';
 import { PairedOp, diffInline, diffSequences, pairRuns, similarity } from './seq';
@@ -48,7 +49,7 @@ interface DocModel {
 
 export const docxDriver: DiffDriver = {
     id: 'docx',
-    version: 4,
+    version: 5,
     label: 'Word 文書',
     matches: (path, head) => EXTS.has(extOf(path)) && (head.length === 0 || looksLikeZip(head)),
     async diff(input: DiffInput, ctx): Promise<DocumentDiff> {
@@ -64,21 +65,22 @@ export const docxDriver: DiffDriver = {
             const whole = (newDoc ?? oldDoc)!;
             const doc = { ...whole, paras: whole.paras.filter((p) => p.kind !== 'section') };
             const added = !!newDoc;
-            const { blocks, truncated } = capBlocks(doc.paras.map((p, i): BlockChange => added
+            const every = doc.paras.map((p, i): BlockChange => added
                 ? { type: 'insert', newIndex: i, newText: p.text, blockKind: p.kind, ...extra(p) }
-                : { type: 'delete', oldIndex: i, oldText: p.text, blockKind: p.kind, ...extra(p) }), limits);
+                : { type: 'delete', oldIndex: i, oldText: p.text, blockKind: p.kind, ...extra(p) });
+            const tables = buildTables(every.map((block, i) => ({ [added ? 'b' : 'a']: doc.paras[i], block })));
+            const { blocks, truncated } = capBlocks(every, limits);
             const summary = `${added ? '追加' : '削除'}（${doc.paras.length} 段落）`;
-            const tables = tableViews(blocks, []);
             return { ...base, kind: 'document', summary, blocks, ...(tables.length ? { tables } : {}), ...truncInfo(truncated, base.warnings, limits) };
         }
 
-        const blocks = compareParas(oldDoc.paras, newDoc.paras);
+        const { blocks, items } = compareParas(oldDoc.paras, newDoc.paras);
+        const tables = buildTables(items);
         if (oldDoc.tables.length === newDoc.tables.length) {
             newDoc.tables.forEach((f, i) => {
                 if (f !== oldDoc.tables[i]) { blocks.push({ type: 'format', newText: '表の書式', blockKind: 'table', location: `表 ${i + 1}` }); }
             });
         }
-        const tables = tableViews(blocks, newDoc.paras);
         const capped = capBlocks(blocks, limits);
         const known = (n: string) => oldDoc.known.has(n) || newDoc.known.has(n);
         const otherParts = otherPartChanges(oldZip, newZip, known);
@@ -172,60 +174,23 @@ function pairTableCells(ops: PairedOp[], a: Para[], b: Para[]): PairedOp[] {
     return out;
 }
 
-const MAX_TABLES = 20;
-const MAX_TABLE_ROWS = 60;
-const MAX_TABLE_COLS = 12;
-
-/** 変更のある表を、表の形で見せるデータにする。消えたセルは、同じ番号の表の元の場所に入れる */
-function tableViews(blocks: readonly BlockChange[], b: readonly Para[]): DocumentTable[] {
-    const place = (loc: string | undefined) => {
-        const m = /^表 (\d+) の (\d+) 行 (\d+) 列$/.exec(loc ?? '');
-        return m ? { t: Number(m[1]), r: Number(m[2]) - 1, c: Number(m[3]) - 1 } : undefined;
-    };
-    const changed = new Set<number>();
-    for (const x of blocks) { const p = x.type === 'equal' ? undefined : place(x.location); if (p) { changed.add(p.t); } }
-    const views = new Map<number, DocumentTable>();
-    for (const t of [...changed].sort((x, y) => x - y).slice(0, MAX_TABLES)) { views.set(t, { no: t, rows: [] }); }
-    const put = (loc: string | undefined, parts: InlinePart[], k?: DocumentTable['rows'][0][0]['k']) => {
-        const p = place(loc);
-        const v = p && views.get(p.t);
-        if (!p || !v) { return; }
-        if (p.r >= MAX_TABLE_ROWS || p.c >= MAX_TABLE_COLS) { v.cut = true; return; }
-        while (v.rows.length <= p.r) { v.rows.push([]); }
-        const row = v.rows[p.r];
-        while (row.length <= p.c) { row.push({ parts: [] }); }
-        const cell = row[p.c];
-        // 1 つのセルに段落が 2 つ以上あるとき
-        if (cell.parts.length) { cell.parts.push({ op: 'eq', text: '\n' }); }
-        cell.parts.push(...parts);
-        if (k) { cell.k = cell.k && cell.k !== k ? 'modify' : k; }
-    };
-    if (views.size === 0) { return []; }
-    for (const x of blocks) {
-        if (x.type === 'equal') {
-            for (let i = 0; i < x.count!; i++) { const p = b[x.newIndex! + i]; if (p?.loc) { put(p.loc, [{ op: 'eq', text: p.text }]); } }
-        } else if (x.type === 'modify') { put(x.location, x.inline ?? [], 'modify'); } else if (x.type === 'insert') {
-            put(x.location, [{ op: 'ins', text: x.newText ?? '' }], 'insert');
-        } else if (x.type === 'delete') { put(x.location, [{ op: 'del', text: x.oldText ?? '' }], 'delete'); } else if (x.blockKind !== 'table') { put(x.location, [{ op: 'eq', text: x.newText ?? '' }], 'format'); }
-    }
-    return [...views.values()];
-}
-
 /** 段落の列どうしを比べる */
-function compareParas(a: Para[], b: Para[]): BlockChange[] {
+function compareParas(a: Para[], b: Para[]): { blocks: BlockChange[]; items: TableItem[] } {
     const key = (p: Para) => `${p.area}\u0000${p.kind}\u0000${p.text}`;
     const ops = pairTableCells(pairRuns(
         diffSequences(a.map(key), b.map(key)),
         (i, j) => a[i].area === b[j].area && similarity(a[i].text, b[j].text) >= 0.5,
     ), a, b);
     const out: BlockChange[] = [];
+    const items: TableItem[] = [];
     let eq: BlockChange | undefined;
     const flushEq = () => { if (eq) { out.push(eq); eq = undefined; } };
     for (const o of ops) {
         if (o.op === 'eq' && a[o.a].fmt === b[o.b].fmt) {
             if (b[o.b].kind === 'section') { continue; } // 段落の数に入れない
-            const line = { text: b[o.b].text.slice(0, 400), ...(b[o.b].loc ? { location: b[o.b].loc } : {}), ...(b[o.b].kind !== 'paragraph' ? { kind: b[o.b].kind } : {}) };
+            const line = { text: b[o.b].text.slice(0, 400), ...(b[o.b].kind !== 'paragraph' ? { kind: b[o.b].kind } : {}) };
             if (eq) { eq.count!++; eq.context = [eq.context![0], line]; } else { eq = { type: 'equal', count: 1, oldIndex: o.a, newIndex: o.b, context: [line] }; }
+            items.push({ a: a[o.a], b: b[o.b], block: eq });
             continue;
         }
         flushEq();
@@ -242,9 +207,10 @@ function compareParas(a: Para[], b: Para[]): BlockChange[] {
         } else {
             out.push({ type: 'insert', newIndex: o.b, newText: b[o.b].text, blockKind: b[o.b].kind, ...extra(b[o.b]) });
         }
+        items.push({ ...(o.op !== 'ins' ? { a: a[o.a] } : {}), ...(o.op !== 'del' ? { b: b[o.b] } : {}), block: out[out.length - 1] });
     }
     flushEq();
-    return out;
+    return { blocks: out, items };
 }
 
 // ---------- 読み込み ----------

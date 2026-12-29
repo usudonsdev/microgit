@@ -87,7 +87,7 @@ function toGrid(rows: string[][]): Grid {
 
 export const csvDriver: DiffDriver = {
     id: 'csv',
-    version: 2,
+    version: 3,
     label: 'CSV',
     matches: (path) => ['csv', 'tsv', 'tab'].includes(extOf(path)),
     async diff(input: DiffInput, ctx: DiffContext): Promise<TableDiff> {

@@ -20,6 +20,8 @@ export function looksLikeText(b: Buffer | undefined): boolean {
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_LINES_OUT = 1500;
 const CONTEXT = 3;
+/** 1 行の文字の数の上限 */
+const MAX_LINE = 2000;
 
 function diffLines(a: Buffer | undefined, b: Buffer | undefined): TextLine[] | undefined {
     if ((a?.length ?? 0) + (b?.length ?? 0) > MAX_LINE_BYTES) { return undefined; }
@@ -51,16 +53,42 @@ function withContext(lines: TextLine[]): TextLine[] {
     for (let i = 0; i < lines.length; i++) {
         if (!keep[i]) { skipped++; continue; }
         flush();
-        if (out.length >= MAX_LINES_OUT) { skipped = lines.length - i; break; }
-        out.push({ ...lines[i], text: lines[i].text.slice(0, 2000) });
+        if (out.length >= MAX_LINES_OUT) {
+            // 変わった行がまだ残っているので、「変わらない」とは書かない
+            out.push({ op: 'cut', text: `${lines.length - i} 行` });
+            return clipLines(out);
+        }
+        out.push({ ...lines[i] });
     }
     flush();
-    return out;
+    return clipLines(out);
+}
+
+/** 長い行は、消した行と足した行の違いが始まる所の近くを切り出す（頭から切ると、同じ行に見える） */
+function clipLines(lines: TextLine[]): TextLine[] {
+    const cut = (l: TextLine, from: number) => {
+        if (l.text.length > MAX_LINE) { l.text = `${from ? '…' : ''}${l.text.slice(from, from + MAX_LINE)}${from + MAX_LINE < l.text.length ? '…' : ''}`; }
+    };
+    for (let i = 0; i < lines.length;) {
+        if (lines[i].op !== 'del' && lines[i].op !== 'ins') { cut(lines[i++], 0); continue; }
+        const dels: TextLine[] = [];
+        const inss: TextLine[] = [];
+        for (; i < lines.length && (lines[i].op === 'del' || lines[i].op === 'ins'); i++) { (lines[i].op === 'del' ? dels : inss).push(lines[i]); }
+        for (let k = 0; k < Math.max(dels.length, inss.length); k++) {
+            const [x, y] = [dels[k], inss[k]];
+            let p = 0;
+            if (x && y) { while (p < x.text.length && p < y.text.length && x.text[p] === y.text[p]) { p++; } }
+            const from = p + 100 > MAX_LINE ? p - 100 : 0;
+            if (x) { cut(x, from); }
+            if (y) { cut(y, from); }
+        }
+    }
+    return lines;
 }
 
 export const textDriver: DiffDriver = {
     id: 'text',
-    version: 2,
+    version: 3,
     label: 'テキスト',
     matches: (_p, head) => looksLikeText(head),
     async diff(input: DiffInput): Promise<TextDiff> {

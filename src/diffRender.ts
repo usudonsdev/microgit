@@ -255,30 +255,32 @@ export const DIFF_RENDER_JS = `
       const paper = add(out, el('div', 'paper'));
       const para = function (kind, cls) { return add(paper, el('p', 'para k-' + (/^[a-z-]+$/.test(kind || '') ? kind : 'paragraph') + (cls ? ' ' + cls : ''))); };
       const WHERE = { header: 'ヘッダー', footer: 'フッター', footnote: '脚注', endnote: '文末脚注', comment: 'コメント', section: 'ページの設定', table: '表の書式' };
-      // 変わった表は、最初のセルの所に表のまま 1 回だけ出す
-      const tables = {}, drawn = {};
-      (d.tables || []).forEach(function (t) { tables[t.no] = t; });
-      const inTable = function (loc) {
-        const m = /^表 (\\d+) の/.exec(loc || '');
-        const t = m && tables[m[1]];
+      // 変わった表は、その表の段落が最初に出てくる所に、表のまま 1 回だけ出す
+      const drawn = {};
+      const inTable = function (no) {
+        const t = no === undefined ? null : (d.tables || [])[no];
         if (!t) { return false; }
-        if (drawn[t.no]) { return true; }
-        drawn[t.no] = true;
+        if (drawn[no]) { return true; }
+        drawn[no] = true;
         const e = add(paper, el('table', 'word'));
-        t.rows.forEach(function (r) { const tr = add(e, el('tr')); r.forEach(function (c) { const td = add(tr, el('td', c.k ? 'w-' + c.k : '')); inline(td, c.parts); if (c.k === 'format') { add(td, el('span', 'where', '書式だけ変更')); } }); });
-        if (t.cut) { add(paper, el('div', 'skip', '大きい表なので、途中までを出している')); }
+        t.rows.forEach(function (r) {
+          if (r.gap) { const td = add(add(e, el('tr')), el('td', 'where', '⋮ 変わらない行')); td.colSpan = r.cells.length; }
+          const tr = add(e, el('tr'));
+          r.cells.forEach(function (c) { const td = add(tr, el('td', c.k ? 'w-' + c.k : '')); inline(td, c.parts); if (c.k === 'format') { add(td, el('span', 'where', '書式だけ変更')); } });
+        });
+        if (t.cut) { add(paper, el('div', 'skip', '大きい表なので、一部の行と列だけを出している。出していない所の変更は、表の外に並べる')); }
         return true;
       };
+      const same = function (c) { if (c && !inTable(c.table)) { para(c.kind).textContent = c.text; } };
       (d.blocks || []).forEach(function (b) {
-        if (b.type !== 'equal' && inTable(b.location) && b.blockKind !== 'table') { return; }
         if (b.type === 'equal') {
-          const c = (b.context || []).filter(function (x) { return !inTable(x.location); });
-          if (c.length < (b.context || []).length) { c.forEach(function (x) { para(x.kind).textContent = x.text; }); return; }
-          if (c[0]) { para(c[0].kind).textContent = c[0].text; }
-          if (b.count > 2) { add(paper, el('div', 'skip', 'この間の ' + (b.count - c.length) + ' 段落は変わっていない')); }
-          if (c[1]) { para(c[1].kind).textContent = c[1].text; }
+          const c = b.context || [];
+          same(c[0]);
+          if (b.hidden) { add(paper, el('div', 'skip', 'この間の ' + b.hidden + ' 段落は変わっていない')); }
+          same(c[1]);
           return;
         }
+        if (inTable(b.table)) { return; }
         const p = para(b.blockKind, 'changed p-' + b.type);
         const where = [host.classList.contains('whole') ? '' : b.location, WHERE[b.blockKind], b.type === 'format' ? '書式だけ変更' : '', b.revisions ? '変更履歴：' + b.revisions.join('、') : ''].filter(Boolean).join('・');
         if (where) { add(p, el('span', 'where', where)); }
@@ -293,6 +295,10 @@ export const DIFF_RENDER_JS = `
     function slidePicture(pic) {
       const s = el('div', 'slide');
       s.style.aspectRatio = String(1 / (pic.ratio > 0 ? pic.ratio : 0.75));
+      // 背景が画像などで分からないときは、白い文字も黒い文字も読める灰色にする
+      const bg = pic.bg === 'unknown' ? '#8c8c8c' : COLOR.test(pic.bg || '') ? pic.bg : '#ffffff';
+      s.style.background = bg;
+      const dark = function (c) { return parseInt(c.slice(1, 3), 16) * 0.3 + parseInt(c.slice(3, 5), 16) * 0.59 + parseInt(c.slice(5, 7), 16) * 0.11 < 128; };
       pic.boxes.forEach(function (b) {
         const e = add(s, el('div', 'box b-' + b.kind + (b.change ? ' ch ch-' + b.change : '')));
         e.style.left = b.x * 100 + '%'; e.style.top = b.y * 100 + '%'; e.style.width = b.w * 100 + '%'; e.style.height = b.h * 100 + '%';
@@ -301,6 +307,7 @@ export const DIFF_RENDER_JS = `
         if (b.align) { e.style.textAlign = b.align; }
         if (b.fill && COLOR.test(b.fill)) { e.style.background = b.fill; }
         if (b.color && COLOR.test(b.color)) { e.style.color = b.color; }
+        else { e.style.color = dark(b.fill && COLOR.test(b.fill) ? b.fill : bg) ? '#fff' : '#222'; }
         const i = image(b.image, '');
         if (i) { e.appendChild(i); } else if (b.kind === 'image') { e.textContent = '画像'; }
         if (b.text) { add(e, el('span', '', b.text)); }
@@ -325,6 +332,7 @@ export const DIFF_RENDER_JS = `
             side.appendChild(slidePicture(x[2]));
           });
         }
+        else { add(card, el('div', 'muted', (s.title ? '「' + s.title + '」。' : '') + '絵は、変わったスライドの最初の 40 枚だけ')); }
         const ul = el('ul', 'changes');
         if (s.aspects) { add(ul, el('li', '', s.aspects.join('・') + 'を変更')); }
         (s.shapes || []).forEach(function (sh) {
@@ -416,6 +424,7 @@ export const DIFF_RENDER_JS = `
       if (!d.lines) { add(out, el('div', 'muted', '大きいので、ここには行を出していない。「差分エディタで開く」で見られる')); return; }
       const c = add(out, el('div', 'code'));
       d.lines.forEach(function (l) {
+        if (l.op === 'cut') { add(c, el('div', 'l-gap', '… 変わった所が多いので、残りの ' + l.text + 'は出していない（「差分エディタで開く」で全部を見られる）')); return; }
         if (l.op === 'gap') { add(c, el('div', 'l-gap', '… 変わらない ' + l.text)); return; }
         const r = add(c, el('div', 'l-' + l.op));
         add(r, el('span', 'no', l.o || '')); add(r, el('span', 'no', l.n || '')); add(r, el('span', '', l.text));
