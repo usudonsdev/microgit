@@ -254,12 +254,15 @@ suite('verEve Overlay backend (save → jump)', function () {
             const out = fs.openSync(at('report.csv'), 'a');
             fs.writeSync(out, 'b,1\n');
             await new Promise((r) => setTimeout(r, 500)); // 通知は届くが、書き終わりの判定（1 秒）はまだ
+            // 落ちたときに、通知と更新時刻のどちらが遅れたのか分かるように
+            const age = (rel: string) => { const st = fs.statSync(at(rel)); return `更新から ${Math.round(Date.now() - st.mtimeMs)} ms、変更から ${Math.round(Date.now() - st.ctimeMs)} ms、${st.size} バイト`; };
+            const ageBefore = age('report.csv');
             const jump = vscode.commands.executeCommand('vereve.jumpToCommit', first);
             fs.writeFileSync(at('during.txt'), '戻る最中の保存\n');
             await jump;
             fs.writeSync(out, 'b,2\n');
             fs.closeSync(out);
-            assert.strictEqual(fs.readFileSync(at('report.csv'), 'utf8'), 'a,1\nb,1\nb,2\n', '書き出し中のファイルが失われた');
+            assert.strictEqual(fs.readFileSync(at('report.csv'), 'utf8'), 'a,1\nb,1\nb,2\n', `書き出し中のファイルが失われた（戻る直前：${ageBefore}）`);
             // 続けて戻っても、直前に verEve が書いたファイルを「使用中」と取り違えない
             const show = (rel: string) => { try { return execFileSync('git', ['-C', shadow, 'show', `HEAD:mix/${rel}`], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return undefined; } };
             const deadline = Date.now() + 20_000;
@@ -271,6 +274,18 @@ suite('verEve Overlay backend (save → jump)', function () {
             await vscode.commands.executeCommand('vereve.jumpToCommit', first);
             assert.ok(!fs.existsSync(at('other.txt')), '続けて戻ったとき、前の時点のファイルが残った');
             assert.strictEqual(fs.readFileSync(at('report.csv'), 'utf8'), 'a,1\n');
+
+            // 監視の通知がまだ届いていない（書いた直後に戻る）ときも同じ。macOS は通知が遅く、CI で書き出し中のファイルが書き換わった
+            const late = fs.openSync(at('report.csv'), 'a');
+            fs.writeSync(late, 'c,1\n');
+            const lateAge = age('report.csv');
+            await vscode.commands.executeCommand('vereve.jumpToCommit', again);
+            fs.writeSync(late, 'c,2\n');
+            fs.closeSync(late);
+            assert.strictEqual(fs.readFileSync(at('report.csv'), 'utf8'), 'a,1\nc,1\nc,2\n', `通知の届く前の、書き出し中のファイルが失われた（戻る直前：${lateAge}）`);
+            const until = Date.now() + 20_000;
+            while (Date.now() < until && !show('report.csv')?.includes('c,2')) { await new Promise((r) => setTimeout(r, 300)); }
+            assert.strictEqual(show('report.csv'), 'a,1\nc,1\nc,2\n', '書き終わったファイルが記録されていない');
         } finally {
             await vscode.workspace.getConfiguration().update('vereve.externalSaves.enabled', undefined, vscode.ConfigurationTarget.Workspace);
         }

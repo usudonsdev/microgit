@@ -46,6 +46,15 @@ export function isInsideGitDir(relativePosixPath: string): boolean {
 /** ファイルの大きさと更新時刻。消えていれば undefined */
 export interface FileSignature { size: number; mtimeMs: number }
 
+/**
+ * 書いたばかり（更新から settleMs 以内）で、まだ書き出しの途中かもしれないか。変更の通知は遅れて届くので（macOS で実際に起きた）、
+ * 通知を待っているパスだけを見ると、書いた直後のファイルを書き終わったものと取り違える。
+ * ctime も見るのは、更新時刻を元のまま写すコピーや改名のため。時計のずれで未来の時刻でも、差が settleMs 以内なら途中とみなす
+ */
+export function isJustWritten(st: { mtimeMs: number; ctimeMs: number }, now: number, settleMs: number): boolean {
+    return Math.abs(now - st.mtimeMs) < settleMs || Math.abs(now - st.ctimeMs) < settleMs;
+}
+
 /** SettleWatcher の差し替えられる部分 */
 export interface SettleWatcherDeps {
     /** ファイルの大きさと更新時刻を返す。無い・読めないなら undefined */

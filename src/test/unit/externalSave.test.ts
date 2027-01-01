@@ -6,7 +6,7 @@
  */
 import { strict as assert } from 'assert';
 import { describe, it } from 'node:test';
-import { FileSignature, RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isTransientFileName } from '../../externalSave';
+import { FileSignature, RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isTransientFileName, isJustWritten } from '../../externalSave';
 
 /** 手で進める偽のタイマーと、書き換えられる偽のファイル */
 function harness(settleMs = 1000) {
@@ -162,5 +162,16 @@ describe('最後に記録した中身（RecordedContents）', () => {
         assert.ok(r.isKnown('/a', '1'));
         assert.ok(!r.isKnown('/b', '2'));
         assert.ok(r.isKnown('/c', '3'));
+    });
+});
+
+describe('isJustWritten', () => {
+    it('更新時刻か変更時刻が settleMs 以内なら、通知が無くても書き出しの途中とみなす', () => {
+        const at = (mtimeMs: number, ctimeMs: number) => isJustWritten({ mtimeMs, ctimeMs }, 10_000, 1000);
+        assert.equal(at(9_500, 9_500), true);
+        assert.equal(at(1, 9_500), true); // 更新時刻を保つコピー
+        assert.equal(at(10_200, 10_200), true); // 時計のずれ
+        assert.equal(at(9_000, 9_000), false);
+        assert.equal(at(99_000, 1), false); // 未来の更新時刻のファイルを、いつまでも待たない
     });
 });

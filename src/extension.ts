@@ -67,7 +67,7 @@ import { LEGACY_CONFLICT_WARNING, evaluateLegacyConflict } from './legacyExtensi
 import { LEGACY_SETTING_PREFIX, MIGRATED_SETTING_NAMES, SETTING_PREFIX, SettingScope, planSettingsMigration, settingsMigrationMessage } from './settingsMigration';
 import { durabilityGitArgs, getDurability, setDurability } from './durability';
 import { PublishQueue } from './publishQueue';
-import { RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isTransientFileName } from './externalSave';
+import { RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isJustWritten, isTransientFileName } from './externalSave';
 import { buildPublishConfirmMessage } from './publishConfirm';
 import { BlobTooLargeError, computeSummary, DiffCommandDeps, loadCommitDiff, registerStructuredDiff, saveVersionCopy } from './diffCommand';
 import { DRIVERS_VERSION } from './diff/registry';
@@ -2150,6 +2150,7 @@ async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Pro
         });
         // 書き出しの途中のファイルは、書き終わってから監視が記録する（途中の壊れた中身を履歴に残さない）。それまで書き換えない
         const unsettled = new Set(unsettledPaths(rootPath));
+        for (const d of drift) { if (!unsettled.has(d.rel) && awaitIfJustWritten(rootPath, d.rel)) { unsettled.add(d.rel); } }
         for (const d of drift) { if (unsettled.has(d.rel)) { untouchablePaths.add(d.rel); } }
         drift = drift.filter((d) => !unsettled.has(d.rel));
         if (!drift.length) { return false; }
@@ -2240,6 +2241,20 @@ let untouchablePaths = new Set<string>();
 /** 監視が書き終わりを待っているパス（外の保存の記録が有効なときだけ） */
 function unsettledPaths(rootPath: string): string[] {
     return (settleWatcher?.pendingPaths ?? []).map((p) => toPosixRelative(rootPath, p)).filter((r): r is string => !!r);
+}
+
+/**
+ * 通知がまだ届いていなくても、書いたばかりのファイルなら書き出しの途中とみなし、監視に書き終わりを待たせて true
+ * （外の保存の記録が有効なときだけ。無効なら書き終わりを待つ人がいないので、今までどおり先に記録する）
+ */
+function awaitIfJustWritten(rootPath: string, rel: string): boolean {
+    if (!settleWatcher) { return false; }
+    const abs = path.join(rootPath, ...rel.split('/'));
+    try {
+        if (!isJustWritten(fs.statSync(abs), Date.now(), EXTERNAL_SETTLE_MS)) { return false; }
+    } catch { return false; }
+    settleWatcher.notify(abs);
+    return true;
 }
 
 /**
