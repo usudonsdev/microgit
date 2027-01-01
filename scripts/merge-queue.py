@@ -115,6 +115,14 @@ class Queue:
             raise QueueError(f"#{number} は開いていません（マージ済みか、閉じられています）")
         return p
 
+    def chats(self, p: dict) -> list[str]:
+        """担当のチャットの番号。PR の本文に無ければ、コミットの末尾の Claude-Session から、いちばん新しいものを取る。"""
+        found = SESSION.findall(p["body"] or "")
+        if not found:
+            for c in self.pages(f"pulls/{p['number']}/commits"):
+                found = SESSION.findall(c["commit"]["message"])[-1:] or found
+        return found
+
     # --- 並ぶ・抜ける ---
 
     def join(self, number: int) -> str:
@@ -124,9 +132,9 @@ class Queue:
         base = p["base"]["ref"]
         line = self.line(base)
         if number not in [q["number"] for q in line]:
-            mine = set(SESSION.findall(p["body"] or ""))
+            mine = set(self.chats(p))
             for q in line:
-                if mine & set(SESSION.findall(q["body"] or "")):
+                if mine and mine & set(self.chats(q)):
                     raise QueueError(f"このチャットは {base} の列にもう #{q['number']} で並んでいます（1 チャットにつき 1 つ）")
             # 並ぶのは完成してから。CI が 1 つも無いのは断らない（CI の無いリポジトリや、衝突していて GitHub が CI を起こさない PR）
             self.ci(p["head"]["sha"], no_ci=True)
@@ -253,8 +261,9 @@ class Queue:
                      {"body": f"#{gone} が列から抜け、この PR が `{base}` のマージ待ちの先頭になりました。"
                               f"担当のチャットは `python scripts/merge-queue.py update {n}` で最新を取り込み、"
                               f"衝突したら自分で解いて push してください。{FOOTER}"})
-            chat = SESSION.search(line[0]["body"] or "")
-            wake = f"。担当のチャットは {chat.group(1)}。send_message が使えるなら、先頭になったことを送って起こしてください" if chat else ""
+            chats = self.chats(line[0])
+            wake = (f"。担当のチャットは {chats[0]}。send_message が使えるなら、先頭になったことを送って起こしてください" if chats
+                    else "。担当のチャットの番号は分かりませんでした")
             return f"。次の先頭は #{n}（コメントで知らせました）{wake}"
         except QueueError as e:  # マージは済んでいるので、知らせの失敗で失敗扱いにしない
             return f"。次の PR への知らせは失敗しました: {e}"
