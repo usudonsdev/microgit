@@ -23,6 +23,7 @@ class FakeGitHub:
         self.tips = {"main": "c0", "dev": "c0"}
         self.clock = 0
         self.conflict = set()
+        self.messages = {}
         self.before_merge = None
 
     def commit(self, *parents):
@@ -56,6 +57,8 @@ class FakeGitHub:
     def read(self, parts, query):
         if parts == ["pulls"]:
             return [p for p in self.prs.values() if p["state"] == "open" and query.get("base") in (None, p["base"]["ref"])]
+        if parts[0] == "pulls" and parts[2:] == ["commits"]:
+            return [{"commit": {"message": m}} for m in self.messages.get(int(parts[1]), [])]
         if parts[0] == "pulls":
             return self.prs[int(parts[1])]
         if parts[0] == "issues":
@@ -135,6 +138,20 @@ class MergeQueueTest(unittest.TestCase):
         self.q.join(1)
         self.stops(1, "もう #1", self.q.join, 2)
         self.q.join(3)  # 列が違えば並べる
+
+    def test_chat_is_read_from_commits_when_body_has_none(self):
+        """本文に番号の無い PR が先頭になり、担当のチャットを起こせなかった（microgit #118）。"""
+        url = "Claude-Session: https://claude.ai/code/session_"
+        for n in (1, 2, 3):
+            self.gh.pr(n)
+        self.gh.prs[2]["body"] = None
+        self.gh.prs[3]["body"] = ""
+        self.gh.messages = {2: ["a\n\n" + url + "old", "b\n\n" + url + "new", "印の無いコミット"], 3: ["c\n\n" + url + "new"]}
+        self.q.join(1)
+        self.q.join(2)
+        with self.assertRaises(mq.QueueError):
+            self.q.join(3)
+        self.assertIn("session_new", self.q.leave(1))
 
     def test_draft_cannot_join(self):
         self.gh.pr(1, draft=True)
