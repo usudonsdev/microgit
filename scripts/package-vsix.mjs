@@ -208,9 +208,10 @@ function checkVsix(file, layout) {
         const m = /^extension\/resources\/kernel\/([^/]+)\//.exec(e.name);
         if (m && !allowedTop.has(m[1])) { problems.push(`他のターゲットの部品: ${e.name}`); }
     }
-    // 同梱の部品を除いた拡張機能そのもの（out、README など）は 1 MB に収まるはず（2026-09-26 に約 0.3 MB）
+    // 同梱の部品を除いた拡張機能そのもの（out、README など）の大きさ。余計なものの混入に気づくための見張り
+    // （2026-09-26 に約 0.3 MB で上限 1 MB。構造を理解した差分と履歴の図で約 1.07 MB になり、2027-01-01 に 1.5 MB へ上げた。増えた分は out/ の .js だけ）
     const extensionBytes = entries.filter((e) => !e.name.startsWith('extension/resources/kernel/')).reduce((a, e) => a + e.size, 0);
-    if (extensionBytes > 1_000_000) { problems.push(`同梱の部品を除いた中身が大きすぎる: ${extensionBytes} バイト`); }
+    if (extensionBytes > 1_500_000) { problems.push(`同梱の部品を除いた中身が大きすぎる: ${extensionBytes} バイト`); }
     for (const f of layout.executables) {
         const e = entries.find((x) => x.name === `extension/resources/kernel/${f}`);
         if (!e || e.mode === undefined || (e.mode & 0o111) !== 0o111) {

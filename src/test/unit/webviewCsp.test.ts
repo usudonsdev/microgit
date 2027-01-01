@@ -40,15 +40,16 @@ describe('Webview の CSP', () => {
         assert.throws(() => applyCsp('<html></html>'));
     });
 
-    test('ui.ts のテンプレートは CSP で止まる書き方をしていない', () => {
-        const src = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'ui.ts'), 'utf8');
+    test('画面のテンプレートは CSP で止まる書き方をしていない', () => {
+        const read = (f: string) => fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', f), 'utf8');
+        const src = ['ui.ts', 'graphView.ts', 'diffRender.ts', 'diffView.ts'].map(read).join('\n');
         assert.ok(!/\sstyle\s*=/.test(src), 'style 属性は CSP（style-src nonce）で止まる。class にすること');
         assert.ok(!/setAttribute\(\s*['"]style/.test(src));
         assert.ok(!/<script[^>]*\ssrc=|<link\s|<img\s|<iframe/.test(src), '外部の読み込みは default-src none で止まる');
         assert.ok(!/\son(click|change|mouse\w+|load|error)\s*=\s*["']/.test(src), 'on*= 属性は script-src で止まる');
-        // テンプレートは 2 つ（サイドバーとグラフ）で、どちらも <head> を持つ
-        assert.strictEqual((src.match(/<head>/g) ?? []).length, 2);
-        assert.strictEqual((src.match(/applyCsp\(get/g) ?? []).length, 2);
+        // テンプレートは 3 つ（サイドバー・履歴の図・差分のパネル）で、どちらも <head> を持つ
+        assert.strictEqual((src.match(/<head>/g) ?? []).length, 3);
+        assert.strictEqual((src.match(/webview\.html = applyCsp\(/g) ?? []).length, 3);
     });
 });
 

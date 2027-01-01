@@ -14,7 +14,7 @@ OAuth の**クライアント ID** は秘密ではない（拡張の中に入っ
 |---|---|---|
 | Chrome ウェブストアのデベロッパー登録 | 拡張を出す | 1 回だけの登録料（5 ドル【確認】） |
 | Google Cloud のプロジェクト | Drive API・OAuth の同意画面とクライアント・Web ストア API | Drive API の呼び出しは無料の見込み【確認】 |
-| 公式サイト（kotobabench.com）の 2 ページ | 紹介（ホームページ）とプライバシーポリシー。OAuth の審査とストアの登録に URL が要る | 既存のサイトに足すだけ |
+| 公式サイト（kotobabench.com）の 2 ページ | 紹介（ホームページ）とプライバシーポリシー。OAuth の審査とストアの登録に URL が要る | 既存のサイトに足すだけ（2026-12-22 に作成。PR usudonsdev/portfolio_hub#112、マージで公開） |
 | OAuth の確認（制限付きスコープ `drive`） | 誰でもサインインできるようにする | 審査は無料。CASA（セキュリティ評価）は要らない見込み【確認】（設計 §9 U-10） |
 
 サーバーは持たない。利用者のファイルの中身は、利用者のブラウザと Google の間だけを通る。
@@ -38,7 +38,8 @@ OAuth のリダイレクト先（`https://<拡張の ID>.chromiumapp.org/`）が
 3. 「OAuth 同意画面」（「Google Auth Platform」→「ブランディング」「対象」「データアクセス」【確認】）
    - 対象: **外部**。公開の状態は、審査が通るまで「テスト」（テストユーザーに登録した人だけがサインインできる）
    - アプリ名「verEve ファイル履歴」、サポートのメール、ロゴ（`drive-web/static/icons/icon128.png`）
-   - アプリのホームページ: 公式サイトの紹介ページ。プライバシーポリシー: 公式サイトに載せたページ（下書き `drive-web/store/privacy-ja.md`）
+   - アプリのホームページ: `https://kotobabench.com/vereve/drive/`。プライバシーポリシー: `https://kotobabench.com/vereve/drive/privacy/`
+     （portfolio_hub の `site/vereve/drive/`。PR usudonsdev/portfolio_hub#112 のマージで公開。元の文は `drive-web/store/privacy-ja.md`）
    - 承認済みドメイン: `kotobabench.com`
    - スコープ: `https://www.googleapis.com/auth/drive` だけ（`openid`・`email` も足さない。アカウントの見分けは Drive API の `about` で取る）
 4. 「認証情報」→「OAuth クライアント ID を作成」→ 種類「**ウェブ アプリケーション**」（「Chrome 拡張機能」の種類は `getAuthToken` 用で、この拡張は使わない）
@@ -51,8 +52,8 @@ OAuth のリダイレクト先（`https://<拡張の ID>.chromiumapp.org/`）が
 `drive`（全部）は制限付きスコープ。誰でもサインインできるようにするには、同意画面の「アプリを公開」→ 確認の申請が要る。
 出すもの（下書きは `drive-web/store/`）:
 
-- **なぜ `drive.file` で足りないか**（`drive-web/store/scope-justification-ja.md`。英語で求められたら同じ中身を英語で）
-- **デモの動画**（YouTube の限定公開など）: 同意画面でスコープを許すところ → Drive の画面のボタン → 履歴の図 → 差分 → 前の版に戻す、を 1 本で。
+- **なぜ `drive.file` で足りないか**（`drive-web/store/scope-justification-en.md` を申請の欄に貼る。日本語の元は `scope-justification-ja.md`）
+- **デモの動画**（YouTube の限定公開など。撮る順と字幕は `drive-web/store/demo-video-script-ja.md`）: 同意画面でスコープを許すところ → Drive の画面のボタン → 履歴の図 → 差分 → 前の版に戻す、を 1 本で。
   OAuth のクライアント ID が画面のアドレスバーに見える場面を入れる【確認: 求められる映し方】
 - ホームページ・プライバシーポリシーの URL（§2）。プライバシーポリシーに「Google API から受け取ったデータの使い方は Google API Services User Data Policy（Limited Use を含む）に従う」と書く
 - CASA: 検索で見た限り「制限付きスコープのデータをサーバーに保存・送信する場合」に要る。この拡張はサーバーを持たないので要らない見込み。

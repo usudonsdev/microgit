@@ -86,7 +86,7 @@ export function findPastCommitForSave(
         return undefined;
     }
 
-    const fileLog = git.run(shadowRepoPath, ['log', '--all', '--format=%H', '--', relativeFilePath])
+    const fileLog = git.run(shadowRepoPath, ['--literal-pathspecs', 'log', '--all', '--format=%H', '--', relativeFilePath])
         .trim()
         .split('\n')
         .filter(Boolean);
@@ -120,6 +120,15 @@ export function getNextTagCode(git: GitRunner, shadowRepoPath: string): string {
     }
 }
 
+/**
+ * index に足すときの引数。
+ * -f：記録するかどうかは呼ぶ前に決めてある（ignorePolicy.ts）。付けないと、shadow にも写っている .gitignore に当たるファイル
+ *   （追跡している dist/app.js など）で git add が失敗する。しかも index だけは新しい中身になるので、次の確認で「差は無い」と
+ *   判断され、過去へ戻ったときに、どのコミットにも無い中身が消えた（2026-12-22 のレビュー）
+ * --literal-pathspecs：r[1].txt のような名前を、パターン（r1.txt にも当たる）として読ませない
+ */
+const ADD_ARGS = ['--literal-pathspecs', 'add', '-f', '--'] as const;
+
 /** Git の CLI で 1 回の保存を記録する（5.0.0 までの実装） */
 export function recordMicroCommitViaGitCli(git: GitRunner, input: MicroCommitInput): MicroCommitOutcome {
     const { shadowRepoPath, relativeFilePath } = input;
@@ -136,7 +145,7 @@ export function recordMicroCommitViaGitCli(git: GitRunner, input: MicroCommitInp
         }
     }
 
-    git.run(shadowRepoPath, ['add', '--', relativeFilePath]);
+    git.run(shadowRepoPath, [...ADD_ARGS, relativeFilePath]);
     const currentTreeHash = git.run(shadowRepoPath, ['write-tree']).trim();
     if (!/^[0-9a-f]{40}$/i.test(currentTreeHash)) {
         throw new Error('不正な tree ハッシュです');
@@ -258,7 +267,7 @@ export function recordPathsViaGitCli(git: GitRunner, input: PathsCommitInput): M
     }
 
     for (let i = 0; i < input.relativeFilePaths.length; i += ADD_CHUNK) {
-        git.run(shadowRepoPath, ['add', '--', ...input.relativeFilePaths.slice(i, i + ADD_CHUNK)]);
+        git.run(shadowRepoPath, [...ADD_ARGS, ...input.relativeFilePaths.slice(i, i + ADD_CHUNK)]);
     }
     const currentTreeHash = git.run(shadowRepoPath, ['write-tree']).trim();
     if (!/^[0-9a-f]{40}$/i.test(currentTreeHash)) {
