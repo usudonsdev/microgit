@@ -72,6 +72,10 @@ jobs:
       - name: Verify-published script test
         run: node scripts/test/verify-published.mjs
 
+      # マージ待ちキュー（docs/merge-queue.md）の試験。偽の GitHub に対して動かすので、ネットワークは使わない
+      - name: Merge queue script test
+        run: python3 scripts/test/merge-queue.test.py
+
       # 4.6 Node 版 Overlay のスモークテスト（レイヤ形式 v2、#21 で直した N-3〜N-6 の回帰テスト）
       - name: Node Overlay Smoke Test
         run: node scripts/overlay-smoke.mjs

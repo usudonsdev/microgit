@@ -40,7 +40,7 @@ import { SaveTimer, SaveTimingLog } from './saveTiming';
 import { firstTagAtHead, readRef, readSymbolicHead, resolveGitDir } from './fastGit/refs';
 import { recoverJournals } from './fastGit/journal';
 import { flushPendingGitWrites, registerPendingFlusher } from './fastGit/pendingWrites';
-import { GitRunner, isSafeGitRef, MicroCommitDelta, MicroCommitInput, MicroCommitOutcome, recordMicroCommitViaGitCli, resetShadowIndex } from './microCommit';
+import { GitRunner, isSafeGitRef, MicroCommitDelta, MicroCommitInput, MicroCommitOutcome, recordMicroCommitViaGitCli, recordPathsViaGitCli, resetShadowIndex } from './microCommit';
 import { DriftEntry, findWorkspaceDrift, readRecordedIndexViaGit, RecordedEntry, recordWorkspaceDrift, WorkspaceHashCache } from './workspaceDrift';
 import { IgnoreCache } from './ignorePolicy';
 import { findInPath, KernelSettings, planLaunch } from './kernel/launchers';
@@ -67,7 +67,12 @@ import { LEGACY_CONFLICT_WARNING, evaluateLegacyConflict } from './legacyExtensi
 import { LEGACY_SETTING_PREFIX, MIGRATED_SETTING_NAMES, SETTING_PREFIX, SettingScope, planSettingsMigration, settingsMigrationMessage } from './settingsMigration';
 import { durabilityGitArgs, getDurability, setDurability } from './durability';
 import { PublishQueue } from './publishQueue';
+import { RecordedContents, SettleWatcher, decideExternalSave, isInsideGitDir, isJustWritten, isTransientFileName } from './externalSave';
 import { buildPublishConfirmMessage } from './publishConfirm';
+import { BlobTooLargeError, computeSummary, DiffCommandDeps, loadCommitDiff, registerStructuredDiff, saveVersionCopy } from './diffCommand';
+import { DRIVERS_VERSION } from './diff/registry';
+import { writeCommandOutput } from './blobFile';
+import { DiffSummaries, savedPathOf, wantsSummary } from './diffSummaries';
 
 /** workspaceState のキー：verEve が有効か（真偽値） */
 const STATE_ENABLED = 'vereve.enabled';
@@ -305,7 +310,7 @@ export function activate(context: vscode.ExtensionContext) {
         refreshUi(undefined);
     }
 
-    // 保存のたびに、保存の記録を列（saveChain）に足す。次のときは足さない：成果物のフォルダの中・ワークスペースの外、
+    // 保存のたびに、保存の記録を列（saveChain）に足す（enqueueRecordSave）。次のときは足さない：成果物のフォルダの中・ワークスペースの外、
     // syncBranchPolicy が false（無効、または記録できないブランチ）、ルートに .git が無い（テスト用の test_dummy.py は除く）、
     // 列に未処理の仕事（pendingSaveJobs > 0）がある間の、直前と同じパス・同じ内容の保存。足した仕事は、走るときにもう一度ブランチと有効状態を確かめる
     context.subscriptions.push(
@@ -313,121 +318,38 @@ export function activate(context: vscode.ExtensionContext) {
             if (!workspaceFolders) { return; }
             const rootPath = workspaceFolders[0].uri.fsPath;
             const absPath = document.uri.fsPath;
-
             if (isMicroGitArtifactPath(absPath, rootPath)) { return; }
             if (!isPathInsideRoot(absPath, rootPath)) { return; }
-
-            if (!syncBranchPolicy(rootPath)) {
-                refreshUi(rootPath);
-                return;
-            }
-
-            const gitPath = path.join(rootPath, '.git');
-            const isTestFile = absPath.endsWith('test_dummy.py');
-            if (!fs.existsSync(gitPath) && !isTestFile) {
-                ExtensionLogger.log('Git管理外のフォルダのため、処理をスキップしました。', 'WARN');
-                void ExtensionLogger.exportLogFile(rootPath);
-                return;
-            }
-
             // 発行時点の内容を固定（実行時のディスク／ジャンプ後状態に引きずられない）
-            const snapshot = captureSaveSnapshot(document);
-            const contentHash = createHash('sha1').update(snapshot).digest('hex');
-
-            // キュー消化前の同一パス・同一内容の連続エンキューだけ畳む
-            if (
-                pendingSaveJobs > 0 &&
-                lastEnqueuedSave &&
-                lastEnqueuedSave.absPath === absPath &&
-                lastEnqueuedSave.contentHash === contentHash
-            ) {
-                ExtensionLogger.log(`同一内容のため保存ジョブを省略: ${absPath}`);
-                return;
-            }
-            lastEnqueuedSave = { absPath, contentHash };
-
-            ExtensionLogger.log(`ファイル保存イベントを検知（スナップショット）: ${absPath}`);
-
-            const enqueuedBranch = getCurrentBranch(rootPath);
-            pendingSaveJobs++;
-            // 段階ごとの時間（#37）。保存のイベントの時刻から数える
-            const timer = new SaveTimer(performance.now());
-            let saveResult = 'skipped';
-            enqueueSave(async () => {
-                timer.mark('queue');
-                try {
-                    // 実行時点でブランチ／有効状態を再確認（投入後に切替されても誤記録しない）
-                    if (!syncBranchPolicy(rootPath)) {
-                        ExtensionLogger.log('保存ジョブ実行時: 記録不可のためスキップ', 'WARN');
-                        refreshUi(rootPath);
-                        return;
-                    }
-                    const runningBranch = getCurrentBranch(rootPath);
-                    if (enqueuedBranch && runningBranch && enqueuedBranch !== runningBranch) {
-                        ExtensionLogger.log(
-                            `保存ジョブ実行時: ブランチが変わったためスキップ（${enqueuedBranch} → ${runningBranch}）`,
-                            'WARN'
-                        );
-                        refreshUi(rootPath);
-                        return;
-                    }
-
-                    // 記録の対象外（親リポジトリの無視の対象。.env など）は、設定で許さない限り記録しない（5.12 の High）
-                    const savedRel = toPosixRelative(rootPath, absPath);
-                    if (savedRel && ignoredForRecording(rootPath, [savedRel]).has(savedRel)) {
-                        ExtensionLogger.log(`記録の対象外（.gitignore などの無視の対象）のため記録しません: ${savedRel}（設定 vereve.recordIgnoredFiles で記録できます）`);
-                        return;
-                    }
-                    // 保存を記録する前に、エディタを通らずに変わったファイル（ターミナルの AI・git pull・整形ツール）を先に記録する。
-                    // この保存が「以前と同じ中身」で過去へ戻っても、その変更が履歴に残る（5.12 の Blocker。設計方針 §2.1.2）。
-                    // 記録できなければ、ワークスペースを書き直しうるこの保存の記録をやめて知らせる
-                    try {
-                        await recordDriftBeforeChange(rootPath, savedRel);
-                    } catch (driftErr: unknown) {
-                        const msg = driftErr instanceof Error ? driftErr.message : String(driftErr);
-                        vscode.window.showErrorMessage(`[verEve] ${msg}。この保存は記録していません（ワークスペースは書き換えていません）`);
-                        saveResult = 'error';
-                        return;
-                    }
-                    timer.mark('policy'); // 差の確認（ふつうは stat だけ）も policy に数える
-                    lastSaveOutcome = undefined;
-                    const result = await runShadowCommit(rootPath, absPath, snapshot, timer);
-                    saveResult = result;
-                    if ((result === 'created' || result === 'rewound') && useOverlayCheckout()) {
-                        // 新しいコミットのときは何もしない。ワークスペースはもう保存した内容で、層は runShadowCommit で
-                        // 書き出してある（カーネル版は agent に、Node.js 版は .microgit/overlay/layers に）。
-                        // Node.js 版は以前ここで「過去の姿のビュー」を作り直していて、保存のたびに 0.5〜0.6 秒かかっていた（#41）。
-                        // ビューは、過去に戻るときに、いちばん近い展開済みのビューから必要な層だけ当てて作る。
-                        // 同じ中身に戻した（rewound）ときは、ワークスペースを合わせるので今までどおり。HEAD は記録した結果から取る（#37）
-                        const outcome = lastSaveOutcome as { head: string; layerByKernel: boolean } | undefined;
-                        if (result === 'rewound') {
-                            const head = outcome?.head ?? tryRunGit(shadowWorkTreePath(rootPath), ['rev-parse', 'HEAD'])?.trim();
-                            if (head) {
-                                await applyOverlayCheckout(rootPath, head, { syncWorkspace: result === 'rewound' });
-                                // ワークスペースを戻った先の姿にしたので、index も合わせる。残すと、次の保存に戻る前の
-                                // 他のファイルの中身が混ざる（5.12 の High）。Overlay を使わないときはワークスペースを書き直さないので、index もそのまま
-                                try {
-                                    resetShadowIndexTo(shadowWorkTreePath(rootPath), head);
-                                } catch (idxErr: unknown) {
-                                    ExtensionLogger.log(`[記録] index を戻った先に合わせられませんでした: ${idxErr instanceof Error ? idxErr.message : String(idxErr)}`, 'WARN');
-                                }
-                            }
-                        }
-                        timer.mark('overlay');
-                    }
-                    // 画面・timeline.log・log_latest.json は列の外で、まとめて（#37）
-                    scheduleAfterSaveRefresh(rootPath, result === 'created' || result === 'rewound' ? absPath : undefined);
-                    timer.skip();
-                } finally {
-                    saveTimings.add(timer.finish(saveResult));
-                    savesProcessed++;
-                    pendingSaveJobs = Math.max(0, pendingSaveJobs - 1);
-                    if (pendingSaveJobs === 0) {
-                        lastEnqueuedSave = undefined;
-                    }
-                }
-            });
+            enqueueRecordSave(rootPath, absPath, () => captureSaveSnapshot(document), 'editor');
         })
+    );
+
+    // 構造を理解した差分（vereve.showStructuredDiff、docs/structured-diff.md）
+    const diffDeps: DiffCommandDeps = {
+        rootPath: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+        shadowPath: (root) => shadowWorkTreePath(root),
+        git: (cwd, args) => runGitAsync(cwd, args),
+        readBlob: (cwd, rev, rel) => readShadowBlob(cwd, rev, rel),
+        writeBlob: (cwd, rev, rel, dest) => writeShadowBlobToFile(cwd, rev, rel, dest),
+        onComputed: (hash, d) => { diffSummariesFor(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath)?.set(hash, d.summary); },
+        log: (m, l) => ExtensionLogger.log(m, l),
+    };
+    registerStructuredDiff(context, diffDeps);
+    structuredDiffDeps = diffDeps;
+    verEveUi.setDiffProvider({
+        load: (hash, rel, signal) => loadCommitDiff(diffDeps, hash, rel, signal),
+        saveCopy: (hash, rel, side) => saveVersionCopy(diffDeps, hash, rel, side),
+    });
+    context.subscriptions.push({ dispose: () => { diffSummaries?.store.dispose(); diffSummaries = undefined; structuredDiffDeps = undefined; } });
+
+    // VS Code の外で保存されたファイルの記録（vereve.externalSaves.*、docs/external-saves.md）。既定は無効
+    configureExternalSaves(context);
+    context.subscriptions.push(
+        vscode.workspace.onDidChangeConfiguration((e) => {
+            if (e.affectsConfiguration('vereve.externalSaves')) { configureExternalSaves(context); }
+        }),
+        { dispose: () => disposeExternalSaves() },
     );
 
     // vereve.toggle：有効 / 無効を切り替える。有効にできるのは、名前付きブランチの上だけ（detached HEAD は不可）
@@ -635,6 +557,10 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.commands.registerCommand('vereve.internal.lastSave', () => ({ processed: savesProcessed, head: lastSaveOutcome?.head })),
         // 保存の列の終わりを待ち、予約中の後片付けを今すぐ行う
         vscode.commands.registerCommand('vereve.internal.flushAfterSave', async () => { await saveChain; await flushAfterSaveRefresh(); }),
+        // 履歴の図で保存を選んだときの差分
+        vscode.commands.registerCommand('vereve.internal.loadCommitDiff', (hash: string, rel?: string) => loadCommitDiff(diffDeps, hash, rel, new AbortController().signal)),
+        // 履歴の一覧に出す差分の要約（計算済みなら）
+        vscode.commands.registerCommand('vereve.internal.diffSummary', (hash: string) => diffSummaries?.store.get(hash)),
         // 保存ごとの段階の時間を返す。clear が真なら、返したあとで消す
         vscode.commands.registerCommand('vereve.internal.saveTimings', (clear?: boolean) => {
             const all = [...saveTimings.all];
@@ -707,6 +633,46 @@ function refreshUi(rootPath: string | undefined, options?: { force?: boolean }):
     return uiRefresher.request();
 }
 
+/** 差分の計算に渡す関数の組（activate で作る）。履歴の一覧の要約の計算にも使う */
+let structuredDiffDeps: DiffCommandDeps | undefined;
+/** 履歴の一覧の要約の置き場（ワークスペースごと） */
+let diffSummaries: { rootPath: string; store: DiffSummaries } | undefined;
+/** 要約を計算する履歴の件数（サイドバーに出る件数と同じ） */
+const SUMMARY_COMMITS = 30;
+
+/** rootPath の要約の置き場。設定 vereve.diff.summaryInHistory が false なら undefined */
+function diffSummariesFor(rootPath: string | undefined): DiffSummaries | undefined {
+    if (!rootPath || !structuredDiffDeps) { return undefined; }
+    if (!vscode.workspace.getConfiguration().get<boolean>('vereve.diff.summaryInHistory', true)) { return undefined; }
+    if (diffSummaries?.rootPath !== rootPath) {
+        diffSummaries?.store.dispose();
+        const deps = structuredDiffDeps;
+        diffSummaries = {
+            rootPath,
+            store: new DiffSummaries(path.join(rootPath, MICROGIT_ROOT_NAME, 'diff-cache', 'summaries.jsonl'), {
+                compute: (r) => computeSummary(deps, rootPath, r.hash, r.path),
+                busy: () => pendingSaveJobs > 0,
+                version: DRIVERS_VERSION,
+                onReady: () => { void refreshUi(rootPath); },
+            }),
+        };
+    }
+    return diffSummaries.store;
+}
+
+/** 履歴に差分の要約を付け、まだ無いものの計算を頼む（画面が見えているときだけ呼ばれる。計算は保存が落ち着いてから） */
+function withDiffSummaries(rootPath: string, commits: VerEveUiSnapshot['commits']): VerEveUiSnapshot['commits'] {
+    const store = diffSummariesFor(rootPath);
+    if (!store) { return commits; }
+    const wanted: { hash: string; path: string }[] = [];
+    for (const c of commits.slice(0, SUMMARY_COMMITS)) {
+        const p = savedPathOf(c.subject);
+        if (p && wantsSummary(p)) { wanted.push({ hash: c.hash, path: p }); }
+    }
+    store.request(wanted);
+    return commits.map((c) => { const s = store.get(c.hash); return s ? { ...c, diffSummary: s } : c; });
+}
+
 /** ワークスペースが開かれていないときの画面の内容（記録なし・非アクティブ） */
 function emptyWorkspaceSnapshot(): VerEveUiSnapshot {
     return {
@@ -741,7 +707,7 @@ async function buildUiSnapshot(rootPath: string | undefined): Promise<VerEveUiSn
         // HEAD は 1 回だけ、ファイル（書き出し待ちならメモリ）から読む。rev-parse --verify HEAD と rev-parse HEAD の
         // 2 回の同期の起動をやめた（#67 の計測で各約 50 ms）。HEAD が無い（まだ記録が無い）ときは履歴も空
         currentHead = await readShadowHead(shadowRepoPath);
-        if (currentHead) { commits = await getMicroGraphData(shadowRepoPath); }
+        if (currentHead) { commits = withDiffSummaries(rootPath, await getMicroGraphData(shadowRepoPath)); }
     }
 
     const mainCommits = await getMainCommitLog(rootPath, 40);
@@ -817,6 +783,326 @@ async function flushAfterSaveRefresh(): Promise<void> {
 /** 保存の記録を saveChain の後ろに足す。前の仕事が失敗しても、この仕事は走る */
 function enqueueSave(task: () => Promise<void>): void {
     saveChain = saveChain.then(task, task);
+}
+
+/**
+ * 保存の記録を列（saveChain）に足す。source は、エディタの保存（onDidSaveTextDocument）か、VS Code の外の保存（ファイルの監視）か。
+ * 記録してよくない（無効・記録できないブランチ・Git 管理外）なら足さない。readSnapshot は、足す時点の中身を返す
+ * （記録しないときにファイルを読まないよう、確かめたあとで呼ぶ）
+ */
+function enqueueRecordSave(rootPath: string, absPath: string, readSnapshot: () => Buffer, source: 'editor' | 'external'): void {
+    if (!syncBranchPolicy(rootPath)) {
+        refreshUi(rootPath);
+        return;
+    }
+
+    const gitPath = path.join(rootPath, '.git');
+    const isTestFile = absPath.endsWith('test_dummy.py');
+    if (!fs.existsSync(gitPath) && !isTestFile) {
+        ExtensionLogger.log('Git管理外のフォルダのため、処理をスキップしました。', 'WARN');
+        void ExtensionLogger.exportLogFile(rootPath);
+        return;
+    }
+
+    const snapshot = readSnapshot();
+    const contentHash = createHash('sha1').update(snapshot).digest('hex');
+
+    // キュー消化前の同一パス・同一内容の連続エンキューだけ畳む
+    if (
+        pendingSaveJobs > 0 &&
+        lastEnqueuedSave &&
+        lastEnqueuedSave.absPath === absPath &&
+        lastEnqueuedSave.contentHash === contentHash
+    ) {
+        ExtensionLogger.log(`同一内容のため保存ジョブを省略: ${absPath}`);
+        return;
+    }
+    lastEnqueuedSave = { absPath, contentHash };
+    // 監視からの同じ中身の通知（エディタの保存のあと）を記録しない
+    recordedContents.remember(absPath, contentHash);
+
+    ExtensionLogger.log(`${source === 'editor' ? 'ファイル保存イベント' : 'VS Code の外の保存'}を検知（スナップショット）: ${absPath}`);
+
+    const enqueuedBranch = getCurrentBranch(rootPath);
+    pendingSaveJobs++;
+    // 段階ごとの時間（#37）。保存のイベントの時刻から数える
+    const timer = new SaveTimer(performance.now());
+    let saveResult = 'skipped';
+    enqueueSave(async () => {
+        timer.mark('queue');
+        try {
+            // 実行時点でブランチ／有効状態を再確認（投入後に切替されても誤記録しない）
+            if (!syncBranchPolicy(rootPath)) {
+                ExtensionLogger.log('保存ジョブ実行時: 記録不可のためスキップ', 'WARN');
+                refreshUi(rootPath);
+                return;
+            }
+            const runningBranch = getCurrentBranch(rootPath);
+            if (enqueuedBranch && runningBranch && enqueuedBranch !== runningBranch) {
+                ExtensionLogger.log(
+                    `保存ジョブ実行時: ブランチが変わったためスキップ（${enqueuedBranch} → ${runningBranch}）`,
+                    'WARN'
+                );
+                refreshUi(rootPath);
+                return;
+            }
+
+            // 記録の対象外（親リポジトリの無視の対象。.env など）は、設定で許さない限り記録しない（5.12 の High）
+            const savedRel = toPosixRelative(rootPath, absPath);
+            if (savedRel && ignoredForRecording(rootPath, [savedRel]).has(savedRel)) {
+                ExtensionLogger.log(`記録の対象外（.gitignore などの無視の対象）のため記録しません: ${savedRel}（設定 vereve.recordIgnoredFiles で記録できます）`);
+                return;
+            }
+            // 保存を記録する前に、エディタを通らずに変わったファイル（ターミナルの AI・git pull・整形ツール）を先に記録する。
+            // この保存が「以前と同じ中身」で過去へ戻っても、その変更が履歴に残る（5.12 の Blocker。設計方針 §2.1.2）。
+            // 記録できなければ、ワークスペースを書き直しうるこの保存の記録をやめて知らせる
+            try {
+                await recordDriftBeforeChange(rootPath, savedRel);
+            } catch (driftErr: unknown) {
+                const msg = driftErr instanceof Error ? driftErr.message : String(driftErr);
+                vscode.window.showErrorMessage(`[verEve] ${msg}。この保存は記録していません（ワークスペースは書き換えていません）`);
+                saveResult = 'error';
+                return;
+            }
+            timer.mark('policy'); // 差の確認（ふつうは stat だけ）も policy に数える
+            lastSaveOutcome = undefined;
+            const result = await runShadowCommit(rootPath, absPath, snapshot, timer, source);
+            saveResult = result;
+            if ((result === 'created' || result === 'rewound') && useOverlayCheckout()) {
+                // 新しいコミットのときは何もしない。ワークスペースはもう保存した内容で、層は runShadowCommit で
+                // 書き出してある（カーネル版は agent に、Node.js 版は .microgit/overlay/layers に）。
+                // Node.js 版は以前ここで「過去の姿のビュー」を作り直していて、保存のたびに 0.5〜0.6 秒かかっていた（#41）。
+                // ビューは、過去に戻るときに、いちばん近い展開済みのビューから必要な層だけ当てて作る。
+                // 同じ中身に戻した（rewound）ときは、ワークスペースを合わせるので今までどおり。HEAD は記録した結果から取る（#37）
+                const outcome = lastSaveOutcome as { head: string; layerByKernel: boolean } | undefined;
+                if (result === 'rewound') {
+                    const head = outcome?.head ?? tryRunGit(shadowWorkTreePath(rootPath), ['rev-parse', 'HEAD'])?.trim();
+                    if (head) {
+                        await applyOverlayCheckout(rootPath, head, { syncWorkspace: result === 'rewound' });
+                        // ワークスペースを戻った先の姿にしたので、index も合わせる。残すと、次の保存に戻る前の
+                        // 他のファイルの中身が混ざる（5.12 の High）。Overlay を使わないときはワークスペースを書き直さないので、index もそのまま
+                        try {
+                            resetShadowIndexTo(shadowWorkTreePath(rootPath), head);
+                        } catch (idxErr: unknown) {
+                            ExtensionLogger.log(`[記録] index を戻った先に合わせられませんでした: ${idxErr instanceof Error ? idxErr.message : String(idxErr)}`, 'WARN');
+                        }
+                    }
+                }
+                timer.mark('overlay');
+            }
+            // 画面・timeline.log・log_latest.json は列の外で、まとめて（#37）
+            scheduleAfterSaveRefresh(rootPath, result === 'created' || result === 'rewound' ? absPath : undefined);
+            timer.skip();
+        } finally {
+            // 記録できなかった（失敗・対象外・ブランチの切り替え）なら、覚えた中身を忘れる。同じ中身がもう一度書かれたら記録する
+            if (saveResult !== 'created' && saveResult !== 'unchanged' && saveResult !== 'rewound') { recordedContents.forget(absPath); }
+            saveTimings.add(timer.finish(saveResult));
+            savesProcessed++;
+            pendingSaveJobs = Math.max(0, pendingSaveJobs - 1);
+            if (pendingSaveJobs === 0) {
+                lastEnqueuedSave = undefined;
+            }
+        }
+    });
+}
+
+
+/** ファイルの監視（VS Code の外の保存の記録）。無効なら undefined */
+let externalWatcher: vscode.FileSystemWatcher | undefined;
+/** 書き終わるまで待つ部品。無効なら undefined */
+let settleWatcher: SettleWatcher | undefined;
+/** パスごとの、最後に記録した（または verEve が書いた）中身のハッシュ。エディタの保存と監視の二重の記録を防ぐ */
+const recordedContents = new RecordedContents();
+/** 書き終わったと判定するまで、大きさと更新時刻が変わらずにいるべき時間（ミリ秒）。docs/external-saves.md */
+const EXTERNAL_SETTLE_MS = 1000;
+/** 新しいフォルダの通知で中を見るとき、候補にするファイルの数の上限（大きなフォルダを丸ごとコピーしたときに止まらないため） */
+const EXTERNAL_DIR_SCAN_LIMIT = 1000;
+/** verEve がワークスペースに書いている最中の数（入れ子あり） */
+let workspaceWriteDepth = 0;
+/** withWorkspaceWrites を始めた回数。調べているあいだに過去へ戻る操作があったかを見分ける */
+let workspaceWriteGeneration = 0;
+/** 書き終わったファイルの判定（Git を起動する）を 1 件ずつ流す列。git checkout などで大量の通知が来ても、Git を並列に大量起動しない */
+let externalChain: Promise<void> = Promise.resolve();
+
+/**
+ * verEve 自身がワークスペースに書く処理（過去に戻る操作など）を包む。書いているあいだは、監視の通知を受け付けない。
+ * 通知は書き終わったあと少し遅れても届く。それは handleSettledExternalFile が「shadow の HEAD と同じ中身」として落とす
+ * （時間で区切って無視する案は、直後の利用者の本当の保存を落としたので採らない。docs/external-saves.md）
+ */
+async function withWorkspaceWrites<T>(fn: () => Promise<T>): Promise<T> {
+    workspaceWriteDepth++;
+    workspaceWriteGeneration++;
+    try {
+        return await fn();
+    } finally {
+        workspaceWriteDepth--;
+    }
+}
+
+/** 設定 vereve.externalSaves.enabled に合わせて、ファイルの監視を作る・止める */
+function configureExternalSaves(context: vscode.ExtensionContext): void {
+    disposeExternalSaves();
+    const folder = vscode.workspace.workspaceFolders?.[0];
+    if (!folder) { return; }
+    if (!vscode.workspace.getConfiguration().get<boolean>('vereve.externalSaves.enabled', false)) { return; }
+    const rootPath = folder.uri.fsPath;
+
+    settleWatcher = new SettleWatcher(EXTERNAL_SETTLE_MS, (absPath) => {
+        externalChain = externalChain
+            .then(() => handleSettledExternalFile(rootPath, absPath))
+            .catch((err: unknown) => {
+                const msg = err instanceof Error ? err.message : String(err);
+                ExtensionLogger.log(`VS Code の外の保存の記録に失敗: ${absPath}: ${msg}`, 'WARN');
+            });
+    }, {
+        stat: (p) => {
+            try {
+                const st = fs.statSync(p);
+                return st.isFile() ? { size: st.size, mtimeMs: st.mtimeMs } : undefined;
+            } catch { return undefined; }
+        },
+        setTimer: (fn, ms) => setTimeout(fn, ms),
+        clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+    });
+
+    /** 記録の候補にしてよいパスか（成果物・ワークスペースの外・.git の中・一時ファイルは外す） */
+    const acceptable = (absPath: string): boolean => {
+        if (isMicroGitArtifactPath(absPath, rootPath) || !isPathInsideRoot(absPath, rootPath)) { return false; }
+        const rel = toPosixRelative(rootPath, absPath);
+        return !!rel && !isInsideGitDir(rel) && !isTransientFileName(rel);
+    };
+    const onChange = (uri: vscode.Uri, created: boolean) => {
+        if (uri.scheme !== 'file') { return; }
+        // verEve がワークスペースに書いているあいだ（過去へ戻る操作）の通知も受け取る。利用者の保存が混ざっているかもしれないため。
+        // 自分で書いた分は、handleSettledExternalFile が「shadow の HEAD と同じ中身」として落とす（レビュー 2 の統合 #3）
+        if (!isEnabled()) { return; }
+        const absPath = uri.fsPath;
+        if (!acceptable(absPath)) { return; }
+        if (created) {
+            // 新しいフォルダの中に、監視が見張り始める前に書かれたファイルは通知が来ないことがある（再帰の監視の競合。
+            // テストで、フォルダを作ってすぐ書いたファイルがときどき記録されなかった）。フォルダの作成の通知で中を見る
+            let isDir = false;
+            try { isDir = fs.statSync(absPath).isDirectory(); } catch { return; }
+            if (isDir) {
+                for (const file of listFilesUnder(absPath, EXTERNAL_DIR_SCAN_LIMIT)) {
+                    if (acceptable(file)) { settleWatcher?.notify(file); }
+                }
+                return;
+            }
+        }
+        settleWatcher?.notify(absPath);
+    };
+    externalWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(folder, '**/*'));
+    externalWatcher.onDidChange((uri) => onChange(uri, false));
+    externalWatcher.onDidCreate((uri) => onChange(uri, true));
+    externalWatcher.onDidDelete((uri) => { settleWatcher?.forget(uri.fsPath); recordedContents.forget(uri.fsPath); });
+    context.subscriptions.push(externalWatcher);
+    ExtensionLogger.log('VS Code の外の保存の記録を有効にしました（vereve.externalSaves.enabled）');
+}
+
+/** dir の下のファイル（再帰。.git と成果物のフォルダには入らない）を、最大 limit 個返す */
+function listFilesUnder(dir: string, limit: number): string[] {
+    const out: string[] = [];
+    const stack = [dir];
+    while (stack.length > 0 && out.length < limit) {
+        const d = stack.pop()!;
+        let entries: fs.Dirent[];
+        try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch { continue; }
+        for (const e of entries) {
+            if (out.length >= limit) { break; }
+            const full = path.join(d, e.name);
+            if (e.isDirectory()) {
+                if (e.name !== '.git' && !ARTIFACT_ROOTS.includes(e.name as typeof ARTIFACT_ROOTS[number])) { stack.push(full); }
+            } else if (e.isFile()) {
+                out.push(full);
+            }
+        }
+    }
+    return out;
+}
+
+function disposeExternalSaves(): void {
+    externalWatcher?.dispose();
+    externalWatcher = undefined;
+    settleWatcher?.dispose();
+    settleWatcher = undefined;
+}
+
+/**
+ * 書き終わったファイルを記録するか決め、するなら列に足す。記録しないのは：
+ * 無効・verEve が書いている最中、大きすぎる・一時ファイル（decideExternalSave）、メインの Git が無視するファイル（.gitignore。ビルドの出力など）、
+ * 最後に記録した中身と同じ（エディタの保存の二重）、shadow の HEAD と同じ中身（過去に戻る操作が書いたファイル。記録しても unchanged になるだけ）、
+ * メインの HEAD と同じ中身（git checkout・pull などの書き換え）
+ */
+async function handleSettledExternalFile(rootPath: string, absPath: string): Promise<void> {
+    if (!isEnabled()) { return; }
+    const rel = toPosixRelative(rootPath, absPath);
+    if (!rel) { return; }
+    // 過去へ戻る操作の途中なら、終わるまで待ってから中身を読む（途中の中身や、戻る前の中身を記録しない）
+    while (workspaceWriteDepth > 0) { await new Promise((r) => setTimeout(r, 100)); }
+    const generation = workspaceWriteGeneration;
+    let size: number;
+    try {
+        const st = fs.statSync(absPath);
+        if (!st.isFile()) { return; }
+        size = st.size;
+    } catch { return; }
+    const maxMb = vscode.workspace.getConfiguration().get<number>('vereve.externalSaves.maxFileSizeMb', 100);
+    const decision = decideExternalSave(rel, size, Math.max(0, maxMb) * 1024 * 1024);
+    if (!decision.record) {
+        ExtensionLogger.log(`VS Code の外の保存を記録しない（${decision.reason}）: ${rel}`);
+        return;
+    }
+    // 先に聞く：ビルドの出力が大量に来たときに、1 件ごとに中身を読んで何度も Git を起動しないため
+    if (await isIgnoredByMainRepo(rootPath, rel)) { return; }
+
+    let snapshot: Buffer;
+    try { snapshot = fs.readFileSync(absPath); } catch { return; }
+    const contentHash = createHash('sha1').update(snapshot).digest('hex');
+    if (recordedContents.isKnown(absPath, contentHash)) { return; }
+    // 過去に戻る操作が書いた中身（shadow の HEAD と同じ）。runGitAsync は速い記録の書き出しを先に吐き出させる（ADR-0015）
+    const shadowBlob = await tryRunGitAsync(shadowWorkTreePath(rootPath), ['rev-parse', '--verify', '--quiet', `HEAD:${rel}`]);
+    // git checkout・pull・stash などが書いた中身（メインの HEAD と同じ）
+    if ((shadowBlob && gitBlobHash(snapshot, shadowBlob.trim()) === shadowBlob.trim()) || await equalsMainHeadBlob(rootPath, rel, snapshot)) {
+        // 次に同じ中身の通知が来ても Git を起動しない
+        recordedContents.remember(absPath, contentHash);
+        return;
+    }
+    if (workspaceWriteGeneration !== generation) {
+        // 調べているあいだに過去へ戻る操作があった。読んだ中身は戻る前のものかもしれないので、もう一度はじめから
+        settleWatcher?.notify(absPath);
+        return;
+    }
+    enqueueRecordSave(rootPath, absPath, () => snapshot, 'external');
+}
+
+/** メインのリポジトリが無視するファイル（.gitignore など）なら true。判定できなければ false（記録する側に倒す） */
+async function isIgnoredByMainRepo(rootPath: string, rel: string): Promise<boolean> {
+    try {
+        // そのファイルのあるフォルダの中で聞く（サブモジュールの中のファイルは、外側のリポジトリからは判定できない）
+        const parts = rel.split('/');
+        const name = parts.pop()!;
+        await execFileAsync('git', ['check-ignore', '-q', '--', `./${name}`], { cwd: path.join(rootPath, ...parts), windowsHide: true });
+        return true; // 終了コード 0 = 無視される
+    } catch {
+        return false; // 1 = 無視されない、それ以外 = 判定できない
+    }
+}
+
+/** 中身がメインのリポジトリの HEAD のそのパスの blob と同じなら true。HEAD に無い・判定できなければ false */
+async function equalsMainHeadBlob(rootPath: string, rel: string, content: Buffer): Promise<boolean> {
+    let headBlob: string;
+    try {
+        const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', '--quiet', `HEAD:${rel}`], { cwd: rootPath, windowsHide: true });
+        headBlob = String(stdout).trim();
+    } catch { return false; }
+    return headBlob.length > 0 && gitBlobHash(content, headBlob) === headBlob;
+}
+
+/** content を Git の blob にしたときのハッシュ。like（比べる相手のハッシュ）の長さで SHA-1 か SHA-256 かを決める */
+function gitBlobHash(content: Buffer, like: string): string {
+    const algo = like.length === 64 ? 'sha256' : 'sha1';
+    return createHash(algo).update(`blob ${content.length}\0`).update(content).digest('hex');
 }
 
 /** 保存のたびに親 refs へ push しない。連続保存は最後の1回に間引く */
@@ -1180,7 +1466,41 @@ async function runGitAsync(cwd: string, args: string[]): Promise<string> {
     return stdout;
 }
 
-/** runGitAsync が失敗したら、例外にせず undefined を返す版 */
+/**
+ * テキストの差分エディタ用に、拡張機能ホストのメモリへ読み込む blob の大きさの上限。
+ * 形式を理解した差分は、blob をメモリに読まずに一時ファイルへ流し込む（writeShadowBlobToFile。レビュー #4）
+ */
+const MAX_TEXT_BLOB_BYTES = 64 * 1024 * 1024;
+
+/** shadow の blob（rev:relPath）をバイト列で読む（テキストの差分エディタ用）。無ければ undefined。速い記録の書き出しを先に吐き出させる（ADR-0015） */
+async function readShadowBlob(cwd: string, rev: string, relPath: string): Promise<Buffer | undefined> {
+    if (!isSafeGitRef(rev) || relPath.includes('\0')) { return undefined; }
+    flushPendingGitWrites(cwd);
+    try {
+        // 先に大きさを確かめる。拡張機能ホストに巨大な blob を読み込まない
+        const size = Number((await execFileAsync('git', ['cat-file', '-s', `${rev}:${relPath}`], { cwd, encoding: 'utf8', windowsHide: true })).stdout.trim());
+        if (!(size >= 0)) { return undefined; }
+        if (size > MAX_TEXT_BLOB_BYTES) { throw new BlobTooLargeError(size, MAX_TEXT_BLOB_BYTES); }
+        const { stdout } = await execFileAsync('git', ['cat-file', 'blob', `${rev}:${relPath}`], {
+            cwd, encoding: 'buffer', windowsHide: true, maxBuffer: MAX_TEXT_BLOB_BYTES + 1024,
+        });
+        return stdout as Buffer;
+    } catch (err: unknown) {
+        if (err instanceof BlobTooLargeError) { throw err; }
+        return undefined;
+    }
+}
+
+/**
+ * shadow の blob（rev:relPath）を、メモリに溜めずにファイル dest へ流し込み、sha256 を返す。無ければ undefined。
+ * 形式を理解した差分は、大きな動画でも拡張機能ホストのメモリを使わないよう、これで一時ファイルにしてから計算のプロセスに渡す（レビュー #4）
+ */
+async function writeShadowBlobToFile(cwd: string, rev: string, relPath: string, dest: string): Promise<{ sha256: string; size: number } | undefined> {
+    if (!isSafeGitRef(rev) || relPath.includes('\0')) { return undefined; }
+    flushPendingGitWrites(cwd);
+    return writeCommandOutput('git', ['cat-file', 'blob', `${rev}:${relPath}`], cwd, dest);
+}
+
 async function tryRunGitAsync(cwd: string, args: string[]): Promise<string | undefined> {
     try {
         return await runGitAsync(cwd, args);
@@ -1267,6 +1587,17 @@ function showSaveStatus(result: SaveStatusResult): void {
  * 1 回の保存を記録する。設定 vereve.fastMicroCommit（既定 true）なら、Git のプロセスを起動しない速い実装
  * （fastMicroCommit.ts）で記録し、前提から外れたときや失敗したときは Git の CLI の実装で記録する（#32）
  */
+/**
+ * VS Code の外の保存を記録する。過去と同じ中身でも HEAD を戻さず、いつも新しいコミットにする。
+ * エディタの保存で「以前と同じ中身」なら利用者の取り消し（Ctrl+Z）とみなして過去へ戻るが、外部のツールが同じ中身を書き直すのは
+ * ふつうのことで（帳票の再生成、git restore）、そこで戻すと、ほかのファイルの新しい保存までワークスペースから消えた（レビュー 2 の統合 #1・#2）
+ */
+function recordExternalCommit(input: MicroCommitInput): MicroCommitOutcome {
+    checkpointShadowSync(input.shadowRepoPath); // Git のコマンドで書くので、ジャーナルを先に確定させる（ADR-0014）
+    recorderStats.last = 'git';
+    return recordPathsViaGitCli(gitRunner, { ...input, relativeFilePaths: [input.relativeFilePath] });
+}
+
 function recordMicroCommit(input: MicroCommitInput): MicroCommitOutcome {
     if (vscode.workspace.getConfiguration().get<boolean>('vereve.fastMicroCommit') !== false) {
         let gitDir = '';
@@ -1508,6 +1839,15 @@ async function applyOverlayCheckout(
     targetHash: string,
     options?: { syncWorkspace?: boolean },
 ): Promise<void> {
+    // ワークスペースに書くあいだ、監視からの記録を止める（利用者の保存ではない）
+    return withWorkspaceWrites(() => applyOverlayCheckoutInner(rootPath, targetHash, options));
+}
+
+async function applyOverlayCheckoutInner(
+    rootPath: string,
+    targetHash: string,
+    options?: { syncWorkspace?: boolean },
+): Promise<void> {
     const shadowRepoPath = shadowWorkTreePath(rootPath);
     const syncWorkspace = options?.syncWorkspace !== false;
 
@@ -1571,6 +1911,11 @@ async function applyOverlayCheckout(
  * Overlay を使わないときは、target のコミットで変わったファイル（無ければ全ファイル）を git show で 1 つずつ書き戻す（Git に無いものは消す）
  */
 async function sharedTimeTravel(target: string, rootPath: string): Promise<void> {
+    // ワークスペースに書くあいだ、監視からの記録を止める（利用者の保存ではない）
+    return withWorkspaceWrites(() => sharedTimeTravelInner(target, rootPath));
+}
+
+async function sharedTimeTravelInner(target: string, rootPath: string): Promise<void> {
     const shadowRepoPath = shadowWorkTreePath(rootPath);
 
     if (!isSafeGitRef(target)) {
@@ -1779,6 +2124,7 @@ function readRecordedEntries(shadowRepoPath: string): Map<string, RecordedEntry>
  * 記録の対象外（無視の対象）は比べない。差があれば記録して true
  */
 async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Promise<boolean> {
+    untouchablePaths = new Set();
     const shadowRepoPath = shadowWorkTreePath(rootPath);
     if (!fs.existsSync(path.join(shadowRepoPath, '.git'))) { return false; }
     let drift: DriftEntry[];
@@ -1797,7 +2143,16 @@ async function recordDriftBeforeChange(rootPath: string, savedRel?: string): Pro
                 !isSafeRepoRelativePath(rel, rootPath) ||
                 isMicroGitArtifactPath(path.join(rootPath, ...rel.split('/')), rootPath),
             cache: workspaceHashCache,
+            onUnreadable: (rel, err) => {
+                untouchablePaths.add(rel);
+                ExtensionLogger.log(`[記録] 読めないので記録との差を調べられませんでした: ${rel}（${err instanceof Error ? err.message : String(err)}）`, 'WARN');
+            },
         });
+        // 書き出しの途中のファイルは、書き終わってから監視が記録する（途中の壊れた中身を履歴に残さない）。それまで書き換えない
+        const unsettled = new Set(unsettledPaths(rootPath));
+        for (const d of drift) { if (!unsettled.has(d.rel) && awaitIfJustWritten(rootPath, d.rel)) { unsettled.add(d.rel); } }
+        for (const d of drift) { if (unsettled.has(d.rel)) { untouchablePaths.add(d.rel); } }
+        drift = drift.filter((d) => !unsettled.has(d.rel));
         if (!drift.length) { return false; }
         const ignored = ignoredForRecording(rootPath, drift.map((d) => d.rel));
         drift = drift.filter((d) => !ignored.has(d.rel));
@@ -1862,11 +2217,44 @@ function resetShadowIndexTo(shadowRepoPath: string, commit: string): void {
  */
 function collectSyncSkipPaths(rootPath: string, managed: Iterable<string>): { skip: Set<string>; dirty: Set<string> } {
     const dirty = collectDirtyPaths(rootPath);
-    const ignored = ignoredForRecording(rootPath, [...new Set(managed)]);
+    const list = [...new Set(managed)];
+    const ignored = ignoredForRecording(rootPath, list);
+    // 書き出しの途中のファイル（監視が待っている）と、読めなかったファイルは、中身がまだ履歴に無い。書き換え・削除すると失われるので触らない
+    const busy = untouchablePaths;
+    const kept = list.filter((rel) => busy.has(rel));
+    if (kept.length) {
+        ExtensionLogger.log(`[反映] 書き出しの途中、または読めないため、書き換えず・消さずに残した: ${kept.join('、')}`, 'WARN');
+        void vscode.window.showWarningMessage(`[verEve] ほかのアプリが使用中のファイルは、そのまま残しました：${kept.slice(0, 3).join('、')}${kept.length > 3 ? ` ほか ${kept.length - 3} 件` : ''}`);
+    }
     for (const rel of ignored) {
         ExtensionLogger.log(`[反映] 記録の対象外（無視の対象）のため、書き換えず・消さずに残した: ${rel}`);
     }
-    return { skip: new Set([...dirty, ...ignored]), dirty };
+    return { skip: new Set([...dirty, ...ignored, ...busy]), dirty };
+}
+
+/**
+ * 直前の確認（recordDriftBeforeChange）で、中身が記録と違うのに履歴に残せなかったパス（書き出しの途中・読めない）。
+ * 書き出しの途中かどうかは、記録と中身が違うものだけで見る。過去へ戻る操作で verEve が書いたファイルも、少しのあいだ監視が待つため
+ */
+let untouchablePaths = new Set<string>();
+
+/** 監視が書き終わりを待っているパス（外の保存の記録が有効なときだけ） */
+function unsettledPaths(rootPath: string): string[] {
+    return (settleWatcher?.pendingPaths ?? []).map((p) => toPosixRelative(rootPath, p)).filter((r): r is string => !!r);
+}
+
+/**
+ * 通知がまだ届いていなくても、書いたばかりのファイルなら書き出しの途中とみなし、監視に書き終わりを待たせて true
+ * （外の保存の記録が有効なときだけ。無効なら書き終わりを待つ人がいないので、今までどおり先に記録する）
+ */
+function awaitIfJustWritten(rootPath: string, rel: string): boolean {
+    if (!settleWatcher) { return false; }
+    const abs = path.join(rootPath, ...rel.split('/'));
+    try {
+        if (!isJustWritten(fs.statSync(abs), Date.now(), EXTERNAL_SETTLE_MS)) { return false; }
+    } catch { return false; }
+    settleWatcher.notify(abs);
+    return true;
 }
 
 /**
@@ -1896,6 +2284,7 @@ async function runShadowCommit(
     savedFilePath: string,
     snapshotContent: Buffer,
     timer?: SaveTimer,
+    source: 'editor' | 'external' = 'editor',
 ): Promise<ShadowCommitResult> {
     const relativeFilePath = toPosixRelative(mainRepoPath, savedFilePath);
     if (!relativeFilePath) {
@@ -1937,7 +2326,8 @@ async function runShadowCommit(
 
     try {
         // Git の部分は microCommit.ts（#32。VS Code に依存しないので、ベンチと差分テストから呼べる）
-        const outcome = recordMicroCommit({
+        const record = source === 'external' ? recordExternalCommit : recordMicroCommit;
+        const outcome = record({
             shadowRepoPath,
             relativeFilePath,
             currentTag: currentMicroBranchTag,
@@ -2106,6 +2496,7 @@ async function getMicroGraphData(shadowRepoPath: string): Promise<Array<{
     tags: string[];
     subject: string;
     timestamp: string;
+    time: number;
     mainHead?: string;
 }>> {
     try {
@@ -2138,6 +2529,7 @@ async function getMicroGraphData(shadowRepoPath: string): Promise<Array<{
                 tags,
                 subject,
                 timestamp: new Date(parseInt(timestampStr, 10) * 1000).toLocaleString(),
+                time: parseInt(timestampStr, 10) * 1000,
                 mainHead,
             };
         });
