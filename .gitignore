@@ -22,3 +22,6 @@ qiita/out/
 # 記事のデータを展開した置き場所（docs/llm-determinism/README.md）
 docs/llm-determinism/results/
 docs/llm-determinism/models/
+
+# 非エンジニア版デスクトップアプリ(Rust)のビルド成果物
+desktop/engine/target/

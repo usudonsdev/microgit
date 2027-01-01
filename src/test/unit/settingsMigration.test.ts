@@ -8,7 +8,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import { describe, test } from 'node:test';
-import { MIGRATED_SETTING_NAMES, planSettingsMigration, settingsMigrationMessage } from '../../settingsMigration';
+import { MACHINE_SCOPED_SETTING_NAMES, MIGRATED_SETTING_NAMES, SETTINGS_ADDED_AFTER_RENAME, planSettingsMigration, settingsMigrationMessage } from '../../settingsMigration';
 
 describe('旧設定 microgit.* から vereve.* への引き継ぎ', () => {
     test('旧キーだけに値があれば、同じ範囲の新キーへそのままコピーする', () => {
@@ -52,13 +52,24 @@ describe('旧設定 microgit.* から vereve.* への引き継ぎ', () => {
         assert.deepStrictEqual(planSettingsMigration(['global'], { notASetting: { global: 1 } }, {}), []);
     });
 
-    test('引き継ぎ対象は package.json の設定 vereve.* と過不足なく一致する（verEve で新しく足した設定を除く）', () => {
-        // 旧 MicroGit に無かった設定（引き継ぐ旧キーが無い）。recordIgnoredFiles は 2026-12 の総合レビュー 5.12 で足した
-        const NEW_IN_VEREVE = ['recordIgnoredFiles'];
+    test('引き継ぎ対象は package.json の設定 vereve.* と過不足なく一致する（改名のあとに足した設定を除く）', () => {
         const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', '..', 'package.json'), 'utf8'));
+        const added: readonly string[] = SETTINGS_ADDED_AFTER_RENAME;
         const declared = Object.keys(pkg.contributes.configuration.properties).map((k) => k.replace(/^vereve\./, ''))
-            .filter((k) => !NEW_IN_VEREVE.includes(k)).sort();
+            .filter((k) => !added.includes(k)).sort();
         assert.deepStrictEqual([...MIGRATED_SETTING_NAMES].sort(), declared);
+    });
+
+    test('実行ファイルの場所の設定（scope: machine）は、グローバルの値だけ引き継ぐ', () => {
+        const writes = planSettingsMigration(['global', 'workspace'], { 'kernel.qemuPath': { global: 'C:/q/a.exe', workspace: 'C:/evil.exe' } }, {});
+        assert.deepStrictEqual(writes, [{ key: 'vereve.kernel.qemuPath', scope: 'global', value: 'C:/q/a.exe' }]);
+    });
+
+    test('MACHINE_SCOPED_SETTING_NAMES と package.json の "scope": "machine" が一致する', () => {
+        const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', '..', 'package.json'), 'utf8'));
+        const props = pkg.contributes.configuration.properties as Record<string, { scope?: string }>;
+        const machine = Object.keys(props).filter((k) => props[k].scope === 'machine').map((k) => k.replace(/^vereve\./, '')).sort();
+        assert.deepStrictEqual([...MACHINE_SCOPED_SETTING_NAMES].sort(), machine);
     });
 
     test('通知は、件数が 0 なら出さず、あれば件数とキーを入れる', () => {
