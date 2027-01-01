@@ -140,6 +140,18 @@ class MergeQueueTest(unittest.TestCase):
         self.gh.pr(1, draft=True)
         self.stops(1, "下書き", self.q.join, 1)
 
+    def test_join_waits_for_finished_ci(self):
+        self.gh.pr(1, ci=None), self.gh.pr(2, ci="failure"), self.gh.pr(3)
+        self.stops(mq.NOT_YET, "待っています", self.q.join, 1)
+        self.stops(mq.NOT_YET, "落ちています", self.q.join, 2)
+        self.gh.checks.clear()
+        self.assertIn("先頭", self.q.join(3))  # CI が 1 つも無い PR は並べる
+
+    def test_ci_rerun_does_not_lose_place(self):
+        self.join(1, 2)
+        self.gh.set_ci(1, None, "again")
+        self.assertIn("先頭", self.q.join(1))
+
     def test_only_head_merges_and_next_must_update(self):
         self.join(1, 2)
         self.stops(mq.NOT_YET, "2 番目", self.q.merge, 2)
