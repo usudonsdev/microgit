@@ -2,7 +2,7 @@
 """マージ待ちキュー。並行して動く AI チャットの PR を、マージ先のブランチごとに 1 列に並べ、先頭だけをマージする。
 
     python merge-queue.py status              # 列を見る（マージ先のブランチごと）
-    python merge-queue.py join   [PR]         # 列の最後に並ぶ（1 チャットにつき 1 つ）
+    python merge-queue.py join   [PR]         # PR が完成したら（CI が通ったら）、列の最後に並ぶ（1 チャットにつき 1 つ）
     python merge-queue.py check  [PR]         # いまマージしてよいか（よければ 0、まだなら 3 で終わる）
     python merge-queue.py update [PR]         # 先頭の PR に、マージ先の最新を取り込む（衝突したら 4 で終わり、解く手順を出す）
     python merge-queue.py merge  [PR]         # 先頭で、最新を取り込み済みで、CI が通っていればマージする
@@ -128,6 +128,8 @@ class Queue:
             for q in line:
                 if mine & set(SESSION.findall(q["body"] or "")):
                     raise QueueError(f"このチャットは {base} の列にもう #{q['number']} で並んでいます（1 チャットにつき 1 つ）")
+            # 並ぶのは完成してから。CI が 1 つも無いのは断らない（CI の無いリポジトリや、衝突していて GitHub が CI を起こさない PR）
+            self.ci(p["head"]["sha"], no_ci=True)
             self.ensure_label()
             self.api("POST", f"repos/{self.repo}/issues/{number}/labels", {"labels": [LABEL]})
             # 一覧への反映が遅れることがある。自分が見えるまで待つ
