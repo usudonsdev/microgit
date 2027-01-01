@@ -14,7 +14,7 @@ verEve の「過去に戻る」（タイムトラベル、ブランチの切り�
 | 設定 | 既定 | 意味 |
 |---|---|---|
 | `vereve.overlayBackend` | `auto` | `auto`：カーネル版を試し、だめなら Node.js 版（黙って切り替える）。`kernel`：カーネル版を使い、だめなら理由を知らせて Node.js 版。`nodejs`：Node.js 版だけ |
-| `vereve.kernel.qemuPath` | （空） | Windows の QEMU の場所。空なら同梱のもの |
+| `vereve.kernel.qemuPath` | （空） | Windows の QEMU の場所。空なら同梱のもの。**利用者の設定でだけ決められる**（`"scope": "machine"`。開いたフォルダの `.vscode/settings.json` から任意の実行ファイルを指せないようにするため。2026-12-20、docs/structured-diff-implementation.md §7 の #11） |
 | `vereve.kernel.accel` | `auto` | Windows の QEMU の動かし方（`whpx` → `tcg`） |
 | `vereve.kernel.memoryMb` | `256` | 最小ゲストのメモリ |
 
