@@ -241,7 +241,7 @@ class Queue:
         return f"#{number} を {base} にマージしました（{done['sha'][:7]}）" + self.call_next(base, number)
 
     def call_next(self, base: str, gone: int) -> str:
-        """次に先頭になった PR にコメントで知らせる。PR を見張っているチャットは、これで起きる。"""
+        """次に先頭になった PR にコメントで知らせる。コメントで起きないことがあるので、担当のチャットの番号も返す。"""
         try:
             line = [q for q in self.line(base) if q["number"] != gone]
             if not line:
@@ -251,7 +251,9 @@ class Queue:
                      {"body": f"#{gone} が列から抜け、この PR が `{base}` のマージ待ちの先頭になりました。"
                               f"担当のチャットは `python scripts/merge-queue.py update {n}` で最新を取り込み、"
                               f"衝突したら自分で解いて push してください。{FOOTER}"})
-            return f"。次の先頭は #{n}（コメントで知らせました）"
+            chat = SESSION.search(line[0]["body"] or "")
+            wake = f"。担当のチャットは {chat.group(1)}。send_message が使えるなら、先頭になったことを送って起こしてください" if chat else ""
+            return f"。次の先頭は #{n}（コメントで知らせました）{wake}"
         except QueueError as e:  # マージは済んでいるので、知らせの失敗で失敗扱いにしない
             return f"。次の PR への知らせは失敗しました: {e}"
 
