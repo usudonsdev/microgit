@@ -1,0 +1,11 @@
+{
+  "_説明": "Zenn の記事（articles/<スラッグ>.md）と、同じ内容の Qiita の記事の対応。ここに載せた記事だけを scripts/zenn-to-qiita.mjs が Qiita へ反映する。手順は docs/qiita-sync.md",
+  "article-zenn-dynamic-static-tdd": {
+    "qiita_id": "92388d72e62596163544",
+    "tags": ["LLM", "テスト駆動開発", "生成AI", "FreeCAD", "AWS"]
+  },
+  "llm-determinism-experiment": {
+    "qiita_id": "895ad5c879f0277f1038",
+    "tags": ["LLM", "vLLM", "生成AI", "GPU", "Docker"]
+  }
+}

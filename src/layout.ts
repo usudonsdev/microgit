@@ -9,7 +9,7 @@ import * as path from 'path';
 /**
  * ワークスペースに出す生成物は `.microgit/` 1 つにまとめる（2026-10-07）。
  * 直下に shadow・logs・overlay が並ぶと、エクスプローラーで 3 フォルダ分の場所を取る。
- * 正本の Git オブジェクトは従来どおり親リポジトリの `.git/microgit/repos/` にあり、ここは作業ツリーとキャッシュだけ。
+ * 正本の Git オブジェクトは従来どおり親リポジトリの `.git/microgit/repos/`（worktree・サブモジュールでは Git の共通のディレクトリの `microgit/repos/`。shadowStore.ts の bareGitDirPath）にあり、ここは作業ツリーとキャッシュだけ。
  *
  * 以前の `.microgit_shadow` / `.microgit_logs` / `.microgit_overlay` は、新しい場所が空なら丸ごと移す。
  * 新しい場所に同じ名前が既にあるときは、ぶつからないものだけ移し、残った古いフォルダは消さない。

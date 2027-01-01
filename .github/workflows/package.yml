@@ -2,19 +2,20 @@ name: Package VSIX (platform-specific)
 
 # verEve のプラットフォーム別 VSIX を作り（#19）、VS Code 自身のインストーラーで一時的な場所に入れてから、
 # 拡張機能テストを流す（Marketplace から入れたときと同じ形で動くか）。
-# Marketplace への公開（vsce publish）はしない。v* のタグを push したときだけ、VSIX と GPL・LGPL の部品の
-# ソースを付けた GitHub Release の「下書き」を作る（公開するかは人が確かめてから決める。docs/release.md）。
+# 公開（Marketplace・Open VSX）と GitHub Release は、このワークフローを呼ぶ release.yml が行う（2026-12-15〜）。
+# ここは「作る・確かめる」だけにして、PR と手動の実行では公開に触れないようにする。
 #
 # ゲストと QEMU は、このワークフローの中で guest.yml・qemu-windows.yml を呼んでビルド・テストしたものを使う
 # （別の実行の成果物を拾うと、テストしたものと配るものがずれうる）。
 on:
   workflow_dispatch:
-  push:
-    tags: ['v*']
+  # release.yml（v* のタグ）から呼ばれる。タグの push ではここは直接は走らない（二重に作らないため）
+  workflow_call:
   pull_request:
     paths:
       - 'scripts/package-vsix.mjs'
       - '.github/workflows/package.yml'
+      - '.github/workflows/release.yml'
       - '.vscodeignore'
       - 'THIRD_PARTY_NOTICES.md'
       - 'src/test/runTest.ts'
@@ -37,7 +38,9 @@ jobs:
     uses: ./.github/workflows/qemu-windows.yml
 
   mac-helper:
-    runs-on: macos-14
+    # macos-14 は 2026-11-02 に GitHub が廃止した（11-28 以降、このジョブは「macos-14-arm64-us-default は非対応」で
+    # 毎回取り消され、package に進めなかった）。Apple silicon の macos-15 にする
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Build and ad-hoc sign microgit-vm
@@ -63,7 +66,7 @@ jobs:
           cache: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       # 成果物はリポジトリの外に落とす。リポジトリの中（artifacts/）に落としたら、GCC のソース RPM などが VSIX に入った（#19）
@@ -115,7 +118,7 @@ jobs:
           # GitHub-hosted の Mac runner は Apple silicon でも Virtualization.framework を利用できない。
           # darwin-arm64 VSIX の同梱物・インストール・安全なフォールバックは CI で確認し、
           # kernel 経路そのものは Apple silicon 実機で release.md の手順どおり確認する。
-          - os: macos-14
+          - os: macos-15
             vsix: darwin-arm64
             expect: nodejs
     name: verify (${{ matrix.vsix }} on ${{ matrix.os }}, expect ${{ matrix.expect }})
@@ -125,7 +128,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - name: Install and compile (for the test runner and the tests only)
         run: |
@@ -162,37 +165,3 @@ jobs:
           name: save-bench-${{ matrix.vsix }}-${{ matrix.os }}
           path: ${{ runner.temp }}/save-bench.json
           if-no-files-found: warn
-
-  # v* のタグのときだけ、GitHub Release の下書きを作る（公開はしない）
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [package, verify]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: vsix
-          path: dist
-      - uses: actions/download-artifact@v4
-        with:
-          name: third-party-sources
-          path: sources
-      - name: Draft a GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          tar -C sources -cf "third-party-sources-$tag.tar" .
-          cat > notes.md <<EOF
-          verEve $tag のプラットフォーム別 VSIX（下書き。Marketplace への公開は別の手順、docs/release.md）。
-
-          - vereve-*-win32-x64.vsix / linux-x64 / linux-arm64：カーネル版の部品入り
-          - vereve-*-darwin-arm64.vsix：Apple silicon Mac（Virtualization.framework）
-          - vereve-*-universal.vsix：Intel Mac など、それ以外の環境（Node.js 版だけ）
-          - third-party-sources-$tag.tar：同梱した GPL・LGPL の部品（Linux カーネル、QEMU、DLL）のソースと、ビルドの設定・手順（THIRD_PARTY_NOTICES.md）
-          - vsix.json：各 VSIX の大きさと sha256
-          EOF
-          gh release create "$tag" -R "$GITHUB_REPOSITORY" --draft --title "verEve $tag" --notes-file notes.md \
-            dist/*.vsix dist/vsix.json "third-party-sources-$tag.tar"

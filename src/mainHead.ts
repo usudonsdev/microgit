@@ -55,6 +55,19 @@ export function buildMicroCommitMessage(
     return subject;
 }
 
+/**
+ * ワークスペースと記録の差（エディタを通らない変更など）をまとめて記録するコミットのメッセージ（総合レビュー 2026-12 の 5.12 の Blocker）。
+ * 件名は `micro: recorded changes made outside the editor (<件数> files: <先頭 3 つ>…) at <時刻>`。本文にパスを全部並べる
+ */
+export function buildDriftCommitMessage(relativeFilePaths: readonly string[], mainHead?: string): string {
+    const timestamp = new Date().toISOString();
+    const head = relativeFilePaths.slice(0, 3).join(', ') + (relativeFilePaths.length > 3 ? ', …' : '');
+    const subject = `micro: recorded changes made outside the editor (${relativeFilePaths.length} files: ${head}) at ${timestamp}`;
+    const body = relativeFilePaths.map((p) => `- ${p}`).join('\n');
+    const trailer = mainHead && FULL_SHA.test(mainHead) ? `\n\n${formatMainHeadTrailer(mainHead)}` : '';
+    return `${subject}\n\n${body}${trailer}`;
+}
+
 /** ハッシュを先頭 len 文字に縮める。未指定・空のときは `-`。 */
 export function shortHash(hash: string | undefined, len = 7): string {
     if (!hash) {
