@@ -33,7 +33,7 @@ class FakeGitHub:
     def pr(self, n, base="main", session=None, draft=False, ci="success"):
         sha = self.commit(self.tips[base])
         self.prs[n] = {"number": n, "title": f"PR {n}", "state": "open", "draft": draft, "labels": [], "mergeable": True,
-                       "body": f"https://claude.ai/code/session_{session or n}", "base": {"ref": base}, "head": {"sha": sha}}
+                       "body": f"https://claude.ai/code/session_{session or n}", "base": {"ref": base}, "head": {"sha": sha, "ref": f"b{n}"}}
         self.events[n] = []
         self.set_ci(n, ci)
 
@@ -88,7 +88,7 @@ class FakeGitHub:
         elif parts[2] == "update-branch":
             if n in self.conflict:
                 raise mq.QueueError("HTTP 422: merge conflict")
-            p["head"] = {"sha": self.commit(p["head"]["sha"], self.tips[p["base"]["ref"]])}
+            p["head"] = {"ref": p["head"]["ref"], "sha": self.commit(p["head"]["sha"], self.tips[p["base"]["ref"]])}
         elif parts[2] == "merge":
             assert body["sha"] == p["head"]["sha"]
             p["state"] = "closed"
@@ -192,7 +192,20 @@ class MergeQueueTest(unittest.TestCase):
         self.join(1, 2)
         self.q.merge(1)
         self.gh.conflict.add(2)
-        self.stops(1, "git merge origin/main", self.q.update, 2)
+        self.stops(mq.CONFLICT, "git merge origin/main", self.q.update, 2)
+        self.stops(mq.CONFLICT, "git push origin b2", self.q.update, 2)
+
+    def test_other_update_failure_is_not_reported_as_conflict(self):
+        self.join(1, 2)
+        self.q.merge(1)
+        real = self.q.api
+
+        def down(method, path, body=None):
+            if path.endswith("update-branch"):
+                raise mq.QueueError("HTTP 502")
+            return real(method, path, body)
+        self.q.api = down
+        self.stops(1, "502", self.q.update, 2)
 
     def test_closed_pr_drops_out_and_leave_calls_next(self):
         self.join(1, 2, 3)
