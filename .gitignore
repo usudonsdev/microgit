@@ -25,3 +25,6 @@ docs/llm-determinism/models/
 
 # 非エンジニア版デスクトップアプリ(Rust)のビルド成果物
 desktop/engine/target/
+
+# Python が道具を読み込むときに作る控え
+__pycache__/
